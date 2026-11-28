@@ -183,6 +183,10 @@ Verified by script: status vocabulary, badge/status agreement, `planned:<EV-ID>`
 existence, tally.
 
 Still unverified: output-window placement on a real second monitor (single
-display test host); real webcam capture through the Sources selection;
-`EV-NET-HARDENING`'s registry text, which still claims allowlist and rate-limit
-enforcement.
+display test host); real webcam capture through the Sources selection.
+
+Follow-up (2026-11-29): the OSC allowlist and rate-limit row is now
+implemented (`integrations/osc-adapter/src/limits.rs`, operator-set from the
+OSC view), and the `EV-NET-HARDENING` registry row carries a correction noting
+that its original Pass covered defaults only. Tally: 46 implemented / 41
+planned / 9 post-MVP / 4 rejected.

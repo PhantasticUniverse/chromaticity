@@ -20,8 +20,20 @@ By default the OSC adapter binds the inbound listener to the loopback
 interface (127.0.0.1) and treats the outbound target as loopback until
 the operator configures a routable address. Exposing the inbound
 listener on a routable interface is an explicit operator opt-in. The
-operator can confirm the bound interface and current rate-limit posture
-through the AdapterPill chrome at the top of any view.
+OSC view's Adapter panel shows the bound address, how many datagrams
+were rejected by the sender allowlist, how many messages were dropped by
+a rate limit, and the most recent rejections.
+
+### Allowed senders
+
+**Allowed senders** in the OSC view restricts which machines may send
+OSC. Enter addresses or CIDR blocks separated by commas, for example
+`192.168.1.0/24, 10.0.0.5`. Leave it empty to accept every sender that
+can reach the listen IP (the default, which is only this machine while
+the listen IP is 127.0.0.1). A datagram from any other address is
+dropped before it is decoded and reported as `osc-source-rejected` with
+the sender and route. A malformed entry is refused and never saved. The
+list applies to the whole adapter; per-route lists are not supported.
 
 Two payload-hardening defaults are pinned by the network adapter:
 
@@ -31,11 +43,13 @@ Two payload-hardening defaults are pinned by the network adapter:
 - The maximum nested OSC bundle depth is 4. Deeper payloads are
   rejected for the same reason.
 
-Per-route inbound traffic is rate-limited at a default ceiling of 100
-messages per second per `(adapter, route)` pair. Over-rate messages are
-dropped with an `osc-rate-limited` diagnostic emitted no more than once
-per second per route to prevent the diagnostics channel itself from
-saturating.
+Inbound traffic is rate-limited in two ways. Each concrete OSC address
+(for example `/controls/scene/hue`) may receive 100 messages per second,
+and the whole adapter accepts at most 1000 messages per second. Both
+limits allow a one-second burst. Messages over either limit are dropped
+individually, so one busy fader inside a bundle does not drop its
+neighbours, and an `osc-rate-limited` diagnostic is emitted no more than
+once per second per address. The limits are fixed in this build.
 
 ## Top-level prefixes
 

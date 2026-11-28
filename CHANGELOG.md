@@ -45,6 +45,12 @@ development. Highlights since initial scaffolding:
   the current level), Settings lists real output monitors and each input's real
   channel pairs, and the Sources camera list shows the cameras live capture uses.
 
+- OSC sender allowlist and rate limits (ADR-013 §2–3): **Allowed senders** in
+  the OSC view takes addresses or CIDR blocks and drops datagrams from anyone
+  else; each OSC address is limited to 100 msg/s and the adapter to 1000 msg/s.
+  The Adapter panel shows rejected-sender and rate-limited counts and the most
+  recent rejections. A malformed allowlist entry is refused at save.
+
 ### Changed
 - Fixed after the 2026-11-28 parity-matrix audit: inbound OSC drains every
   queued packet per tick (no ~60 packets/s cap); Save Replay keeps a true 15 s
