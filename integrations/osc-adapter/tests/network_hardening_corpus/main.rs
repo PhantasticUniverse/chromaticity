@@ -327,6 +327,44 @@ mod fixtures {
     }
 
     #[test]
+    fn rejected_sender_floods_are_counted_but_reported_once_per_second() {
+        let Some((mut adapter, bound)) = try_bind_loopback() else {
+            return;
+        };
+        adapter.set_allowlist(SourceAllowlist::parse(&["10.0.0.0/8"]).expect("valid cidr"));
+        let Ok(sender) = UdpSocket::bind("127.0.0.1:0") else {
+            return;
+        };
+        // Includes a bundle and an undecodable datagram: neither is decoded.
+        let bundle = rosc::encoder::encode(&rosc::OscPacket::Bundle(rosc::OscBundle {
+            timetag: rosc::OscTime::from((0, 1)),
+            content: vec![],
+        }))
+        .expect("encode bundle");
+        for i in 0..50 {
+            let datagram = match i % 3 {
+                0 => osc_message_bytes("/a"),
+                1 => bundle.clone(),
+                _ => b"garbage".to_vec(),
+            };
+            sender.send_to(&datagram, bound).expect("send");
+        }
+        let now = std::time::Instant::now();
+        poll_until(&mut adapter, now, |a| {
+            a.packet_outcome_count(OscPacketOutcome::AllowlistRejected) == 50
+        });
+        assert_eq!(
+            adapter.packet_outcome_count(OscPacketOutcome::AllowlistRejected),
+            50
+        );
+        assert_eq!(
+            adapter.packet_outcome_count(OscPacketOutcome::ParseError),
+            0
+        );
+        assert_eq!(adapter.recent_diagnostics().len(), 1);
+    }
+
+    #[test]
     fn allowlist_accepts_sender_inside_the_list() {
         let Some((mut adapter, bound)) = try_bind_loopback() else {
             return;

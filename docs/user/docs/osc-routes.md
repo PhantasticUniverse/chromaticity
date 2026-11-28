@@ -31,8 +31,9 @@ OSC. Enter addresses or CIDR blocks separated by commas, for example
 `192.168.1.0/24, 10.0.0.5`. Leave it empty to accept every sender that
 can reach the listen IP (the default, which is only this machine while
 the listen IP is 127.0.0.1). A datagram from any other address is
-dropped before it is decoded and reported as `osc-source-rejected` with
-the sender and route. A malformed entry is refused and never saved. The
+dropped without being decoded and counted; an `osc-source-rejected`
+diagnostic names the sender (and the address, for a plain message) at
+most once per second per sender. A malformed entry is refused and never saved. The
 list applies to the whole adapter; per-route lists are not supported.
 
 Two payload-hardening defaults are pinned by the network adapter:
@@ -44,7 +45,8 @@ Two payload-hardening defaults are pinned by the network adapter:
   rejected for the same reason.
 
 Inbound traffic is rate-limited in two ways. Each concrete OSC address
-(for example `/controls/scene/hue`) may receive 100 messages per second,
+(for example `/controls/scene/hue`; `/a`, `//a` and `/a/` count as the
+same address) may receive 100 messages per second,
 and the whole adapter accepts at most 1000 messages per second. Both
 limits allow a one-second burst. Messages over either limit are dropped
 individually, so one busy fader inside a bundle does not drop its

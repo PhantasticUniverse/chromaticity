@@ -32,9 +32,13 @@
 //!   table is bounded at [`MAX_TRACKED_ROUTES`]; when it is full, idle
 //!   (fully refilled) buckets are evicted, and if none are idle the new
 //!   address is charged against the adapter bucket only.
-//! - **Diagnostics.** Rejections produce [`OscDiagnostic`] records:
-//!   `osc-source-rejected` for every allowlist rejection and
-//!   `osc-rate-limited` at most once per second per address.
+//!   Buckets are keyed on the normalised address ([`route_key`]), so
+//!   `/a`, `//a` and `/a/` share one budget and over-long addresses share
+//!   one bucket. Once the adapter bucket is empty, messages are dropped
+//!   before the route table is touched.
+//! - **Diagnostics.** Rejections produce [`OscDiagnostic`] records, each at
+//!   most once per second per key: `osc-source-rejected` per sender IP and
+//!   `osc-rate-limited` per address. Every rejection is still counted.
 
 use core::net::IpAddr;
 use std::collections::HashMap;
@@ -308,26 +312,39 @@ impl InboundRateLimiter {
     }
 
     /// Offer one message addressed to `addr` at time `now`.
+    ///
+    /// The per-address bucket is keyed on [`route_key`], so spellings of
+    /// one address that differ only in empty segments (`/a`, `//a`, `/a/`)
+    /// share a budget, and over-long addresses share one bucket.
     pub fn admit(&mut self, addr: &str, now: Instant) -> RateDecision {
         let adapter = self
             .adapter
             .get_or_insert_with(|| TokenBucket::full(ADAPTER_HARD_CAP_MSGS_PER_SEC, now));
         adapter.refill(now);
-        let adapter_ok = adapter.has_token();
+        // Over the adapter cap: drop without touching the route table, so
+        // a flood costs no allocation or table scan per message.
+        if !adapter.has_token() {
+            let emit = throttle(&mut self.adapter_last_diagnostic, now);
+            return RateDecision::Drop {
+                emit_diagnostic: emit,
+            };
+        }
 
-        if !self.routes.contains_key(addr) && self.routes.len() >= MAX_TRACKED_ROUTES {
+        let key = route_key(addr);
+        if !self.routes.contains_key(key.as_ref()) && self.routes.len() >= MAX_TRACKED_ROUTES {
             self.routes.retain(|_, s| !s.bucket.is_idle(now));
         }
-        let can_track = self.routes.contains_key(addr) || self.routes.len() < MAX_TRACKED_ROUTES;
+        let can_track =
+            self.routes.contains_key(key.as_ref()) || self.routes.len() < MAX_TRACKED_ROUTES;
 
         if can_track {
             let limit = self.per_route_limit;
-            let route = self.routes.entry(addr.to_string()).or_insert(RouteState {
+            let route = self.routes.entry(key.into_owned()).or_insert(RouteState {
                 bucket: TokenBucket::full(limit, now),
                 last_diagnostic: None,
             });
             route.bucket.refill(now);
-            if adapter_ok && route.bucket.has_token() {
+            if route.bucket.has_token() {
                 route.bucket.take();
                 if let Some(a) = self.adapter.as_mut() {
                     a.take();
@@ -341,17 +358,99 @@ impl InboundRateLimiter {
         }
 
         // Table saturated with active addresses: charge the adapter bucket
-        // only, and throttle diagnostics on one shared slot.
-        if adapter_ok {
-            if let Some(a) = self.adapter.as_mut() {
-                a.take();
+        // only.
+        if let Some(a) = self.adapter.as_mut() {
+            a.take();
+        }
+        RateDecision::Admit
+    }
+}
+
+/// Longest address kept as its own rate-limit key or diagnostic route;
+/// longer addresses share [`OVERLONG_ROUTE_KEY`].
+pub const MAX_ROUTE_KEY_LEN: usize = 256;
+
+/// Shared rate-limit key for addresses longer than [`MAX_ROUTE_KEY_LEN`].
+pub const OVERLONG_ROUTE_KEY: &str = "/<overlong>";
+
+/// Normalised rate-limit key for an OSC address: non-empty segments joined
+/// by single slashes (`//a/b/` → `/a/b`), or [`OVERLONG_ROUTE_KEY`] when
+/// the address is longer than [`MAX_ROUTE_KEY_LEN`].
+#[must_use]
+pub fn route_key(addr: &str) -> std::borrow::Cow<'_, str> {
+    if addr.len() > MAX_ROUTE_KEY_LEN {
+        return std::borrow::Cow::Borrowed(OVERLONG_ROUTE_KEY);
+    }
+    let already_normal =
+        addr.starts_with('/') && !addr.contains("//") && (addr.len() == 1 || !addr.ends_with('/'));
+    if already_normal {
+        return std::borrow::Cow::Borrowed(addr);
+    }
+    let mut out = String::with_capacity(addr.len() + 1);
+    for segment in addr.split('/').filter(|s| !s.is_empty()) {
+        out.push('/');
+        out.push_str(segment);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Read the address of an OSC *message* datagram without decoding it: the
+/// leading NUL-terminated string, if it starts with `/`, is at most
+/// [`MAX_ROUTE_KEY_LEN`] bytes, and is UTF-8. Bundles and anything else
+/// return `None`.
+#[must_use]
+pub fn peek_message_address(datagram: &[u8]) -> Option<&str> {
+    if datagram.first() != Some(&b'/') {
+        return None;
+    }
+    let window = &datagram[..datagram.len().min(MAX_ROUTE_KEY_LEN + 1)];
+    let nul = window.iter().position(|&b| b == 0)?;
+    std::str::from_utf8(&window[..nul]).ok()
+}
+
+/// Per-key "at most once per interval" gate with a bounded key table.
+/// When the table is full and no entry is stale, every new key shares one
+/// fallback slot.
+#[derive(Debug)]
+pub struct DiagnosticThrottle<K> {
+    last: HashMap<K, Instant>,
+    fallback: Option<Instant>,
+    capacity: usize,
+}
+
+impl<K: std::hash::Hash + Eq> DiagnosticThrottle<K> {
+    /// Throttle tracking at most `capacity` keys.
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            last: HashMap::new(),
+            fallback: None,
+            capacity,
+        }
+    }
+
+    /// `true` iff a diagnostic for `key` may be emitted at `now`.
+    pub fn allow(&mut self, key: K, now: Instant) -> bool {
+        if !self.last.contains_key(&key) && self.last.len() >= self.capacity {
+            self.last
+                .retain(|_, t| now.saturating_duration_since(*t) < RATE_LIMIT_DIAGNOSTIC_INTERVAL);
+        }
+        if let Some(t) = self.last.get_mut(&key) {
+            let mut slot = Some(*t);
+            let due = throttle(&mut slot, now);
+            if let Some(v) = slot {
+                *t = v;
             }
-            return RateDecision::Admit;
+            return due;
         }
-        let emit = throttle(&mut self.adapter_last_diagnostic, now);
-        RateDecision::Drop {
-            emit_diagnostic: emit,
+        if self.last.len() < self.capacity {
+            self.last.insert(key, now);
+            return true;
         }
+        throttle(&mut self.fallback, now)
     }
 }
 
@@ -571,22 +670,102 @@ mod tests {
     fn route_table_is_bounded_and_evicts_idle_addresses() {
         let t0 = Instant::now();
         let mut rl = InboundRateLimiter::new(ADAPTER_HARD_CAP_MSGS_PER_SEC);
+        // One message per millisecond stays under the adapter cap.
+        let at = |i: usize| t0 + Duration::from_millis(i as u64);
         for i in 0..MAX_TRACKED_ROUTES {
-            rl.admit(&format!("/r/{i}"), t0);
+            assert_eq!(rl.admit(&format!("/r/{i}"), at(i)), RateDecision::Admit);
         }
         assert_eq!(rl.tracked_routes(), MAX_TRACKED_ROUTES);
-        // A second later every bucket has refilled, so a new address
-        // evicts the idle ones instead of growing the table.
-        let t1 = t0 + Duration::from_secs(1);
+        // A second after the last message every bucket has refilled, so a
+        // new address evicts the idle ones instead of growing the table.
+        let t1 = at(MAX_TRACKED_ROUTES) + Duration::from_secs(1);
         assert_eq!(rl.admit("/fresh", t1), RateDecision::Admit);
-        assert!(rl.tracked_routes() <= MAX_TRACKED_ROUTES);
-        assert!(rl.tracked_routes() < 10);
+        assert_eq!(rl.tracked_routes(), 1);
     }
 
     #[test]
     fn per_route_limit_is_clamped_to_the_hard_cap() {
         assert_eq!(InboundRateLimiter::new(5000).per_route_limit(), 1000);
         assert_eq!(InboundRateLimiter::new(0).per_route_limit(), 1);
+    }
+
+    #[test]
+    fn route_key_collapses_empty_segments_and_caps_length() {
+        assert_eq!(route_key("/a/b"), "/a/b");
+        assert_eq!(route_key("//a//b/"), "/a/b");
+        assert_eq!(route_key("a/b"), "/a/b");
+        assert_eq!(route_key("/"), "/");
+        assert_eq!(route_key("///"), "/");
+        let long = format!("/{}", "x".repeat(MAX_ROUTE_KEY_LEN));
+        assert_eq!(route_key(&long), OVERLONG_ROUTE_KEY);
+    }
+
+    #[test]
+    fn address_spellings_share_one_budget() {
+        let t0 = Instant::now();
+        let mut rl = InboundRateLimiter::default();
+        let spellings = ["/a", "//a", "/a/", "//a//"];
+        let admitted = (0..200)
+            .filter(|i| rl.admit(spellings[i % spellings.len()], t0) == RateDecision::Admit)
+            .count();
+        assert_eq!(admitted, 100);
+        assert_eq!(rl.tracked_routes(), 1);
+    }
+
+    #[test]
+    fn overlong_addresses_share_one_bucket() {
+        let t0 = Instant::now();
+        let mut rl = InboundRateLimiter::default();
+        let admitted = (0..200)
+            .filter(|i| {
+                let addr = format!("/{}{i}", "x".repeat(MAX_ROUTE_KEY_LEN));
+                rl.admit(&addr, t0) == RateDecision::Admit
+            })
+            .count();
+        assert_eq!(admitted, 100);
+        assert_eq!(rl.tracked_routes(), 1);
+    }
+
+    #[test]
+    fn exhausted_adapter_cap_drops_without_growing_the_route_table() {
+        let t0 = Instant::now();
+        let mut rl = InboundRateLimiter::default();
+        for i in 0..ADAPTER_HARD_CAP_MSGS_PER_SEC {
+            assert_eq!(rl.admit(&format!("/r/{}", i % 10), t0), RateDecision::Admit);
+        }
+        let tracked = rl.tracked_routes();
+        for i in 0..5000 {
+            assert!(matches!(
+                rl.admit(&format!("/flood/{i}"), t0),
+                RateDecision::Drop { .. }
+            ));
+        }
+        assert_eq!(rl.tracked_routes(), tracked);
+    }
+
+    #[test]
+    fn peek_reads_a_message_address_without_decoding() {
+        assert_eq!(peek_message_address(b"/a/b\0\0\0\0,f\0\0"), Some("/a/b"));
+        assert_eq!(peek_message_address(b"#bundle\0"), None);
+        assert_eq!(peek_message_address(b"/no-terminator"), None);
+        let mut long = vec![b'/'; MAX_ROUTE_KEY_LEN + 8];
+        long.push(0);
+        assert_eq!(peek_message_address(&long), None);
+    }
+
+    #[test]
+    fn diagnostic_throttle_is_per_key_and_bounded() {
+        let t0 = Instant::now();
+        let mut th = DiagnosticThrottle::new(2);
+        assert!(th.allow("a", t0));
+        assert!(!th.allow("a", t0));
+        assert!(th.allow("b", t0));
+        // Table full of fresh keys: new keys share the fallback slot.
+        assert!(th.allow("c", t0));
+        assert!(!th.allow("d", t0));
+        let t1 = t0 + RATE_LIMIT_DIAGNOSTIC_INTERVAL;
+        assert!(th.allow("a", t1));
+        assert!(th.allow("e", t1));
     }
 
     #[test]

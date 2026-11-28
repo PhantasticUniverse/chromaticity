@@ -43,11 +43,18 @@ use rosc::{OscMessage, OscPacket, decoder};
 
 use crate::bindings::{BindError, OscDispatchSink, OscRouteBindings};
 use crate::defaults::{DEFAULT_INBOUND_BIND, DEFAULT_MAX_BUNDLE_DEPTH, DEFAULT_MAX_PACKET_BYTES};
-use crate::limits::{InboundRateLimiter, OscDiagnostic, RateDecision, SourceAllowlist};
+use crate::limits::{
+    DiagnosticThrottle, InboundRateLimiter, OscDiagnostic, RateDecision, SourceAllowlist,
+    peek_message_address, route_key,
+};
 
 /// Most recent [`OscDiagnostic`] records kept for operators; older ones
 /// are discarded first.
 pub const MAX_RETAINED_DIAGNOSTICS: usize = 64;
+
+/// Distinct sender IPs whose `osc-source-rejected` diagnostics are
+/// throttled individually; beyond this they share one slot.
+const MAX_THROTTLED_SOURCES: usize = 256;
 
 /// Maximum [`UdpOscAdapter::bind`] attempts before surrendering.
 ///
@@ -214,9 +221,10 @@ pub trait OscAdapter {
 /// [`OscDispatchSink`].
 ///
 /// The allowlist starts empty (ADR-013 §2: accept whatever reaches the
-/// bound socket); [`UdpOscAdapter::set_allowlist`] narrows it. Senders
-/// outside a non-empty list are dropped before decoding and counted as
-/// [`OscPacketOutcome::AllowlistRejected`]. Messages over a rate limit
+/// bound socket); [`UdpOscAdapter::set_allowlist`] narrows it. Datagrams
+/// from senders outside a non-empty list are counted as
+/// [`OscPacketOutcome::AllowlistRejected`] and dropped without an OSC
+/// decode. Messages over a rate limit
 /// are dropped individually; a packet whose every message was dropped
 /// counts as [`OscPacketOutcome::RateLimitedDropped`], and
 /// [`UdpOscAdapter::rate_limited_message_count`] counts single messages.
@@ -247,6 +255,7 @@ pub struct UdpOscAdapter {
     rate_limiter: InboundRateLimiter,
     rate_limited_messages: u64,
     diagnostics: VecDeque<OscDiagnostic>,
+    source_reject_throttle: DiagnosticThrottle<core::net::IpAddr>,
     current_state: OscAdapterState,
     health_state: OscHealthState,
     attempted_binds: u32,
@@ -334,6 +343,7 @@ impl UdpOscAdapter {
             rate_limiter: InboundRateLimiter::default(),
             rate_limited_messages: 0,
             diagnostics: VecDeque::new(),
+            source_reject_throttle: DiagnosticThrottle::new(MAX_THROTTLED_SOURCES),
             current_state: OscAdapterState::Unbound,
             health_state: OscHealthState::Healthy,
             attempted_binds: 0,
@@ -707,7 +717,7 @@ impl UdpOscAdapter {
                     self.rate_limited_messages = self.rate_limited_messages.saturating_add(1);
                     if emit_diagnostic {
                         self.push_diagnostic(OscDiagnostic::RateLimited {
-                            route: message.addr.clone(),
+                            route: route_key(&message.addr).into_owned(),
                         });
                     }
                 }
@@ -858,18 +868,19 @@ impl UdpOscAdapter {
         // restores Healthy from any prior Recovering / Degraded.
         self.consecutive_recv_failures = 0;
         self.health_state = OscHealthState::Healthy;
-        // ADR-013 §2: drop senders outside the allowlist before decoding
-        // further. The packet is only parsed to name the route in the
-        // diagnostic; nothing is dispatched.
+        // ADR-013 §2: drop senders outside the allowlist without decoding.
+        // Every rejection is counted; the diagnostic is throttled per sender
+        // and names the route only by peeking at a message's leading
+        // address string (bounded, no OSC decode).
         if !self.allowlist.permits(src_addr.ip()) {
-            let route = validate_packet(&self.recv_buf[..len])
-                .ok()
-                .and_then(|p| first_address(&p).map(str::to_owned));
-            self.push_diagnostic(OscDiagnostic::SourceRejected {
-                source: src_addr.ip(),
-                route,
-            });
             self.record_outcome(OscPacketOutcome::AllowlistRejected);
+            if self.source_reject_throttle.allow(src_addr.ip(), now) {
+                let route = peek_message_address(&self.recv_buf[..len]).map(str::to_owned);
+                self.push_diagnostic(OscDiagnostic::SourceRejected {
+                    source: src_addr.ip(),
+                    route,
+                });
+            }
             return Ok(true);
         }
         // Parse and validate first; bound routes then dispatch through
@@ -955,14 +966,6 @@ fn collect_messages<'a>(packet: &'a OscPacket, out: &mut Vec<&'a OscMessage>) {
                 collect_messages(child, out);
             }
         }
-    }
-}
-
-/// Address of the first message in `packet`, if any.
-fn first_address(packet: &OscPacket) -> Option<&str> {
-    match packet {
-        OscPacket::Message(message) => Some(message.addr.as_str()),
-        OscPacket::Bundle(bundle) => bundle.content.iter().find_map(first_address),
     }
 }
 
