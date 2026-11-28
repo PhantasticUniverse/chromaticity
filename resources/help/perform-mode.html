@@ -1228,14 +1228,13 @@ control-focused hotkeys take effect:</p>
 <a href="hotkeys-reference.html">Hotkey Reference</a>.</p>
 <h2 id="meta-controls">Meta Controls</h2>
 <p>The Meta Controls panel exposes the scene-agnostic colour and transform
-pipeline. A live Rust post-pass
-(<code>app/shell/src/commands/render.rs::apply_meta_color_pass</code>) applies the
+pipeline. A GPU post-pass (<code>engine/render/src/meta_pass.rs</code>) applies the
 nine active controls — <code>invert</code>, <code>brightness</code>, <code>gamma</code>, <code>contrast</code>,
 <code>hue</code>, <code>saturation</code>, <code>vert mirror</code>, <code>hor mirror</code>, and <code>limit colors</code> —
-directly to <code>render_gpu_frame</code>, so the adjustments carry through to both
-the Perform preview and stage output. Dedicated GPU shader <code>_Meta*</code>
-uniforms and custom duotone swatch anchors remain planned for a future
-render pass. The hotkeys <code>M</code> / <code>B</code> / <code>G</code> / <code>C</code> / <code>H</code> / <code>Y</code> enter modal
+to every frame <code>render_gpu_frame</code> produces, so the adjustments carry
+through to both the Perform preview and stage output. When every control
+is at its default the pass is skipped. Scene-side <code>_Meta*</code> shader
+uniforms and custom duotone swatch anchors remain planned. The hotkeys <code>M</code> / <code>B</code> / <code>G</code> / <code>C</code> / <code>H</code> / <code>Y</code> enter modal
 slider-adjust mode against the matching meta control; <code>Esc</code> exits.</p>
 <h2 id="the-preview-hero">The Preview hero</h2>
 <p>The Preview hero shows the live render output. It mirrors the actual

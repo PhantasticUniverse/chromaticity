@@ -11,9 +11,9 @@
 
 use chromaticity_audio::{AudioUniformSnapshot, SynAudioEnvelopeBank, SynAudioEnvelopes};
 use chromaticity_render::{
-    CachedMultipass, CachedSinglePass, MediaKind, MultipassRenderer, MultipassSpec, PassDef,
-    PassInputBinding, TargetFormat, TransitionOrchestrator, UniformInput, UniformValue,
-    resolve_includes_multi,
+    CachedMultipass, CachedSinglePass, MediaKind, MetaColorConfig, MetaPostPass, MultipassRenderer,
+    MultipassSpec, PassDef, PassInputBinding, TargetFormat, TransitionOrchestrator, UniformInput,
+    UniformValue, resolve_includes_multi,
 };
 use chromaticity_scene::loader::parse_scene_json;
 use serde::{Deserialize, Serialize};
@@ -621,6 +621,8 @@ pub struct GpuPreviewEngine {
     last_elapsed_secs: f32,
     transition_orchestrator: TransitionOrchestrator,
     resource_dir: Option<PathBuf>,
+    /// GPU Meta Controls post-pass, built on the first non-identity frame.
+    meta_pass: Option<MetaPostPass>,
 }
 
 impl Default for GpuPreviewEngine {
@@ -657,6 +659,7 @@ impl GpuPreviewEngine {
             last_elapsed_secs: 0.0,
             transition_orchestrator: TransitionOrchestrator::new(idle_spec),
             resource_dir: None,
+            meta_pass: None,
         }
     }
 
@@ -888,6 +891,34 @@ impl GpuPreviewEngine {
         controls: [f32; 16],
         bpm_override: &BpmOverrideState,
     ) -> Result<Vec<u8>, String> {
+        self.render_frame_with_meta(
+            width,
+            height,
+            elapsed_secs,
+            frame,
+            audio,
+            controls,
+            bpm_override,
+            &MetaColorConfig::default(),
+        )
+    }
+
+    /// [`Self::render_frame_with_bpm`] plus the Meta Controls post-pass,
+    /// run on the GPU before the single readback. An identity `meta` takes
+    /// exactly the plain readback path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_frame_with_meta(
+        &mut self,
+        width: u32,
+        height: u32,
+        elapsed_secs: f32,
+        frame: u64,
+        audio: &AudioUniformSnapshot,
+        controls: [f32; 16],
+        bpm_override: &BpmOverrideState,
+        meta: &MetaColorConfig,
+    ) -> Result<Vec<u8>, String> {
+        let apply_meta = !meta.is_identity();
         let (scene_id, fragment_source, extra_passes) = match &self.state {
             GpuRenderState::Idle => return Err("gpu renderer is idle (no active main.glsl)".into()),
             GpuRenderState::Error { message, .. } => return Err(message.clone()),
@@ -1030,9 +1061,16 @@ impl GpuPreviewEngine {
             } else {
                 1
             };
-            let result = cache
-                .render_frames(renderer, &uniforms, frames)
-                .map_err(|err| format!("multipass render failed: {err}"));
+            let result = if apply_meta {
+                cache
+                    .render_frames_to_texture(renderer, &uniforms, frames)
+                    .and_then(|tex| {
+                        MetaPostPass::read_through(&mut self.meta_pass, renderer, tex, meta)
+                    })
+            } else {
+                cache.render_frames(renderer, &uniforms, frames)
+            }
+            .map_err(|err| format!("multipass render failed: {err}"));
             if result.is_ok() {
                 if self.cached_multipass.len() >= MAX_CACHED_MULTIPASS_SIZES {
                     self.cached_multipass.remove(0);
@@ -1103,7 +1141,16 @@ impl GpuPreviewEngine {
             return Err("cached GPU pipeline unavailable".into());
         };
 
-        match cached.render(renderer, (w, h), &uniforms) {
+        let rendered = if apply_meta {
+            cached
+                .render_to_texture(renderer, (w, h), &uniforms)
+                .and_then(|tex| {
+                    MetaPostPass::read_through(&mut self.meta_pass, renderer, tex, meta)
+                })
+        } else {
+            cached.render(renderer, (w, h), &uniforms)
+        };
+        match rendered {
             Ok(bytes) => {
                 let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
                 if let GpuRenderState::Active {
@@ -1920,6 +1967,171 @@ void main() {
             "multipass scene rendered all-black"
         );
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// Render the same frame plain and with a non-identity Meta config, and
+    /// check the GPU post-pass equals the CPU reference applied to the
+    /// plain frame (1 LSB tolerance; alpha exact).
+    fn assert_gpu_meta_matches_cpu(engine: &mut GpuPreviewEngine, w: u32, h: u32) {
+        let audio = AudioUniformSnapshot::default();
+        let bpm = BpmOverrideState::default();
+        let meta = MetaColorConfig {
+            invert: true,
+            gamma: 1.7,
+            hue_offset: 0.3,
+            saturation: 1.5,
+            hor_mirror: true,
+            vert_mirror: true,
+            ..MetaColorConfig::default()
+        };
+        let plain = engine
+            .render_frame_with_meta(
+                w,
+                h,
+                1.0,
+                1,
+                &audio,
+                [0.5; 16],
+                &bpm,
+                &MetaColorConfig::default(),
+            )
+            .expect("plain frame");
+        let gpu = engine
+            .render_frame_with_meta(w, h, 1.0, 1, &audio, [0.5; 16], &bpm, &meta)
+            .expect("meta frame");
+        let mut cpu = plain.clone();
+        chromaticity_render::apply_meta_color_pass(&mut cpu, w, h, &meta);
+        assert_eq!(gpu.len(), cpu.len());
+        assert_ne!(gpu, plain, "meta pass must change the frame");
+        for (i, (g, c)) in gpu.iter().zip(&cpu).enumerate() {
+            let tol = if i % 4 == 3 { 0 } else { 1 };
+            assert!(g.abs_diff(*c) <= tol, "byte {i}: gpu {g} cpu {c}");
+        }
+    }
+
+    #[test]
+    fn single_pass_meta_runs_on_gpu_and_matches_cpu_reference() {
+        let mut engine = GpuPreviewEngine::new();
+        engine.set_inline_shader("meta-single".into(), SAMPLE_SHADER.into());
+        assert_gpu_meta_matches_cpu(&mut engine, 61, 35);
+    }
+
+    #[test]
+    fn multipass_meta_runs_on_gpu_and_matches_cpu_reference() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "chromaticity-meta-multipass-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let header = "#version 450\nlayout(location = 0) in vec2 uv;\nlayout(location = 0) out vec4 fragColor;\n";
+        std::fs::write(
+            tmp_dir.join("scene.json"),
+            r#"{ "TITLE": "Meta Multipass", "CREDIT": "Chromaticity", "DESCRIPTION": "t",
+                 "PASSES": [ { "TARGET": "pass0" } ] }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_dir.join("pass0.glsl"),
+            format!(
+                "{header}void main() {{ fragColor = vec4(uv.x, uv.y * uv.y, 1.0 - uv.x, 1.0); }}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_dir.join("main.glsl"),
+            format!(
+                "{header}layout(set = 0, binding = 1) uniform texture2D pass0_tex;\n\
+                 layout(set = 0, binding = 2) uniform sampler pass0_samp;\n\
+                 void main() {{ fragColor = texture(sampler2D(pass0_tex, pass0_samp), uv); }}\n"
+            ),
+        )
+        .unwrap();
+        let mut engine = GpuPreviewEngine::new();
+        engine.set_scene("meta-multipass".into(), &tmp_dir);
+        assert_gpu_meta_matches_cpu(&mut engine, 61, 35);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// Manual visual check for the GPU Meta post-pass: renders a bundled
+    /// scene plain and once per Meta control, writing binary PPMs to
+    /// `CHROMA_META_DUMP_DIR`. Run with
+    /// `CHROMA_META_DUMP_DIR=<dir> cargo test -p chromaticity-app --lib
+    /// meta_pass_visual_dump -- --ignored`.
+    #[test]
+    #[ignore = "manual visual check; writes files"]
+    fn meta_pass_visual_dump() {
+        let Ok(out) = std::env::var("CHROMA_META_DUMP_DIR") else {
+            eprintln!("CHROMA_META_DUMP_DIR unset; nothing written");
+            return;
+        };
+        let out = PathBuf::from(out);
+        std::fs::create_dir_all(&out).unwrap();
+        let scene_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../resources/scenes/library/gm-dyson-prismatic-lotus.chroma");
+        let mut engine = GpuPreviewEngine::new();
+        engine.set_resource_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources"));
+        engine.set_scene("lotus".into(), &scene_dir);
+        let (w, h) = (480u32, 270u32);
+        let d = MetaColorConfig::default();
+        let configs = [
+            ("00-plain", d),
+            ("01-invert", MetaColorConfig { invert: true, ..d }),
+            (
+                "02-brightness",
+                MetaColorConfig {
+                    brightness: 0.25,
+                    ..d
+                },
+            ),
+            ("03-gamma", MetaColorConfig { gamma: 2.2, ..d }),
+            ("04-contrast", MetaColorConfig { contrast: 1.8, ..d }),
+            (
+                "05-hue",
+                MetaColorConfig {
+                    hue_offset: 0.33,
+                    ..d
+                },
+            ),
+            (
+                "06-saturation",
+                MetaColorConfig {
+                    saturation: 0.0,
+                    ..d
+                },
+            ),
+            (
+                "07-vert-mirror",
+                MetaColorConfig {
+                    vert_mirror: true,
+                    ..d
+                },
+            ),
+            (
+                "08-hor-mirror",
+                MetaColorConfig {
+                    hor_mirror: true,
+                    ..d
+                },
+            ),
+            (
+                "09-limit-colors",
+                MetaColorConfig {
+                    limit_colors: true,
+                    ..d
+                },
+            ),
+        ];
+        let audio = AudioUniformSnapshot::default();
+        let bpm = BpmOverrideState::default();
+        for (name, meta) in configs {
+            let gpu = engine
+                .render_frame_with_meta(w, h, 2.5, 150, &audio, [0.5; 16], &bpm, &meta)
+                .expect("render");
+            let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+            ppm.extend(gpu.chunks_exact(4).flat_map(|px| [px[0], px[1], px[2]]));
+            std::fs::write(out.join(format!("{name}.ppm")), ppm).unwrap();
+        }
     }
 
     #[test]

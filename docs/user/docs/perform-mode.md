@@ -50,14 +50,13 @@ The full operator hotkey vocabulary lives at
 ## Meta Controls
 
 The Meta Controls panel exposes the scene-agnostic colour and transform
-pipeline. A live Rust post-pass
-(`app/shell/src/commands/render.rs::apply_meta_color_pass`) applies the
+pipeline. A GPU post-pass (`engine/render/src/meta_pass.rs`) applies the
 nine active controls — `invert`, `brightness`, `gamma`, `contrast`,
 `hue`, `saturation`, `vert mirror`, `hor mirror`, and `limit colors` —
-directly to `render_gpu_frame`, so the adjustments carry through to both
-the Perform preview and stage output. Dedicated GPU shader `_Meta*`
-uniforms and custom duotone swatch anchors remain planned for a future
-render pass. The hotkeys `M` / `B` / `G` / `C` / `H` / `Y` enter modal
+to every frame `render_gpu_frame` produces, so the adjustments carry
+through to both the Perform preview and stage output. When every control
+is at its default the pass is skipped. Scene-side `_Meta*` shader
+uniforms and custom duotone swatch anchors remain planned. The hotkeys `M` / `B` / `G` / `C` / `H` / `Y` enter modal
 slider-adjust mode against the matching meta control; `Esc` exits.
 
 ## The Preview hero

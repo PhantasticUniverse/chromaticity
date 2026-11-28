@@ -45,6 +45,10 @@ development. Highlights since initial scaffolding:
   the current level), Settings lists real output monitors and each input's real
   channel pairs, and the Sources camera list shows the cameras live capture uses.
 
+- Meta Controls run on the GPU: the colour / mirror post-pass is a WGSL pass
+  before the single frame readback instead of a CPU loop after it (13.5 ms →
+  under 0.1 ms extra at 1280×720 on the dev Mac). Output matches the previous
+  CPU pass within one 8-bit step per channel.
 - OSC sender allowlist and rate limits (ADR-013 §2–3): **Allowed senders** in
   the OSC view takes addresses or CIDR blocks and drops datagrams from anyone
   else; each OSC address is limited to 100 msg/s and the adapter to 1000 msg/s.

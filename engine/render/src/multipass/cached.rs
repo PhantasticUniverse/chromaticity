@@ -139,6 +139,24 @@ impl CachedMultipass {
         uniforms: &[UniformInput],
         frames: u32,
     ) -> Result<Vec<u8>, RenderError> {
+        let texture = self.render_frames_to_texture(renderer, uniforms, frames)?;
+        readback_texture(&renderer.device, &renderer.queue, texture)
+    }
+
+    /// Advance `frames` frames like [`CachedMultipass::render_frames`] but
+    /// leave the final pass's output on the GPU and return it (no
+    /// readback). The texture is only valid until the next render call.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`CachedMultipass::render_frames`] minus the readback
+    /// variants.
+    pub fn render_frames_to_texture(
+        &mut self,
+        renderer: &MultipassRenderer,
+        uniforms: &[UniformInput],
+        frames: u32,
+    ) -> Result<&wgpu::Texture, RenderError> {
         if frames == 0 {
             return Err(RenderError::EmptyPassList);
         }
@@ -205,8 +223,7 @@ impl CachedMultipass {
         let Some(final_pass) = self.passes.last() else {
             return Err(RenderError::EmptyPassList);
         };
-        let final_texture = &self.textures[write_slot(final_pass, last_parity)];
-        readback_texture(&renderer.device, &renderer.queue, final_texture)
+        Ok(&self.textures[write_slot(final_pass, last_parity)])
     }
 }
 

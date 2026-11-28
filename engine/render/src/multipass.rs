@@ -845,6 +845,41 @@ impl CachedSinglePass {
         target_size: (u32, u32),
         uniforms: &[UniformInput],
     ) -> Result<Vec<u8>, RenderError> {
+        self.encode_frame(renderer, target_size, uniforms, true)?;
+        self.read_mapped(renderer)
+    }
+
+    /// Render one frame into the cached target and leave it on the GPU
+    /// (no readback). Use [`CachedSinglePass::texture`] to consume it, e.g.
+    /// as the source of a post-pass or a swapchain blit.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`CachedSinglePass::render`] minus the readback variants.
+    pub fn render_to_texture(
+        &mut self,
+        renderer: &MultipassRenderer,
+        target_size: (u32, u32),
+        uniforms: &[UniformInput],
+    ) -> Result<&wgpu::Texture, RenderError> {
+        self.encode_frame(renderer, target_size, uniforms, false)?;
+        Ok(&self.target_texture)
+    }
+
+    /// The cached render target (`Rgba8Unorm`, `TEXTURE_BINDING`), holding
+    /// the most recently rendered frame.
+    #[must_use]
+    pub fn texture(&self) -> &wgpu::Texture {
+        &self.target_texture
+    }
+
+    fn encode_frame(
+        &mut self,
+        renderer: &MultipassRenderer,
+        target_size: (u32, u32),
+        uniforms: &[UniformInput],
+        copy_to_readback: bool,
+    ) -> Result<(), RenderError> {
         if target_size.0 == 0 || target_size.1 == 0 {
             return Err(RenderError::TargetSizeInvalid(target_size));
         }
@@ -906,6 +941,10 @@ impl CachedSinglePass {
             rpass.set_bind_group(1, renderer.media.bind_group(), &[]);
             rpass.draw(0..3, 0..1);
         }
+        if !copy_to_readback {
+            renderer.queue.submit(Some(encoder.finish()));
+            return Ok(());
+        }
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.target_texture,
@@ -928,7 +967,11 @@ impl CachedSinglePass {
             },
         );
         renderer.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
 
+    fn read_mapped(&self, renderer: &MultipassRenderer) -> Result<Vec<u8>, RenderError> {
+        let (width, height) = self.target_size;
         let buffer_slice = self.readback_buffer.slice(..);
         let (sender, receiver) = channel();
         buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
@@ -981,7 +1024,9 @@ fn allocate_cached_targets(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
