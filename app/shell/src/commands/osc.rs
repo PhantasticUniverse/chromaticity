@@ -40,8 +40,10 @@
 //! type matches the project's existing handler shape for forward-compat
 //! with future wiring that might surface adapter-mutex-poisoned conditions.
 
+use chromaticity_observability::catalog::OscPacketOutcome;
 use chromaticity_osc_adapter::adapter::{OscAdapter, OscHealthState as AdapterOscHealthState};
 use chromaticity_osc_adapter::bindings::{OscDispatchAction, OscRuntimeCommand};
+use chromaticity_osc_adapter::limits::SourceAllowlist;
 use chromaticity_osc_adapter::route_registry::OscRouteError;
 use chromaticity_osc_adapter::sender::{OscArg, OscSender};
 use chromaticity_runtime::{
@@ -92,6 +94,13 @@ fn osc_health_snapshot_impl(app: &AppState) -> Result<OscHealthSnapshot, String>
         attempted_binds: adapter.attempted_binds(),
         local_addr: adapter.local_addr().map(|addr| addr.to_string()),
         compat_alias_emits,
+        allowlist_rejected: adapter.packet_outcome_count(OscPacketOutcome::AllowlistRejected),
+        rate_limited_messages: adapter.rate_limited_message_count(),
+        recent_diagnostics: adapter
+            .recent_diagnostics()
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
     })
 }
 
@@ -435,11 +444,17 @@ pub(crate) fn configure_live_osc_adapter(app: &AppState) -> Result<(), String> {
         guard.snapshot()
     };
 
+    // Parse before touching the live adapter so a bad entry leaves the
+    // current binding and allowlist in place.
+    let allowlist =
+        SourceAllowlist::parse(&settings.allowed_sources).map_err(|err| err.to_string())?;
+
     // --- Inbound adapter ---
     let mut adapter = match app.osc_adapter.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
+    adapter.set_allowlist(allowlist);
     adapter.clear_route_bindings();
     for route in route_snapshot {
         if let Some(target) = route.bind_target.as_deref() {
@@ -917,6 +932,50 @@ mod tests {
         assert_eq!(snapshot.attempted_binds, 1);
         let bound_string = bound.to_string();
         assert_eq!(snapshot.local_addr.as_deref(), Some(bound_string.as_str()));
+    }
+
+    #[test]
+    fn configured_allowlist_rejects_loopback_sender_and_reports_it() {
+        let app = AppState::new();
+        {
+            let mut settings = app.settings.lock().unwrap();
+            settings.osc.port = 0;
+            settings.osc.allowed_sources = vec!["10.0.0.0/8".to_string()];
+        }
+        configure_live_osc_adapter(&app).expect("valid settings configure");
+        let bound = app.osc_adapter.lock().unwrap().local_addr().unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let packet = rosc::encoder::encode(&rosc::OscPacket::Message(rosc::OscMessage {
+            addr: "/controls/scene/hue".to_string(),
+            args: vec![],
+        }))
+        .unwrap();
+        sender.send_to(&packet, bound).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let mut snapshot = osc_health_snapshot_impl(&app).unwrap();
+        while snapshot.allowlist_rejected == 0 && std::time::Instant::now() < deadline {
+            app.osc_adapter.lock().unwrap().poll().unwrap();
+            std::thread::yield_now();
+            snapshot = osc_health_snapshot_impl(&app).unwrap();
+        }
+        assert_eq!(snapshot.allowlist_rejected, 1);
+        assert_eq!(snapshot.rate_limited_messages, 0);
+        assert_eq!(
+            snapshot.recent_diagnostics,
+            vec!["osc-source-rejected: 127.0.0.1 -> /controls/scene/hue".to_string()]
+        );
+    }
+
+    #[test]
+    fn malformed_allowlist_leaves_the_live_adapter_untouched() {
+        let app = AppState::new();
+        let bound = bind_app_osc_ephemeral(&app);
+        app.settings.lock().unwrap().osc.allowed_sources = vec!["10.0.0/8".to_string()];
+        let err = configure_live_osc_adapter(&app).expect_err("malformed entry rejected");
+        assert!(err.contains("10.0.0/8"), "{err}");
+        let adapter = app.osc_adapter.lock().unwrap();
+        assert_eq!(adapter.local_addr(), Some(bound), "binding kept");
+        assert!(adapter.allowlist_is_empty(), "previous allowlist kept");
     }
 
     #[test]

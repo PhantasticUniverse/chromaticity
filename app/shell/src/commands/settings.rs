@@ -45,6 +45,11 @@ fn get_settings_impl(app: &AppState) -> Result<SettingsPayload, String> {
 /// temp-file scaffold.
 fn set_settings_impl(app: &AppState, settings: SettingsPayload) -> Result<(), String> {
     let engine: chromaticity_runtime::settings::Settings = settings.into();
+    // Reject a malformed OSC allowlist before persisting it: saving it
+    // would leave the adapter on its previous list while the settings
+    // file claims otherwise.
+    chromaticity_osc_adapter::limits::SourceAllowlist::parse(&engine.osc.allowed_sources)
+        .map_err(|err| format!("OSC allowed senders: {err}"))?;
     let path_guard = match app.settings_path.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
@@ -236,6 +241,7 @@ mod tests {
                 rx_enabled: true,
                 dual_emit_enabled: true,
                 dual_emit_until: Some("2027-01-01T00:00:00Z".to_string()),
+                allowed_sources: vec!["192.168.1.0/24".to_string()],
             },
             tempo: TempoSettingsPayload {
                 ableton_link_enabled: false,
@@ -277,6 +283,20 @@ mod tests {
         set_settings_impl(&app, payload.clone()).unwrap();
         let back = get_settings_impl(&app).unwrap();
         assert_eq!(back, payload);
+    }
+
+    #[test]
+    fn set_settings_rejects_a_malformed_osc_allowlist_without_saving() {
+        let app = AppState::new();
+        let mut payload = nondefault_payload();
+        payload.osc.allowed_sources = vec!["192.168.1.0/24".to_string(), "nope".to_string()];
+        let err = set_settings_impl(&app, payload).expect_err("malformed entry rejected");
+        assert!(
+            err.contains("OSC allowed senders") && err.contains("nope"),
+            "{err}"
+        );
+        let back = get_settings_impl(&app).unwrap();
+        assert!(back.osc.allowed_sources.is_empty(), "document unchanged");
     }
 
     #[test]

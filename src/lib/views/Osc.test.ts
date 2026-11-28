@@ -173,6 +173,9 @@ describe('Osc view', () => {
           attempted_binds: 0,
           local_addr: null,
           compat_alias_emits: 0n,
+          allowlist_rejected: 0n,
+          rate_limited_messages: 0n,
+          recent_diagnostics: [],
         });
       }
       // Other commands (osc_routes_snapshot, get_settings) keep the
@@ -243,6 +246,45 @@ describe('Osc view', () => {
     const outPort = getByLabelText(/OSC send port/i) as HTMLInputElement;
     await fireEvent.input(outPort, { target: { value: '9101' } });
     expect(settingsStore.snapshot.osc.out_port).toBe(9101);
+  });
+
+  it('commits a valid allowed-senders list and rejects a malformed one', async () => {
+    const { getByLabelText, container } = render(Osc);
+    const input = getByLabelText('OSC allowed senders') as HTMLInputElement;
+    expect(input.value).toBe('');
+
+    await fireEvent.change(input, { target: { value: '192.168.1.0/24, 10.0.0.5' } });
+    expect(settingsStore.snapshot.osc.allowed_sources).toEqual(['192.168.1.0/24', '10.0.0.5']);
+    expect(input).toHaveAttribute('aria-invalid', 'false');
+
+    await fireEvent.change(input, { target: { value: '192.168.1' } });
+    expect(input).toHaveAttribute('aria-invalid', 'true');
+    expect(container.querySelector('.osc-view__invalid')?.textContent).toContain('192.168.1');
+    // The malformed draft never reaches the store.
+    expect(settingsStore.snapshot.osc.allowed_sources).toEqual(['192.168.1.0/24', '10.0.0.5']);
+  });
+
+  it('shows the enforcement counters and recent rejections from the snapshot', async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'osc_health_snapshot') {
+        return Promise.resolve({
+          state: 'Healthy',
+          attempted_binds: 1,
+          local_addr: '127.0.0.1:9000',
+          compat_alias_emits: 0n,
+          allowlist_rejected: 3n,
+          rate_limited_messages: 42n,
+          recent_diagnostics: ['osc-source-rejected: 10.1.2.3 -> /controls/scene/hue'],
+        });
+      }
+      return new Promise(() => {});
+    });
+    const { findByText, getByLabelText } = render(Osc);
+    expect(await findByText('42')).toBeInTheDocument();
+    expect(await findByText('3')).toBeInTheDocument();
+    expect(getByLabelText('recent OSC rejections')).toHaveTextContent(
+      'osc-source-rejected: 10.1.2.3 -> /controls/scene/hue',
+    );
   });
 
   it('renders the live routes when the oscStore exposes them with a bind action', async () => {

@@ -30,4 +30,9 @@ dual_emit_enabled: boolean,
  * Optional dual-emit deadline (RFC3339); after it, dual-emit
  * stops even when enabled. `None` = no deadline.
  */
-dual_emit_until: string | null, };
+dual_emit_until: string | null,
+/**
+ * ADR-013 §2 inbound source allowlist (addresses or CIDR blocks).
+ * Empty accepts every sender that can reach the bound interface.
+ */
+allowed_sources: Array<string>, };

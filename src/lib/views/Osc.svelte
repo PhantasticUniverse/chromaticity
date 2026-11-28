@@ -46,6 +46,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   //   - Live log is a hardcoded fixture; real streaming is Phase-3.
   //   - Direction filter chips work locally (no IPC).
   import { invoke } from '@tauri-apps/api/core';
+  import { untrack } from 'svelte';
 
   import {
     OSC_AUDIO_VAR_FAMILIES,
@@ -54,6 +55,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     OSC_ROUTES,
     type OscFamily,
   } from '../data/osc-routes';
+  import { parseAllowlistDraft } from '../data/oscAllowlist';
   import ErrorMessage from '../ErrorMessage.svelte';
   import type { OscHealthSnapshot } from '../ipc/bindings';
   import type { OscRouteFamilyPayload } from '../ipc/bindings/OscRouteFamilyPayload';
@@ -138,20 +140,31 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     });
   });
 
-  $effect(() => {
-    void (async () => {
-      try {
-        healthSnapshot = await invoke<OscHealthSnapshot>('osc_health_snapshot');
-      } catch (err) {
-        const parsed = toIpcError(err, 'osc_health_snapshot');
-        if (parsed.kind === 'invoke_unavailable') {
-          browserPreviewMode = true;
-          healthError = null;
-        } else {
-          healthError = parsed.message;
-        }
+  // Re-read once a second so the allowlist / rate-limit counters stay
+  // current while the view is open.
+  const HEALTH_REFRESH_MS = 1000;
+
+  async function loadHealth(): Promise<void> {
+    try {
+      healthSnapshot = await invoke<OscHealthSnapshot>('osc_health_snapshot');
+      healthError = null;
+    } catch (err) {
+      const parsed = toIpcError(err, 'osc_health_snapshot');
+      if (parsed.kind === 'invoke_unavailable') {
+        browserPreviewMode = true;
+        healthError = null;
+      } else {
+        healthError = parsed.message;
       }
-    })();
+    }
+  }
+
+  $effect(() => {
+    void loadHealth();
+    const timer = setInterval(() => {
+      if (!untrack(() => browserPreviewMode)) void loadHealth();
+    }, HEALTH_REFRESH_MS);
+    return () => clearInterval(timer);
   });
 
   $effect(() => {
@@ -167,6 +180,20 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   const rxEnabled = $derived(settingsStore.snapshot.osc.rx_enabled);
   const dualEmitEnabled = $derived(settingsStore.snapshot.osc.dual_emit_enabled);
   const dualEmitUntil = $derived(settingsStore.snapshot.osc.dual_emit_until);
+
+  const allowedSources = $derived(settingsStore.snapshot.osc.allowed_sources);
+  let allowlistError = $state<string | null>(null);
+
+  function commitAllowlist(event: Event): void {
+    const input = event.currentTarget as HTMLInputElement;
+    const parsed = parseAllowlistDraft(input.value);
+    if (!parsed.ok) {
+      allowlistError = parsed.error;
+      return;
+    }
+    allowlistError = null;
+    settingsStore.update({ osc: { allowed_sources: [...parsed.entries] } });
+  }
 
   function updateLocalIp(event: Event): void {
     const value = (event.currentTarget as HTMLInputElement).value;
@@ -301,7 +328,18 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           </dd>
           <dt>attempted binds</dt>
           <dd><code>{healthSnapshot.attempted_binds}</code></dd>
+          <dt>rejected senders</dt>
+          <dd><code>{healthSnapshot.allowlist_rejected.toString()}</code></dd>
+          <dt>rate-limited msgs</dt>
+          <dd><code>{healthSnapshot.rate_limited_messages.toString()}</code></dd>
         </dl>
+        {#if healthSnapshot.recent_diagnostics.length > 0}
+          <ul class="osc-view__diagnostics" aria-label="recent OSC rejections">
+            {#each healthSnapshot.recent_diagnostics.slice(-5) as line, i (i)}
+              <li><code>{line}</code></li>
+            {/each}
+          </ul>
+        {/if}
       {:else}
         <p class="osc-view__muted">loading…</p>
       {/if}
@@ -323,6 +361,27 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           aria-label="OSC listen IP"
         />
       </label>
+      <label class="osc-view__field">
+        <span class="osc-view__caps">allowed senders</span>
+        <input
+          type="text"
+          class="osc-view__input"
+          value={allowedSources.join(', ')}
+          onchange={commitAllowlist}
+          placeholder="any sender"
+          aria-label="OSC allowed senders"
+          aria-invalid={allowlistError !== null}
+          aria-describedby="osc-allowlist-hint"
+        />
+      </label>
+      <p class="osc-view__hint" id="osc-allowlist-hint">
+        {#if allowlistError}
+          <span class="osc-view__invalid">{allowlistError}</span>
+        {:else}
+          Addresses or CIDR blocks, comma-separated (e.g. 192.168.1.0/24). Empty accepts every
+          sender. Each OSC address is limited to 100 msg/s, and all inbound traffic to 1000 msg/s.
+        {/if}
+      </p>
       <label class="osc-view__field">
         <span class="osc-view__caps">listen port</span>
         <input
@@ -759,6 +818,24 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 
   .osc-view__health-dl dd {
     margin: 0;
+  }
+
+  .osc-view__diagnostics {
+    list-style: none;
+    margin: var(--space-xs) 0 0;
+    padding: 0;
+    display: grid;
+    gap: 2px;
+    font-size: var(--font-size-body-xs);
+    color: var(--color-text-2);
+  }
+
+  .osc-view__diagnostics code {
+    overflow-wrap: anywhere;
+  }
+
+  .osc-view__invalid {
+    color: var(--color-signal-red);
   }
 
   .osc-view__field {

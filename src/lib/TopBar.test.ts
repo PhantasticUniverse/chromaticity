@@ -416,6 +416,9 @@ describe('TopBar shell component', () => {
         attempted_binds: 1,
         local_addr: '127.0.0.1:9000',
         compat_alias_emits: 0n,
+        allowlist_rejected: 0n,
+        rate_limited_messages: 0n,
+        recent_diagnostics: [],
       };
       oscHealthStore.snapshot = snapshot;
       const { container } = render(TopBar);
@@ -431,6 +434,9 @@ describe('TopBar shell component', () => {
         attempted_binds: 3,
         local_addr: null,
         compat_alias_emits: 0n,
+        allowlist_rejected: 0n,
+        rate_limited_messages: 0n,
+        recent_diagnostics: [],
       };
       const { container } = render(TopBar);
       await Promise.resolve();
@@ -444,6 +450,9 @@ describe('TopBar shell component', () => {
         attempted_binds: 17,
         local_addr: null,
         compat_alias_emits: 0n,
+        allowlist_rejected: 0n,
+        rate_limited_messages: 0n,
+        recent_diagnostics: [],
       };
       const { container } = render(TopBar);
       await Promise.resolve();

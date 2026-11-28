@@ -526,6 +526,15 @@ pub struct OscHealthSnapshot {
     /// the outbound sender since it was created. Zero when dual-emit
     /// is disabled. Resets to zero when the sender is reconfigured.
     pub compat_alias_emits: u64,
+    /// Datagrams dropped because the sender is outside the ADR-013 §2
+    /// allowlist, since the adapter was created.
+    pub allowlist_rejected: u64,
+    /// Individual messages dropped by an ADR-013 §3 rate limit, since
+    /// the adapter was created.
+    pub rate_limited_messages: u64,
+    /// Most recent `osc-source-rejected` / `osc-rate-limited`
+    /// diagnostics, oldest first, as display strings.
+    pub recent_diagnostics: Vec<String>,
 }
 
 /// IPC-facing readiness flag for snapshot axes that need an
@@ -1700,6 +1709,9 @@ pub struct OscSettingsPayload {
     /// Optional dual-emit deadline (RFC3339); after it, dual-emit
     /// stops even when enabled. `None` = no deadline.
     pub dual_emit_until: Option<String>,
+    /// ADR-013 §2 inbound source allowlist (addresses or CIDR blocks).
+    /// Empty accepts every sender that can reach the bound interface.
+    pub allowed_sources: Vec<String>,
 }
 
 impl From<chromaticity_runtime::settings::OscSettings> for OscSettingsPayload {
@@ -1713,6 +1725,7 @@ impl From<chromaticity_runtime::settings::OscSettings> for OscSettingsPayload {
             rx_enabled: s.rx_enabled,
             dual_emit_enabled: s.dual_emit_enabled,
             dual_emit_until: s.dual_emit_until,
+            allowed_sources: s.allowed_sources,
         }
     }
 }
@@ -1728,6 +1741,7 @@ impl From<OscSettingsPayload> for chromaticity_runtime::settings::OscSettings {
             rx_enabled: p.rx_enabled,
             dual_emit_enabled: p.dual_emit_enabled,
             dual_emit_until: p.dual_emit_until,
+            allowed_sources: p.allowed_sources,
         }
     }
 }

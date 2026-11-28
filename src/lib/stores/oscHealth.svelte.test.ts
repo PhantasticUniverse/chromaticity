@@ -26,6 +26,9 @@ const SAMPLE_HEALTHY: OscHealthSnapshot = {
   attempted_binds: 1,
   local_addr: '0.0.0.0:9000',
   compat_alias_emits: 0n,
+  allowlist_rejected: 0n,
+  rate_limited_messages: 0n,
+  recent_diagnostics: [],
 };
 
 const SAMPLE_RECOVERING: OscHealthSnapshot = {
@@ -33,6 +36,9 @@ const SAMPLE_RECOVERING: OscHealthSnapshot = {
   attempted_binds: 3,
   local_addr: null,
   compat_alias_emits: 0n,
+  allowlist_rejected: 0n,
+  rate_limited_messages: 0n,
+  recent_diagnostics: [],
 };
 
 describe('oscHealthStore', () => {

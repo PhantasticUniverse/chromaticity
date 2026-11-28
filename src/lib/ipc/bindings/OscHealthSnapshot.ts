@@ -28,4 +28,19 @@ export type OscHealthSnapshot = { state: OscHealthState, attempted_binds: number
  * the outbound sender since it was created. Zero when dual-emit
  * is disabled. Resets to zero when the sender is reconfigured.
  */
-compat_alias_emits: bigint, };
+compat_alias_emits: bigint,
+/**
+ * Datagrams dropped because the sender is outside the ADR-013 §2
+ * allowlist, since the adapter was created.
+ */
+allowlist_rejected: bigint,
+/**
+ * Individual messages dropped by an ADR-013 §3 rate limit, since
+ * the adapter was created.
+ */
+rate_limited_messages: bigint,
+/**
+ * Most recent `osc-source-rejected` / `osc-rate-limited`
+ * diagnostics, oldest first, as display strings.
+ */
+recent_diagnostics: Array<string>, };

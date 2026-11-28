@@ -411,6 +411,11 @@ pub struct OscSettings {
     /// RFC 3339 strings sort temporally.
     #[serde(default)]
     pub dual_emit_until: Option<String>,
+    /// ADR-013 §2 inbound source-IP allowlist: addresses (`10.0.0.5`)
+    /// or CIDR blocks (`192.168.1.0/24`). Empty (the default) accepts
+    /// every sender that can reach the bound interface.
+    #[serde(default)]
+    pub allowed_sources: Vec<String>,
 }
 
 impl OscSettings {
@@ -447,6 +452,7 @@ impl Default for OscSettings {
             rx_enabled: Self::default_rx_enabled(),
             dual_emit_enabled: false,
             dual_emit_until: None,
+            allowed_sources: Vec::new(),
         }
     }
 }

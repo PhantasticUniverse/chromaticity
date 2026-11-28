@@ -92,6 +92,7 @@ export const DEFAULT_SETTINGS: SettingsPayload = {
     rx_enabled: true,
     dual_emit_enabled: false,
     dual_emit_until: null,
+    allowed_sources: [],
   },
   tempo: {
     ableton_link_enabled: true,
@@ -119,7 +120,7 @@ function cloneDefaults(): SettingsPayload {
       scene_folders: [...DEFAULT_SETTINGS.storage.scene_folders],
     },
     live_sources: { ...DEFAULT_SETTINGS.live_sources },
-    osc: { ...DEFAULT_SETTINGS.osc },
+    osc: { ...DEFAULT_SETTINGS.osc, allowed_sources: [...DEFAULT_SETTINGS.osc.allowed_sources] },
     tempo: {
       ...DEFAULT_SETTINGS.tempo,
       bpm_source_priority: [...DEFAULT_SETTINGS.tempo.bpm_source_priority],

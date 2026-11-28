@@ -73,6 +73,7 @@ const SAMPLE_PAYLOAD: SettingsPayload = {
     rx_enabled: true,
     dual_emit_enabled: false,
     dual_emit_until: null,
+    allowed_sources: [],
   },
   tempo: {
     ableton_link_enabled: false,
@@ -277,6 +278,7 @@ describe('settingsStore', () => {
             rx_enabled: true,
             dual_emit_enabled: false,
             dual_emit_until: null,
+            allowed_sources: [],
           },
           tempo: {
             ableton_link_enabled: true,
@@ -357,6 +359,7 @@ describe('settingsStore', () => {
         rx_enabled: true,
         dual_emit_enabled: false,
         dual_emit_until: null,
+        allowed_sources: [],
       },
       tempo: {
         ableton_link_enabled: true,
