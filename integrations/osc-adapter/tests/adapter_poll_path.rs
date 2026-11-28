@@ -37,9 +37,9 @@
 //!   `adapter.rs` and exposed by the adapter-side counter as a
 //!   never-incremented sentinel (asserted at 0 below).
 //! - [`OscPacketOutcome::AllowlistRejected`] and
-//!   [`OscPacketOutcome::RateLimitedDropped`] remain reserved for
-//!   the allowlist / rate-limit slice; slice-2 never produces them,
-//!   so the adapter-side counter stays pinned at 0.
+//!   [`OscPacketOutcome::RateLimitedDropped`] cannot fire here: the
+//!   allowlist is empty and one packet is far under the rate limit.
+//!   Their live paths are covered in `tests/network_hardening_corpus`.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
@@ -153,12 +153,12 @@ fn poll_increments_accepted_counter_on_well_formed_message() {
     assert_eq!(
         adapter.packet_outcome_count(OscPacketOutcome::AllowlistRejected),
         0,
-        "allowlist outcome is reserved for a future slice",
+        "empty allowlist must not reject a loopback sender",
     );
     assert_eq!(
         adapter.packet_outcome_count(OscPacketOutcome::RateLimitedDropped),
         0,
-        "rate-limit outcome is reserved for a future slice",
+        "one packet is under the per-route rate limit",
     );
 }
 

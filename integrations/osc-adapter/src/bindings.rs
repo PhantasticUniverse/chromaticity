@@ -456,7 +456,7 @@ impl OscRouteBindings {
         sink: Option<&dyn OscDispatchSink>,
     ) -> Result<usize, OscDispatchError> {
         match packet {
-            OscPacket::Message(message) => self.dispatch_message(message, sink),
+            OscPacket::Message(message) => self.dispatch_message_optional(message, sink),
             OscPacket::Bundle(bundle) => {
                 let mut dispatched = 0usize;
                 for packet in &bundle.content {
@@ -468,7 +468,7 @@ impl OscRouteBindings {
         }
     }
 
-    fn dispatch_message(
+    pub(crate) fn dispatch_message_optional(
         &self,
         message: &OscMessage,
         sink: Option<&dyn OscDispatchSink>,

@@ -39,6 +39,7 @@
 pub mod adapter;
 pub mod bindings;
 pub mod defaults;
+pub mod limits;
 pub mod route_registry;
 pub mod routes;
 pub mod sender;

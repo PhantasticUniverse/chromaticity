@@ -31,22 +31,13 @@ mod fixtures {
     //! fires the relevant fixture at the exact clause boundary so
     //! review routes the change to the network-hardening gate.
     //!
-    //! Out-of-scope deliberately:
-    //!
-    //! - **Live `OscPacketOutcome::AllowlistRejected`** advancement
-    //!   via a non-loopback source IP. Slice-2 ships the empty
-    //!   allowlist (ADR-013 §2 default) and pins the structural
-    //!   counter surface; the live source-IP `recv_from` filter
-    //!   that would advance the counter against a non-matching
-    //!   source IP is slice-3+ scope per the slice-2 adapter
-    //!   prose. The fixture below asserts the counter stays at 0
-    //!   under the empty-allowlist default; a sibling boundary
-    //!   pin asserts the structural counter shape stays
-    //!   monotonic-non-negative.
-    //! - **Live `OscPacketOutcome::RateLimitedDropped`** counter
-    //!   advancement. Same slice-3+ deferral rationale; the §3
-    //!   precedence pin below covers the resolver function which
-    //!   is the matrix gate's hand-off point.
+    //! Live enforcement fixtures at the end of this module drive real
+    //! loopback datagrams through a non-matching allowlist (§2) and a
+    //! 150-message single-address flood (§3). Rate-limit time is fixed
+    //! with `UdpOscAdapter::poll_at`, so no fixture sleeps to refill a
+    //! bucket. Out of scope: a genuinely non-loopback sender (CI has no
+    //! second host), so rejection is exercised by excluding loopback
+    //! from the list instead.
 
     use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 
@@ -60,6 +51,7 @@ mod fixtures {
         DEFAULT_MAX_BUNDLE_DEPTH, DEFAULT_MAX_PACKET_BYTES, DEFAULT_OSC_IN_PORT,
         DEFAULT_OSC_OUT_PORT, DEFAULT_OUTBOUND_TARGET, DEFAULT_RATE_LIMIT_MSGS_PER_SEC,
     };
+    use chromaticity_osc_adapter::limits::{OscDiagnostic, SourceAllowlist};
 
     /// Skip-on-CI sentinel — matches the integration-matrix corpus
     /// shape. Returns `Some` when a UDP loopback bind succeeds and
@@ -213,10 +205,8 @@ mod fixtures {
 
     #[test]
     fn allowlist_default_is_empty() {
-        // ADR-013 §2 default posture: a fresh adapter ships with
-        // an empty allowlist (which slice-3 will interpret as
-        // accept-from-bound-interface-only per the catalog's
-        // `OscPacketOutcome::AllowlistRejected` slice-3 wiring).
+        // ADR-013 §2 default posture: a fresh adapter ships with an
+        // empty allowlist, meaning accept-from-bound-interface-only.
         let adapter = UdpOscAdapter::new();
         assert!(
             adapter.allowlist_is_empty(),
@@ -227,12 +217,9 @@ mod fixtures {
 
     #[test]
     fn allowlist_default_accepts_loopback_round_trip() {
-        // With the empty allowlist (ADR-013 §2 default), a
-        // loopback packet round-trip lands on `Accepted`, not
-        // `AllowlistRejected`. Slice-2 does not yet enforce a
-        // source-IP filter — the empty-allowlist default-accept
-        // posture is the structural pin; a non-empty allowlist
-        // rejecting a non-matching source IP is slice-3+ scope.
+        // With the empty allowlist (ADR-013 §2 default), a loopback
+        // packet round-trip lands on `Accepted`, not
+        // `AllowlistRejected`.
         let Some((mut adapter, bound)) = try_bind_loopback() else {
             return;
         };
@@ -267,14 +254,9 @@ mod fixtures {
 
     #[test]
     fn allowlist_rejection_counter_is_structurally_addressable() {
-        // Structural pin for the slice-3+ allowlist-enforcement
-        // wiring: the counter shape MUST already address the
-        // `AllowlistRejected` outcome at zero on a fresh adapter,
-        // so the slice-3 enforcement wiring inherits a
-        // monotonic-non-negative starting point. A regression
-        // that loses the counter slot (or aliases it onto a
-        // different outcome) fires here at the structural
-        // boundary, not at first-customer-impact.
+        // Both enforcement outcomes start at zero on a fresh adapter; a
+        // regression that loses a counter slot (or aliases it onto a
+        // different outcome) fires here.
         let adapter = UdpOscAdapter::new();
         assert_eq!(
             adapter.packet_outcome_count(OscPacketOutcome::AllowlistRejected),
@@ -283,6 +265,208 @@ mod fixtures {
         assert_eq!(
             adapter.packet_outcome_count(OscPacketOutcome::RateLimitedDropped),
             0,
+        );
+    }
+
+    // -----------------------------------------------------------
+    // ADR-013 §2 / §3 — live enforcement
+    // -----------------------------------------------------------
+
+    fn osc_message_bytes(addr: &str) -> Vec<u8> {
+        rosc::encoder::encode(&rosc::OscPacket::Message(rosc::OscMessage {
+            addr: addr.to_string(),
+            args: vec![rosc::OscType::Float(0.5)],
+        }))
+        .expect("encode osc message")
+    }
+
+    /// Poll at a fixed instant until `done` holds or a second passes.
+    fn poll_until(
+        adapter: &mut UdpOscAdapter,
+        now: std::time::Instant,
+        done: impl Fn(&UdpOscAdapter) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while std::time::Instant::now() < deadline && !done(adapter) {
+            adapter
+                .poll_at(now)
+                .expect("poll on bound adapter succeeds");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn allowlist_rejects_sender_outside_the_list() {
+        let Some((mut adapter, bound)) = try_bind_loopback() else {
+            return;
+        };
+        adapter.set_allowlist(SourceAllowlist::parse(&["10.0.0.0/8"]).expect("valid cidr"));
+        let Ok(sender) = UdpSocket::bind("127.0.0.1:0") else {
+            return;
+        };
+        sender
+            .send_to(&osc_message_bytes("/controls/scene/hue"), bound)
+            .expect("send");
+        poll_until(&mut adapter, std::time::Instant::now(), |a| {
+            a.packet_outcome_count(OscPacketOutcome::AllowlistRejected) == 1
+        });
+        assert_eq!(
+            adapter.packet_outcome_count(OscPacketOutcome::AllowlistRejected),
+            1
+        );
+        assert_eq!(adapter.packet_outcome_count(OscPacketOutcome::Accepted), 0);
+        let diagnostics = adapter.recent_diagnostics();
+        assert_eq!(
+            diagnostics,
+            vec![OscDiagnostic::SourceRejected {
+                source: Ipv4Addr::LOCALHOST.into(),
+                route: Some("/controls/scene/hue".to_string()),
+            }]
+        );
+        assert_eq!(diagnostics[0].code(), "osc-source-rejected");
+    }
+
+    #[test]
+    fn allowlist_accepts_sender_inside_the_list() {
+        let Some((mut adapter, bound)) = try_bind_loopback() else {
+            return;
+        };
+        adapter.set_allowlist(SourceAllowlist::parse(&["127.0.0.0/8"]).expect("valid cidr"));
+        let Ok(sender) = UdpSocket::bind("127.0.0.1:0") else {
+            return;
+        };
+        sender
+            .send_to(&osc_message_bytes("/a"), bound)
+            .expect("send");
+        poll_until(&mut adapter, std::time::Instant::now(), |a| {
+            a.packet_outcome_count(OscPacketOutcome::Accepted) == 1
+        });
+        assert_eq!(adapter.packet_outcome_count(OscPacketOutcome::Accepted), 1);
+        assert_eq!(
+            adapter.packet_outcome_count(OscPacketOutcome::AllowlistRejected),
+            0
+        );
+    }
+
+    #[test]
+    fn single_address_flood_is_capped_at_the_per_route_limit() {
+        let Some((mut adapter, bound)) = try_bind_loopback() else {
+            return;
+        };
+        let Ok(sender) = UdpSocket::bind("127.0.0.1:0") else {
+            return;
+        };
+        let packet = osc_message_bytes("/controls/scene/hue");
+        let sent: u64 = 150;
+        for _ in 0..sent {
+            sender.send_to(&packet, bound).expect("send");
+        }
+        let now = std::time::Instant::now();
+        let total = |a: &UdpOscAdapter| {
+            a.packet_outcome_count(OscPacketOutcome::Accepted)
+                + a.packet_outcome_count(OscPacketOutcome::RateLimitedDropped)
+        };
+        poll_until(&mut adapter, now, |a| total(a) == sent);
+        assert_eq!(
+            total(&adapter),
+            sent,
+            "every datagram must be accounted for"
+        );
+        assert_eq!(
+            adapter.packet_outcome_count(OscPacketOutcome::Accepted),
+            u64::from(DEFAULT_RATE_LIMIT_MSGS_PER_SEC)
+        );
+        assert_eq!(
+            adapter.packet_outcome_count(OscPacketOutcome::RateLimitedDropped),
+            sent - u64::from(DEFAULT_RATE_LIMIT_MSGS_PER_SEC)
+        );
+        assert_eq!(adapter.rate_limited_message_count(), 50);
+        // Throttled to one diagnostic per second per route.
+        assert_eq!(
+            adapter.recent_diagnostics(),
+            vec![OscDiagnostic::RateLimited {
+                route: "/controls/scene/hue".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn bundle_with_partly_throttled_messages_is_still_accepted() {
+        let Some((mut adapter, bound)) = try_bind_loopback() else {
+            return;
+        };
+        let Ok(sender) = UdpSocket::bind("127.0.0.1:0") else {
+            return;
+        };
+        // Exhaust /a, then send a bundle holding one /a and one /b.
+        let now = std::time::Instant::now();
+        let a = osc_message_bytes("/a");
+        for _ in 0..DEFAULT_RATE_LIMIT_MSGS_PER_SEC {
+            sender.send_to(&a, bound).expect("send");
+        }
+        poll_until(&mut adapter, now, |ad| {
+            ad.packet_outcome_count(OscPacketOutcome::Accepted)
+                == u64::from(DEFAULT_RATE_LIMIT_MSGS_PER_SEC)
+        });
+        let message = |addr: &str| {
+            rosc::OscPacket::Message(rosc::OscMessage {
+                addr: addr.to_string(),
+                args: vec![],
+            })
+        };
+        let bundle = rosc::encoder::encode(&rosc::OscPacket::Bundle(rosc::OscBundle {
+            timetag: rosc::OscTime::from((0, 1)),
+            content: vec![message("/a"), message("/b")],
+        }))
+        .expect("encode bundle");
+        sender.send_to(&bundle, bound).expect("send bundle");
+        let expected = u64::from(DEFAULT_RATE_LIMIT_MSGS_PER_SEC) + 1;
+        poll_until(&mut adapter, now, |ad| {
+            ad.packet_outcome_count(OscPacketOutcome::Accepted) == expected
+        });
+        assert_eq!(
+            adapter.packet_outcome_count(OscPacketOutcome::Accepted),
+            expected
+        );
+        assert_eq!(
+            adapter.packet_outcome_count(OscPacketOutcome::RateLimitedDropped),
+            0
+        );
+        assert_eq!(adapter.rate_limited_message_count(), 1);
+    }
+
+    #[test]
+    fn rate_limit_window_refills_with_time() {
+        let Some((mut adapter, bound)) = try_bind_loopback() else {
+            return;
+        };
+        let Ok(sender) = UdpSocket::bind("127.0.0.1:0") else {
+            return;
+        };
+        let packet = osc_message_bytes("/x");
+        let limit = u64::from(DEFAULT_RATE_LIMIT_MSGS_PER_SEC);
+        for _ in 0..(limit + 10) {
+            sender.send_to(&packet, bound).expect("send");
+        }
+        let t0 = std::time::Instant::now();
+        let total = |a: &UdpOscAdapter| {
+            a.packet_outcome_count(OscPacketOutcome::Accepted)
+                + a.packet_outcome_count(OscPacketOutcome::RateLimitedDropped)
+        };
+        poll_until(&mut adapter, t0, |a| total(a) == limit + 10);
+        assert_eq!(
+            adapter.packet_outcome_count(OscPacketOutcome::Accepted),
+            limit
+        );
+        // One second later the bucket is full again.
+        for _ in 0..limit {
+            sender.send_to(&packet, bound).expect("send");
+        }
+        let t1 = t0 + std::time::Duration::from_secs(1);
+        poll_until(&mut adapter, t1, |a| total(a) == 2 * limit + 10);
+        assert_eq!(
+            adapter.packet_outcome_count(OscPacketOutcome::Accepted),
+            2 * limit
         );
     }
 }

@@ -25,23 +25,29 @@
 //!   packet caps, bundle depth, and per-route rate ceilings unless
 //!   an operator override is installed per ADR-013 §6.
 //!
-//! Slice-2 pins the ADR-013 §3 per-route rate-limit precedence
-//! rule as a pure function, [`resolve_rate_limit`]. The enforcing
-//! state machine that counts inbound messages per route and emits
-//! `osc-rate-limited` diagnostics lands with slice-3; the
-//! precedence rule is pinned now so the slice-3 implementation
-//! inherits a regression fence on the ordering.
+//! ADR-013 §2 (source-IP allowlist) and §3 (rate limits) are enforced
+//! on every received datagram through [`crate::limits`]: the sender's
+//! address is checked before the packet is decoded, and each message
+//! must pass the adapter-wide and per-address token buckets before it
+//! is dispatched. [`resolve_rate_limit`] keeps the §3 precedence rule
+//! (per-route ceiling over the adapter floor) as a pure function.
 
-use core::net::{IpAddr, SocketAddr};
+use core::net::SocketAddr;
+use std::collections::VecDeque;
 use std::net::UdpSocket;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chromaticity_observability::catalog::{OscAdapterState, OscBindErrorReason, OscPacketOutcome};
-use rosc::{OscPacket, decoder};
+use rosc::{OscMessage, OscPacket, decoder};
 
 use crate::bindings::{BindError, OscDispatchSink, OscRouteBindings};
 use crate::defaults::{DEFAULT_INBOUND_BIND, DEFAULT_MAX_BUNDLE_DEPTH, DEFAULT_MAX_PACKET_BYTES};
+use crate::limits::{InboundRateLimiter, OscDiagnostic, RateDecision, SourceAllowlist};
+
+/// Most recent [`OscDiagnostic`] records kept for operators; older ones
+/// are discarded first.
+pub const MAX_RETAINED_DIAGNOSTICS: usize = 64;
 
 /// Maximum [`UdpOscAdapter::bind`] attempts before surrendering.
 ///
@@ -207,13 +213,13 @@ pub trait OscAdapter {
 /// failure, then dispatch bound messages through the installed
 /// [`OscDispatchSink`].
 ///
-/// The `allowlist` field is the structural placeholder for
-/// ADR-013 §2 "accept from bound interface only (empty
-/// allowlist)": slice-2 ships the empty default; slice-3
-/// implements the actual `recv_from` source-IP filter against the
-/// configured list. The T1 pin [`empty_allowlist_blocks_all`]
-/// asserts the default-constructed adapter carries no allowlist
-/// entries.
+/// The allowlist starts empty (ADR-013 §2: accept whatever reaches the
+/// bound socket); [`UdpOscAdapter::set_allowlist`] narrows it. Senders
+/// outside a non-empty list are dropped before decoding and counted as
+/// [`OscPacketOutcome::AllowlistRejected`]. Messages over a rate limit
+/// are dropped individually; a packet whose every message was dropped
+/// counts as [`OscPacketOutcome::RateLimitedDropped`], and
+/// [`UdpOscAdapter::rate_limited_message_count`] counts single messages.
 ///
 /// Per-outcome packet-disposition counters are maintained in-memory
 /// and exposed via [`UdpOscAdapter::packet_outcome_count`]. This is
@@ -223,11 +229,7 @@ pub trait OscAdapter {
 /// route each outcome through the runtime bus via
 /// `chromaticity_observability::catalog::MetricEvent::OscInboundPackets`
 /// and reduce this adapter-local table to a bus-side counter. The
-/// counter vocabulary matches [`OscPacketOutcome`]; only the three
-/// variants reachable in slice-2 (`Accepted`, `OversizedDropped`,
-/// `ParseError`) are ever incremented here. `AllowlistRejected` and
-/// `RateLimitedDropped` stay pinned at 0 until the allowlist and
-/// rate-limit slice lands.
+/// counter vocabulary matches [`OscPacketOutcome`].
 ///
 /// Adapter-lifecycle and bind-failure counters follow the same
 /// adapter-local interim pattern. [`UdpOscAdapter::state_transition_count`]
@@ -241,7 +243,10 @@ pub trait OscAdapter {
 pub struct UdpOscAdapter {
     socket: Option<UdpSocket>,
     recv_buf: Vec<u8>,
-    allowlist: Vec<IpAddr>,
+    allowlist: SourceAllowlist,
+    rate_limiter: InboundRateLimiter,
+    rate_limited_messages: u64,
+    diagnostics: VecDeque<OscDiagnostic>,
     current_state: OscAdapterState,
     health_state: OscHealthState,
     attempted_binds: u32,
@@ -325,7 +330,10 @@ impl UdpOscAdapter {
         Self {
             socket: None,
             recv_buf: vec![0u8; DEFAULT_MAX_PACKET_BYTES],
-            allowlist: Vec::new(),
+            allowlist: SourceAllowlist::default(),
+            rate_limiter: InboundRateLimiter::default(),
+            rate_limited_messages: 0,
+            diagnostics: VecDeque::new(),
             current_state: OscAdapterState::Unbound,
             health_state: OscHealthState::Healthy,
             attempted_binds: 0,
@@ -377,6 +385,37 @@ impl UdpOscAdapter {
     #[must_use]
     pub fn allowlist_is_empty(&self) -> bool {
         self.allowlist.is_empty()
+    }
+
+    /// Replace the source-IP allowlist (ADR-013 §2). Takes effect on the
+    /// next received datagram; the socket is not rebound.
+    pub fn set_allowlist(&mut self, allowlist: SourceAllowlist) {
+        self.allowlist = allowlist;
+    }
+
+    /// Replace the rate limiter, resetting its buckets (ADR-013 §3).
+    pub fn set_rate_limiter(&mut self, limiter: InboundRateLimiter) {
+        self.rate_limiter = limiter;
+    }
+
+    /// Individual messages dropped by a rate limit since construction.
+    #[must_use]
+    pub fn rate_limited_message_count(&self) -> u64 {
+        self.rate_limited_messages
+    }
+
+    /// The most recent diagnostics, oldest first (at most
+    /// [`MAX_RETAINED_DIAGNOSTICS`]).
+    #[must_use]
+    pub fn recent_diagnostics(&self) -> Vec<OscDiagnostic> {
+        self.diagnostics.iter().cloned().collect()
+    }
+
+    fn push_diagnostic(&mut self, diagnostic: OscDiagnostic) {
+        if self.diagnostics.len() >= MAX_RETAINED_DIAGNOSTICS {
+            self.diagnostics.pop_front();
+        }
+        self.diagnostics.push_back(diagnostic);
     }
 
     /// Current operational health state.
@@ -538,9 +577,7 @@ impl UdpOscAdapter {
     /// Increment the counter for `outcome` by one.
     ///
     /// Unknown variants (future `#[non_exhaustive]` additions) are
-    /// ignored rather than panicked on; slice-3 teaches the
-    /// adapter to produce them explicitly when the allowlist /
-    /// rate-limit paths land.
+    /// ignored rather than panicked on.
     fn record_outcome(&mut self, outcome: OscPacketOutcome) {
         match outcome {
             OscPacketOutcome::Accepted => self.outcome_counts.accepted += 1,
@@ -637,14 +674,50 @@ impl UdpOscAdapter {
         self.record_state_transition(from, to);
     }
 
-    fn dispatch_packet(&self, packet: &OscPacket) -> Result<(), OscAdapterError> {
+    fn dispatch_message(&self, message: &OscMessage) -> Result<(), OscAdapterError> {
         if self.route_bindings.is_empty() {
             return Ok(());
         }
         self.route_bindings
-            .dispatch_packet_optional(packet, self.dispatch_sink.as_deref())
+            .dispatch_message_optional(message, self.dispatch_sink.as_deref())
             .map(|_| ())
             .map_err(|err| OscAdapterError::DispatchFailed(err.to_string()))
+    }
+
+    /// Rate-limit every message in `packet` (bundles flattened in order),
+    /// dispatch the admitted ones, and return the packet outcome.
+    fn admit_and_dispatch(
+        &mut self,
+        packet: &OscPacket,
+        now: Instant,
+    ) -> Result<OscPacketOutcome, OscAdapterError> {
+        let mut messages = Vec::new();
+        collect_messages(packet, &mut messages);
+        if messages.is_empty() {
+            return Ok(OscPacketOutcome::Accepted);
+        }
+        let mut admitted = 0usize;
+        for message in messages {
+            match self.rate_limiter.admit(&message.addr, now) {
+                RateDecision::Admit => {
+                    admitted += 1;
+                    self.dispatch_message(message)?;
+                }
+                RateDecision::Drop { emit_diagnostic } => {
+                    self.rate_limited_messages = self.rate_limited_messages.saturating_add(1);
+                    if emit_diagnostic {
+                        self.push_diagnostic(OscDiagnostic::RateLimited {
+                            route: message.addr.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(if admitted == 0 {
+            OscPacketOutcome::RateLimitedDropped
+        } else {
+            OscPacketOutcome::Accepted
+        })
     }
 
     /// Test-only seam that drives the same recv-failure state-machine
@@ -734,12 +807,7 @@ impl OscAdapter for UdpOscAdapter {
     /// reading a single datagram per call used to cap inbound OSC near
     /// 60 packets/s.
     fn poll(&mut self) -> Result<(), Self::Error> {
-        for _ in 0..MAX_DATAGRAMS_PER_POLL {
-            if !self.poll_one()? {
-                break;
-            }
-        }
-        Ok(())
+        self.poll_at(Instant::now())
     }
 }
 
@@ -749,13 +817,24 @@ impl OscAdapter for UdpOscAdapter {
 pub const MAX_DATAGRAMS_PER_POLL: usize = 256;
 
 impl UdpOscAdapter {
+    /// [`OscAdapter::poll`] with an explicit clock reading for the rate
+    /// limiter, so tests can drive time deterministically.
+    pub fn poll_at(&mut self, now: Instant) -> Result<(), OscAdapterError> {
+        for _ in 0..MAX_DATAGRAMS_PER_POLL {
+            if !self.poll_one(now)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Receive and process at most one datagram. Returns `Ok(false)` when
     /// the socket has nothing queued (or the adapter is unbound).
-    fn poll_one(&mut self) -> Result<bool, OscAdapterError> {
+    fn poll_one(&mut self, now: Instant) -> Result<bool, OscAdapterError> {
         let Some(socket) = self.socket.as_ref() else {
             return Ok(false);
         };
-        let (len, _src_addr) = match socket.recv_from(&mut self.recv_buf) {
+        let (len, src_addr) = match socket.recv_from(&mut self.recv_buf) {
             Ok(pair) => pair,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 // No work; treat as a successful poll for health
@@ -779,6 +858,20 @@ impl UdpOscAdapter {
         // restores Healthy from any prior Recovering / Degraded.
         self.consecutive_recv_failures = 0;
         self.health_state = OscHealthState::Healthy;
+        // ADR-013 §2: drop senders outside the allowlist before decoding
+        // further. The packet is only parsed to name the route in the
+        // diagnostic; nothing is dispatched.
+        if !self.allowlist.permits(src_addr.ip()) {
+            let route = validate_packet(&self.recv_buf[..len])
+                .ok()
+                .and_then(|p| first_address(&p).map(str::to_owned));
+            self.push_diagnostic(OscDiagnostic::SourceRejected {
+                source: src_addr.ip(),
+                route,
+            });
+            self.record_outcome(OscPacketOutcome::AllowlistRejected);
+            return Ok(true);
+        }
         // Parse and validate first; bound routes then dispatch through
         // the host-installed sink.
         //
@@ -790,13 +883,9 @@ impl UdpOscAdapter {
         // catalog's `OscPacketOutcome` enum has no depth-specific
         // variant, so `ParseError` is the nearest per-slice-2 fit
         // (any non-oversize `validate_packet` error lands here, which
-        // also fences future `OscAdapterError` variants the
-        // allowlist / rate-limit slice may introduce).
+        // also fences future `OscAdapterError` variants).
         let outcome = match validate_packet(&self.recv_buf[..len]) {
-            Ok(packet) => {
-                self.dispatch_packet(&packet)?;
-                OscPacketOutcome::Accepted
-            }
+            Ok(packet) => self.admit_and_dispatch(&packet, now)?,
             Err(OscAdapterError::OversizedPacket { .. }) => OscPacketOutcome::OversizedDropped,
             Err(_) => OscPacketOutcome::ParseError,
         };
@@ -857,6 +946,26 @@ pub fn validate_packet(bytes: &[u8]) -> Result<OscPacket, OscAdapterError> {
     Ok(packet)
 }
 
+/// Flatten `packet` into its messages, depth-first in bundle order.
+fn collect_messages<'a>(packet: &'a OscPacket, out: &mut Vec<&'a OscMessage>) {
+    match packet {
+        OscPacket::Message(message) => out.push(message),
+        OscPacket::Bundle(bundle) => {
+            for child in &bundle.content {
+                collect_messages(child, out);
+            }
+        }
+    }
+}
+
+/// Address of the first message in `packet`, if any.
+fn first_address(packet: &OscPacket) -> Option<&str> {
+    match packet {
+        OscPacket::Message(message) => Some(message.addr.as_str()),
+        OscPacket::Bundle(bundle) => bundle.content.iter().find_map(first_address),
+    }
+}
+
 /// Walk an [`OscPacket`] tree and return the maximum bundle-nesting
 /// depth. A bare message has depth 0; a top-level bundle of
 /// messages has depth 1; a bundle of bundles-of-messages has depth 2.
@@ -874,13 +983,12 @@ fn bundle_depth(packet: &OscPacket) -> u8 {
 /// precedence: the per-route ceiling wins over the per-adapter
 /// floor when both are configured.
 ///
-/// Slice-2 pins this as a pure function so the slice-3 state
-/// machine (actual inbound counters, `osc-rate-limited` diagnostic
-/// emission) inherits a regression fence on the precedence
-/// ordering. The `_adapter_floor` argument is intentionally unused
-/// in slice-2's return value — the test
-/// [`per_route_rate_limit_precedes_adapter_floor`] pins this as
-/// the expected shape.
+/// The adapter floor is the per-route value used when no per-route
+/// override exists; an explicit per-route value always wins, so
+/// `_adapter_floor` does not affect the result. Pinned by
+/// `per_route_rate_limit_precedes_adapter_floor`. Enforcement lives in
+/// [`crate::limits::InboundRateLimiter`], which also applies the
+/// non-configurable 1000 msg/s adapter cap.
 #[must_use]
 pub fn resolve_rate_limit(per_route: u32, _adapter_floor: u32) -> u32 {
     per_route
@@ -897,7 +1005,7 @@ pub fn default_inbound_addr(port: u16) -> SocketAddr {
 #[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod drift_pins {
     //! Evidence: EV-NET-HARDENING (T1) — ADR-013 §2 empty-allowlist
-    //! default, §5 bullet 1 size-gate-before-allocation ordering,
+    //! default (accepts every sender reaching the socket), §5 bullet 1 size-gate-before-allocation ordering,
     //! and §3 per-route rate-limit precedence.
     //!
     //! T1 per docs/43 §15.5: each test pins a specific ADR-013
@@ -911,12 +1019,10 @@ mod drift_pins {
     use crate::defaults::DEFAULT_MAX_PACKET_BYTES;
 
     #[test]
-    fn empty_allowlist_blocks_all() {
+    fn allowlist_defaults_to_empty() {
         let adapter = UdpOscAdapter::new();
-        // ADR-013 §2 default: an adapter with an empty allowlist
-        // accepts from the bound interface only (slice-3 wires the
-        // recv_from source-IP filter; slice-2 pins the structural
-        // default).
+        // ADR-013 §2 default: an empty allowlist accepts from the bound
+        // interface only, i.e. whatever can reach the socket.
         assert!(adapter.allowlist_is_empty());
         assert_eq!(adapter.allowlist_len(), 0);
     }
@@ -945,8 +1051,7 @@ mod drift_pins {
         assert_eq!(resolve_rate_limit(100, 200), 100);
         assert_eq!(resolve_rate_limit(50, 100), 50);
         // Precedence holds even when per_route is larger than the
-        // floor; slice-3 will cap against the §3 hard 1000 msg/s
-        // ceiling independently.
+        // floor; the §3 hard 1000 msg/s cap is applied by the limiter.
         assert_eq!(resolve_rate_limit(500, 100), 500);
     }
 }
