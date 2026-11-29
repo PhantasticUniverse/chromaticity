@@ -450,16 +450,34 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   /** Reactive 1-click DJ Autopilot active state. */
   const djAutopilotActive = $derived(djAutopilotStore.isActive);
 
-  // Hydrate initial recorder status on TopBar mount (gracefully no-ops outside Tauri).
+  /** Tell every frame producer (SceneCanvas, Mix) the recorder state. */
+  function announceRecording(next: boolean): void {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('chromaticity:recording-change', { detail: { isRecording: next } }),
+      );
+    }
+  }
+
+  // Follow the recorder once a second (no-ops outside Tauri): a recording
+  // can start or stop without the REC button (a hotkey, OSC, a smoke run),
+  // and frame producers push 30 fps only while they know it is running.
   $effect(() => {
     let active = true;
-    void getRecorderStatus().then((status) => {
-      if (active && status) {
-        isRecording = status.is_recording;
-      }
-    });
+    const poll = (): void => {
+      void getRecorderStatus().then((status) => {
+        if (!active || !status || recordingBusy) return;
+        if (status.is_recording !== isRecording) {
+          isRecording = status.is_recording;
+          announceRecording(isRecording);
+        }
+      });
+    };
+    poll();
+    const timer = setInterval(poll, 1000);
     return () => {
       active = false;
+      clearInterval(timer);
     };
   });
 
@@ -474,11 +492,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         const status = await startRecording();
         isRecording = status ? status.is_recording : false;
       }
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(
-          new CustomEvent('chromaticity:recording-change', { detail: { isRecording } }),
-        );
-      }
+      announceRecording(isRecording);
     } finally {
       recordingBusy = false;
     }

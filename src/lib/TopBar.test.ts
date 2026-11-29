@@ -267,6 +267,33 @@ describe('TopBar shell component', () => {
     expect(container.querySelector('[data-testid="top-bar-gpu-value"]')?.textContent).toBe('50%');
   });
 
+  it('announces a recording that started without the REC button', async () => {
+    let recording = false;
+    invokeMock.mockImplementation((cmd: string) =>
+      cmd === 'get_recorder_status'
+        ? Promise.resolve({ state: recording ? 'recording' : 'idle', is_recording: recording })
+        : Promise.reject(new Error('no Tauri context in test')),
+    );
+    const seen: boolean[] = [];
+    const listener = (e: Event): void => {
+      seen.push(Boolean((e as CustomEvent<{ isRecording?: boolean }>).detail?.isRecording));
+    };
+    window.addEventListener('chromaticity:recording-change', listener);
+    vi.useFakeTimers();
+    try {
+      const { container } = render(TopBar);
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(seen).toEqual([]);
+      recording = true;
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(seen).toEqual([true]);
+      expect(container.querySelector('.top-bar__rec')?.getAttribute('data-state')).toBe('active');
+    } finally {
+      vi.useRealTimers();
+      window.removeEventListener('chromaticity:recording-change', listener);
+    }
+  });
+
   // Wave 2.1 Lane B.1 — STANDARD / CONSOLE variant toggle. Renders only
   // on the Perform route; the active button reflects
   // `performVariantStore.current`.
