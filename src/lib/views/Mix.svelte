@@ -62,6 +62,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     stepMeterBallistics,
     type MeterBallisticsState,
   } from '../utils/meterBallistics';
+  import { drawProgramLayer, PROGRAM_BACKGROUND, programLayerText } from '../utils/programCanvas';
   import {
     sceneKindFromMetadata,
     sceneSeedFromMetadata,
@@ -571,41 +572,6 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     };
   }
 
-  function canvasCompositeOp(
-    mode: BlendMode,
-  ):
-    | 'source-over'
-    | 'screen'
-    | 'lighter'
-    | 'multiply'
-    | 'overlay'
-    | 'hard-light'
-    | 'difference'
-    | 'exclusion'
-    | 'lighten' {
-    switch (mode) {
-      case 'screen':
-        return 'screen';
-      case 'add':
-        return 'lighter';
-      case 'multiply':
-        return 'multiply';
-      case 'overlay':
-        return 'overlay';
-      case 'hard-light':
-        return 'hard-light';
-      case 'difference':
-        return 'difference';
-      case 'exclusion':
-        return 'exclusion';
-      case 'luma-key':
-        return 'lighten';
-      case 'normal':
-      case 'chroma-key':
-        return 'source-over';
-    }
-  }
-
   function stopStreamCaptureLoop(): void {
     if (streamRafId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(streamRafId);
@@ -627,7 +593,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 
     ctx.globalCompositeOperation = 'source-over';
     ctx.globalAlpha = 1;
-    ctx.fillStyle = '#06070d';
+    ctx.fillStyle = PROGRAM_BACKGROUND;
     ctx.fillRect(0, 0, width, height);
 
     const sourceHostEl = isStudioMode && programCanvasEl !== null ? programCanvasEl : stageCanvasEl;
@@ -655,64 +621,15 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 
         const audio = findFilter<AudioLinkFilter>(layer, 'audioLink');
         const pulse = audio?.enabled ? liveAudioBand(audio.source) : 0;
-        const effOpacity =
-          audio?.enabled && audio.target === 'opacity'
-            ? Math.max(0, Math.min(1, layer.opacity * (0.45 + 0.55 * audio.amount * pulse)))
-            : layer.opacity;
-        const scaleBoost =
-          audio?.enabled && audio.target === 'scale' ? 1 + 0.14 * audio.amount * pulse : 1;
-
-        ctx.save();
-        // Apply layer.crop inset clip matching CSS clip-path: inset(top right bottom left)
-        const cropL = (layer.crop.left / 100) * width;
-        const cropT = (layer.crop.top / 100) * height;
-        const cropW = Math.max(0, width - cropL - (layer.crop.right / 100) * width);
-        const cropH = Math.max(0, height - cropT - (layer.crop.bottom / 100) * height);
-        if (cropL > 0 || cropT > 0 || cropW < width || cropH < height) {
-          ctx.beginPath();
-          ctx.rect(cropL, cropT, cropW, cropH);
-          ctx.clip();
-        }
-        ctx.globalAlpha = effOpacity;
-        ctx.globalCompositeOperation = canvasCompositeOp(layer.blendMode);
-        const cssFilter = buildLayerCssFilter(layer, pulse);
-        if ('filter' in ctx) {
-          ctx.filter = cssFilter;
-        }
-        const cx = width / 2 + (layer.transform.x / 100) * width;
-        const cy = height / 2 + (layer.transform.y / 100) * height;
-        ctx.translate(cx, cy);
-        const stylize = findFilter<StylizeFilter>(layer, 'stylize');
-        const flipX = stylize?.enabled && stylize.mirror === 'horizontal' ? -1 : 1;
-        const flipY = stylize?.enabled && stylize.mirror === 'vertical' ? -1 : 1;
-        // Scale before rotate to match CSS `translate() scale() rotate()` order.
-        ctx.scale(
-          layer.transform.scaleX * scaleBoost * flipX,
-          layer.transform.scaleY * scaleBoost * flipY,
+        drawProgramLayer(
+          ctx,
+          width,
+          height,
+          layer,
+          isTextLayer ? null : mediaEl,
+          pulse,
+          isTextLayer ? programLayerText(layer, layerEl?.textContent) : undefined,
         );
-        ctx.rotate((layer.transform.rotationDeg * Math.PI) / 180);
-        try {
-          if (isTextLayer) {
-            const labelText =
-              layer.textContent?.trim() ||
-              layerEl?.textContent?.trim() ||
-              layer.name ||
-              'LIVE VISUAL PERFORMANCE';
-            const fontSize = Math.max(24, Math.round(height * 0.065));
-            ctx.font = `700 ${fontSize}px system-ui, -apple-system, sans-serif`;
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillStyle = layer.textColor || '#ffffff';
-            ctx.shadowColor = 'rgba(0, 0, 0, 0.75)';
-            ctx.shadowBlur = Math.round(fontSize * 0.25);
-            ctx.fillText(labelText, 0, 0, width * 0.9);
-          } else if (mediaEl) {
-            ctx.drawImage(mediaEl, -width / 2, -height / 2, width, height);
-          }
-        } catch {
-          // Skip tainted or not-yet-ready media sources cleanly.
-        }
-        ctx.restore();
       }
     }
 
