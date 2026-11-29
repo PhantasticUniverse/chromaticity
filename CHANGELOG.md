@@ -56,11 +56,15 @@ development. Highlights since initial scaffolding:
   mixer, recorded with the video on one clock (H.264 + AAC in fragmented
   MP4). The mixer is now fed the live input's real audio, resampled to
   48 kHz, instead of a level value; its meters show real signal.
-- Save Replay includes the program audio for the saved 15 s, lined up with
+- Save Replay includes the program audio for the saved 15 s, placed against
   the frames on the same clock.
 - Twitch streaming gains a **Program Mix** audio source on every platform:
-  the mixer's output, in sync with the video. Silent and device options are
-  unchanged.
+  the mixer's output, written with the video from one clock. Silent and
+  device options are unchanged. Real-app audio/video offset is not yet
+  measured (tests: within one frame, audio slightly early).
+- The Mix view's audio faders start from the broadcast mixer's actual state
+  (0 dB by default), so what they show is what recordings and the
+  program-mix stream carry.
 - Frame-pacing logs: the native output logs present-interval, vsync-wait,
   lock-wait and inputs-to-present percentiles every 5 s; the webview preview
   does the same with `CHROMA_FRAME_STATS=1`.

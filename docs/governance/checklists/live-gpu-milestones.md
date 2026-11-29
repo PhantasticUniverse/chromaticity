@@ -239,8 +239,9 @@ Resampler pitch and gap checks move to 3b, where the resampler lands.
   AO's consent), device-clock drift over long runs (no steering yet),
   Windows / Linux. Resolving rubato also moved the vendored cpal's
   `windows` dependency from 0.61.3 to 0.62.2 (inside cpal's declared
-  `>=0.59, <=0.62`); no Windows toolchain here, so Windows CI is the
-  first compile of that combination.
+  `>=0.59, <=0.62`); no Windows toolchain here. CI runs only on pull
+  requests and `main`, so that combination has not been compiled yet; it
+  will be when this branch gets a pull request.
 
 ### 3c result
 
@@ -312,9 +313,22 @@ Resampler pitch and gap checks move to 3b, where the resampler lands.
   tests unchanged after the codec refactor); Mix dropdown test; ignored
   harness writing the exact stream arguments to a local FLV: H.264
   640×360 + AAC 44.1 kHz, no gaps.
-- Not verified: a real RTMP ingest (deliberately not attempted), and an
-  app-level program-mix stream (only the encoder path ran against a
-  file).
+- Control flow (ignored test, in-process, nothing published): start with
+  `program-mix` against a closed loopback RTMP port, push a frame, ffmpeg
+  fails to connect and exits, health polling surfaces ffmpeg's own error
+  ("Connection refused") with the stream key absent, stop returns in well
+  under its limit. The stderr tail now trims at a line boundary so a cut
+  can never keep a key fragment (unit test fails on the old trim with
+  `e_SECRETKEY`).
+- Mix faders now load the backend mixer's bus state on mount; before,
+  they showed seed values (0.86 / 0.72) while the mixer ran at 0 dB until
+  a fader moved.
+- Not verified: a real RTMP ingest (deliberately not attempted), the
+  program-mix choice driven from the UI, the real-app A/V offset
+  (render → JPEG → IPC latency on video, uncompensated; harness puts audio
+  13–23 ms early before that), Linux / Windows builds (CI runs only on
+  pull requests and `main`, so this branch has not been compiled for
+  them; platform-gated items were fixed by inspection).
 
 Deferred, recorded here: simultaneous mic + system capture (one source
 today); a separate Media bus (the macOS tap already captures the app's

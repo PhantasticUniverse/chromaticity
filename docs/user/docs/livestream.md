@@ -184,8 +184,10 @@ chooses what the stream carries:
 
 - **Silent (Visuals Only)**: no audio.
 - **Program Mix (Chromaticity audio)**: the live input you picked in
-  Settings → Audio, through the Mix view's audio faders, kept in sync with
-  the video. Works on every platform.
+  Settings → Audio, through the Mix view's audio faders, written with the
+  video from one clock. Works on every platform. In tests the audio lands
+  within one frame of the picture, slightly early; the delay a frame takes
+  to render and reach the encoder is not yet measured or compensated.
 - A named input device (macOS): captured by `ffmpeg` directly, outside
   Chromaticity's mixer.
 
