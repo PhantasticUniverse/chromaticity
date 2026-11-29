@@ -44,6 +44,20 @@ pub const TRIM_KEEP: usize = BLOCK_FRAMES * 2;
 /// Capture-side ring: half a second.
 const TAP_FRAMES: usize = (BROADCAST_RATE_HZ / 2) as usize;
 
+/// How much mixed program audio is kept for Save Replay: the 15 s replay
+/// window plus slack.
+pub const REPLAY_AUDIO_WINDOW: Duration = Duration::from_secs(16);
+
+/// Length of one mixer block.
+const BLOCK_DURATION: Duration = Duration::from_millis(10);
+
+/// A mixed block and the clock time at which it ends.
+#[derive(Debug)]
+struct ReplayBlock {
+    end: Instant,
+    samples: Box<[f32]>,
+}
+
 /// Program-sink ring: half a second.
 const SINK_FRAMES: usize = (BROADCAST_RATE_HZ / 2) as usize;
 
@@ -56,6 +70,7 @@ pub struct BroadcastAudio {
     /// Captured PCM at 48 kHz stereo, filled by the audio runtime.
     pub tap: PcmTap,
     sinks: Mutex<Vec<(u64, PcmTap)>>,
+    replay: Mutex<std::collections::VecDeque<ReplayBlock>>,
     next_sink: AtomicU64,
     source_bus: AtomicU8,
     trimmed_frames: AtomicU64,
@@ -75,6 +90,7 @@ impl BroadcastAudio {
         Self {
             tap: PcmTap::new(TAP_FRAMES),
             sinks: Mutex::new(Vec::new()),
+            replay: Mutex::new(std::collections::VecDeque::new()),
             next_sink: AtomicU64::new(1),
             source_bus: AtomicU8::new(BUS_MASTER),
             trimmed_frames: AtomicU64::new(0),
@@ -101,6 +117,38 @@ impl BroadcastAudio {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         }
+    }
+
+    /// `frames` stereo frames of program audio starting at clock time
+    /// `from`, from the replay history (interleaved, 48 kHz). Each block
+    /// is placed by its own clock time, so the result lines up with frames
+    /// stamped on the same clock; anything the history does not cover is
+    /// silence.
+    #[must_use]
+    pub fn replay_window(&self, from: Instant, frames: usize) -> Vec<f32> {
+        let mut out = vec![0.0_f32; frames * 2];
+        let replay = match self.replay.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let rate = f64::from(BROADCAST_RATE_HZ);
+        for block in replay.iter() {
+            let start = block.end.checked_sub(BLOCK_DURATION).unwrap_or(block.end);
+            // Signed offset of the block start from `from`, in frames.
+            let offset = match start.checked_duration_since(from) {
+                Some(d) => (d.as_secs_f64() * rate).round() as i64,
+                None => -((from.duration_since(start).as_secs_f64() * rate).round() as i64),
+            };
+            for (j, pair) in block.samples.chunks_exact(2).enumerate() {
+                let idx = offset + j as i64;
+                if idx >= 0 && (idx as usize) < frames {
+                    let at = idx as usize * 2;
+                    out[at] = pair[0];
+                    out[at + 1] = pair[1];
+                }
+            }
+        }
+        out
     }
 
     /// Route the live source by its device preference: system audio to
@@ -141,6 +189,19 @@ impl BroadcastAudio {
     /// every program sink. `input` / `output` are scratch buffers of
     /// `BLOCK_FRAMES * 2` samples.
     pub fn step(&self, mixer: &Mutex<BroadcastMixer>, input: &mut [f32], output: &mut [f32]) {
+        self.step_at(Instant::now(), mixer, input, output);
+    }
+
+    /// [`Self::step`] for the block that ends at clock time `end` (the
+    /// broadcast thread passes its schedule, so blocks mixed back to back
+    /// after a stall still get their own times in the replay history).
+    pub fn step_at(
+        &self,
+        end: Instant,
+        mixer: &Mutex<BroadcastMixer>,
+        input: &mut [f32],
+        output: &mut [f32],
+    ) {
         let trimmed = self.tap.trim(TRIM_ABOVE, TRIM_KEEP);
         if trimmed > 0 {
             self.trimmed_frames
@@ -156,6 +217,22 @@ impl BroadcastAudio {
         }
         for (_, sink) in self.lock_sinks().iter() {
             sink.push(BROADCAST_RATE_HZ, 2, output);
+        }
+        {
+            let mut replay = match self.replay.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            replay.push_back(ReplayBlock {
+                end,
+                samples: output.into(),
+            });
+            while replay
+                .front()
+                .is_some_and(|b| end.saturating_duration_since(b.end) > REPLAY_AUDIO_WINDOW)
+            {
+                replay.pop_front();
+            }
         }
         self.blocks.fetch_add(1, Ordering::Relaxed);
     }
@@ -193,9 +270,12 @@ pub fn spawn(app: AppHandle, shutdown: Arc<AtomicBool>) -> std::io::Result<JoinH
                     next = now;
                 }
                 let state = app.state::<crate::state::AppState>();
-                state
-                    .broadcast_audio
-                    .step(&state.broadcast_mixer, &mut input, &mut output);
+                state.broadcast_audio.step_at(
+                    next,
+                    &state.broadcast_mixer,
+                    &mut input,
+                    &mut output,
+                );
                 next += period;
             }
         })
@@ -260,6 +340,39 @@ mod tests {
         let mut program = vec![0.0; BLOCK_FRAMES * 2];
         assert_eq!(sink.pop_into(&mut program), BLOCK_FRAMES);
         program
+    }
+
+    #[test]
+    fn replay_window_places_blocks_by_their_clock_time() {
+        let audio = BroadcastAudio::new();
+        let mixer = Mutex::new(BroadcastMixer::new(48_000));
+        let t0 = Instant::now();
+        let mut input = vec![0.0; BLOCK_FRAMES * 2];
+        let mut output = vec![0.0; BLOCK_FRAMES * 2];
+        // Ten blocks, each a constant value k, ending at t0 + (k + 1) * 10 ms.
+        for k in 0..10u64 {
+            audio
+                .tap
+                .push(48_000, 2, &vec![k as f32 * 0.01; BLOCK_FRAMES * 2]);
+            audio.step_at(
+                t0 + Duration::from_millis(10 * (k + 1)),
+                &mixer,
+                &mut input,
+                &mut output,
+            );
+        }
+        // 30 ms starting 25 ms in: half of block 2, all of 3 and 4, half of 5.
+        let w = audio.replay_window(t0 + Duration::from_millis(25), 1_440);
+        assert_eq!(w.len(), 1_440 * 2);
+        let at = |frame: usize| w[frame * 2];
+        assert!((at(0) - 0.02).abs() < 1e-6);
+        assert!((at(239) - 0.02).abs() < 1e-6);
+        assert!((at(240) - 0.03).abs() < 1e-6);
+        assert!((at(1_200) - 0.05).abs() < 1e-6);
+        // Before the history starts: silence, then block 0.
+        let early = audio.replay_window(t0 - Duration::from_millis(5), 480);
+        assert!(early[..240 * 2].iter().all(|&v| v == 0.0));
+        assert!((early[240 * 2] - 0.0).abs() < 1e-6 && early.len() == 960);
     }
 
     #[test]

@@ -18,6 +18,8 @@ use chromaticity_runtime::recorder::{
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+
+use chromaticity_audio::pcm_tap::BROADCAST_RATE_HZ;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{Manager, State};
@@ -650,47 +652,97 @@ pub fn save_replay_buffer_impl(
             "saving replay buffer requires ffmpeg (checked /opt/homebrew/bin/ffmpeg, /usr/local/bin/ffmpeg, and PATH)"
                 .to_string()
         })?;
-        let mut child = std::process::Command::new(ffmpeg_bin)
-            .args([
-                "-y",
-                "-loglevel",
-                "error",
-                "-f",
-                "mjpeg",
-                "-framerate",
-                &REPLAY_OUTPUT_FPS.to_string(),
-                "-i",
-                "pipe:0",
-                "-c:v",
-                encoder,
-                "-pix_fmt",
-                "yuv420p",
-                "-movflags",
-                "+frag_keyframe+empty_moov+default_base_moof",
-            ])
-            .arg(&target_path)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|err| format!("saving replay buffer requires ffmpeg: {err}"))?;
         let first_at = jpeg_frames.first().map(|f| f.at);
         let offsets: Vec<Duration> = jpeg_frames
             .iter()
             .map(|f| first_at.map_or(Duration::ZERO, |t0| f.at.saturating_duration_since(t0)))
             .collect();
         let schedule = replay_schedule(&offsets, REPLAY_OUTPUT_FPS);
-        if let Some(mut stdin) = child.stdin.take() {
-            for &idx in &schedule {
-                let _ = stdin.write_all(&jpeg_frames[idx].jpeg);
+
+        // The program audio for exactly the frames written: frame k shows
+        // at k / fps from the first frame's arrival, on the same clock the
+        // mixer stamps its blocks with. Written to a temporary raw file so
+        // ffmpeg reads both inputs offline.
+        let audio_frames = schedule.len() * (BROADCAST_RATE_HZ / REPLAY_OUTPUT_FPS) as usize;
+        let audio_samples = first_at.map_or_else(Vec::new, |t0| {
+            app.broadcast_audio.replay_window(t0, audio_frames)
+        });
+        let audio_path = target_path.with_extension("audio.f32");
+        let mut audio_bytes = Vec::with_capacity(audio_samples.len() * 4);
+        for v in &audio_samples {
+            audio_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(&audio_path, &audio_bytes).map_err(|err| {
+            format!(
+                "failed to write replay audio {}: {err}",
+                audio_path.display()
+            )
+        })?;
+        let result = (|| {
+            let mut child = std::process::Command::new(ffmpeg_bin)
+                .args([
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "mjpeg",
+                    "-framerate",
+                    &REPLAY_OUTPUT_FPS.to_string(),
+                    "-i",
+                    "pipe:0",
+                    "-f",
+                    "f32le",
+                    "-ar",
+                    &BROADCAST_RATE_HZ.to_string(),
+                    "-ac",
+                    "2",
+                    "-i",
+                ])
+                .arg(&audio_path)
+                .args([
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "1:a:0",
+                    "-c:v",
+                    encoder,
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "192k",
+                    "-movflags",
+                    "+frag_keyframe+empty_moov+default_base_moof",
+                ])
+                .arg(&target_path)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|err| format!("saving replay buffer requires ffmpeg: {err}"))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                for &idx in &schedule {
+                    if stdin.write_all(&jpeg_frames[idx].jpeg).is_err() {
+                        break;
+                    }
+                }
             }
-        }
-        let status = child
-            .wait()
-            .map_err(|err| format!("ffmpeg replay flush failed: {err}"))?;
-        if !status.success() {
-            return Err(format!("ffmpeg replay flush exited with {status}"));
-        }
+            let output = child
+                .wait_with_output()
+                .map_err(|err| format!("ffmpeg replay flush failed: {err}"))?;
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "ffmpeg replay flush exited with {}: {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ))
+            }
+        })();
+        let _ = std::fs::remove_file(&audio_path);
+        result?;
         let bytes_written = std::fs::metadata(&target_path)
             .map(|m| m.len() as usize)
             .unwrap_or(0);

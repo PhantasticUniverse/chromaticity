@@ -42,7 +42,7 @@ const FLASH_FRAMES: u32 = 3;
 fn out_dir() -> PathBuf {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/av-sync");
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    dir.canonicalize().unwrap()
 }
 
 fn still_jpeg(ffmpeg: &Path, colour: &str) -> Vec<u8> {
@@ -557,4 +557,106 @@ fn av_sync_harness_continuous_tone_has_no_gaps() {
         .filter(|(t, n)| *t > 0.1 && t + *n as f64 / 48_000.0 < end - 0.005)
         .collect();
     assert!(gaps.is_empty(), "gaps after the start: {gaps:?}");
+}
+
+/// Save Replay with audio: JPEG frames in the replay ring and mixed audio
+/// blocks in the replay history, both stamped on one synthetic clock with
+/// a flash and a burst starting together each second, saved through the
+/// real `save_replay_buffer_impl` and ffmpeg.
+#[test]
+#[ignore = "manual A/V sync measurement of Save Replay; needs ffmpeg"]
+fn av_sync_harness_replay_save() {
+    use crate::broadcast_audio::BLOCK_FRAMES;
+    use crate::commands::recorder::{push_replay_frame, save_replay_buffer_impl};
+    use crate::state::AppState;
+
+    let ffmpeg = resolve_ffmpeg_binary().expect("ffmpeg");
+    let black = still_jpeg(&ffmpeg, "black");
+    let white = still_jpeg(&ffmpeg, "white");
+    let app = AppState::new();
+    let t0 = Instant::now();
+    let flashing = |t: f64| (1..=EVENTS).any(|e| t >= f64::from(e) && t < f64::from(e) + 0.1);
+    let span = f64::from(EVENTS) + 2.0;
+    // Frames arrive 7 ms into each 33.3 ms period.
+    {
+        let mut ring = app.replay_jpeg_ring.lock().unwrap();
+        let mut n = 0u32;
+        loop {
+            let t = 0.007 + f64::from(n) / 30.0;
+            if t > span {
+                break;
+            }
+            let jpeg = if flashing(t) {
+                white.clone()
+            } else {
+                black.clone()
+            };
+            push_replay_frame(&mut ring, t0 + Duration::from_secs_f64(t), jpeg);
+            n += 1;
+        }
+    }
+    let mixer = std::sync::Mutex::new(chromaticity_audio::mixer::BroadcastMixer::new(48_000));
+    let mut input = vec![0.0_f32; BLOCK_FRAMES * 2];
+    let mut output = vec![0.0_f32; BLOCK_FRAMES * 2];
+    let blocks = (span * 100.0) as u64;
+    for k in 0..blocks {
+        let samples: Vec<f32> = (0..BLOCK_FRAMES as u64)
+            .flat_map(|i| {
+                let t = (k * BLOCK_FRAMES as u64 + i) as f64 / 48_000.0;
+                let v = if flashing(t) {
+                    (0.5 * (2.0 * std::f64::consts::PI * 1000.0 * t).sin()) as f32
+                } else {
+                    0.0
+                };
+                [v, v]
+            })
+            .collect();
+        app.broadcast_audio.tap.push(RATE, 2, &samples);
+        app.broadcast_audio.step_at(
+            t0 + Duration::from_millis(10 * (k + 1)),
+            &mixer,
+            &mut input,
+            &mut output,
+        );
+    }
+    let out = out_dir().join("replay.mp4");
+    let _ = std::fs::remove_file(&out);
+    save_replay_buffer_impl(&app, &out_dir(), Some(out.display().to_string())).unwrap();
+    assert!(
+        !out.with_extension("audio.f32").exists(),
+        "temporary audio removed"
+    );
+
+    let video = detect(
+        &ffmpeg,
+        &out,
+        "-vf",
+        "blackdetect=d=0.03:pix_th=0.10",
+        "black_end:",
+    );
+    let audio_on = detect(
+        &ffmpeg,
+        &out,
+        "-af",
+        "silencedetect=n=-40dB:d=0.03",
+        "silence_end:",
+    );
+    eprintln!("== replay: {}", out.display());
+    eprintln!(
+        "   streams: {}",
+        probe_start_times(&out).trim().replace('\n', " ; ")
+    );
+    eprintln!("   video onsets {video:?}");
+    eprintln!("   audio onsets {audio_on:?}");
+    let offsets: Vec<f64> = video
+        .iter()
+        .zip(audio_on.iter())
+        .take(EVENTS as usize)
+        .map(|(v, a)| (a - v) * 1000.0)
+        .collect();
+    eprintln!("   audio - video (ms) {offsets:.1?}");
+    assert_eq!(offsets.len(), EVENTS as usize, "every event detected");
+    for ms in offsets {
+        assert!(ms.abs() <= 1000.0 / f64::from(FPS) + 0.5, "{ms:.1} ms");
+    }
 }

@@ -441,6 +441,28 @@ pub fn run() -> Result<(), tauri::Error> {
                         }
                     });
             }
+            // Smoke aid: Save Replay N seconds after launch.
+            if let Some(secs) = std::env::var("CHROMA_SMOKE_REPLAY_AFTER_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                let handle = app.handle().clone();
+                let _ = std::thread::Builder::new()
+                    .name("chromaticity-smoke-replay".into())
+                    .spawn(move || {
+                        std::thread::sleep(Duration::from_secs(secs));
+                        let state = handle.state::<AppState>();
+                        let Ok(dir) = handle.path().app_data_dir() else {
+                            return;
+                        };
+                        match commands::recorder::save_replay_buffer_impl(&state, &dir, None) {
+                            Ok(saved) => {
+                                eprintln!("chromaticity-app: smoke replay saved to {}", saved.path);
+                            }
+                            Err(err) => eprintln!("chromaticity-app: smoke replay failed: {err}"),
+                        }
+                    });
+            }
             if std::env::var("CHROMA_OPEN_OUTPUT_ON_START").as_deref() == Ok("1") {
                 if let Err(err) =
                     commands::output::open_output_window(app.handle().clone(), Some(false), None)
