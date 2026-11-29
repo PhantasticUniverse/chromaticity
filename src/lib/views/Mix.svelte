@@ -10,7 +10,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     setAdaptiveScaleEnabled,
     type GpuCostTelemetryDto,
   } from '../ipc/mix';
-  import { getOutputWindowStatus, pushProgramFrame } from '../ipc/output';
+  import { clearProgramFrame, getOutputWindowStatus, pushProgramFrame } from '../ipc/output';
   import { getRecorderStatus, pushRecorderJpegFrame, saveReplayBuffer } from '../ipc/recorder';
   import {
     getStreamStatus,
@@ -894,6 +894,9 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       programMirrorChannel.close();
       programMirrorChannel = null;
     }
+    // Closing Mix sends the native output back to the scene, even when it
+    // is set to hold the last Mix frame.
+    void clearProgramFrame();
     if (meterRafId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(meterRafId);
       meterRafId = null;

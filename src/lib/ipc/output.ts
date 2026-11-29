@@ -31,6 +31,17 @@ export async function pushProgramFrame(jpeg: Uint8Array): Promise<number | null>
   }
 }
 
+/** Mix has closed: the native output returns to the active scene. */
+export async function clearProgramFrame(): Promise<void> {
+  if (!isTauri()) return;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('clear_program_frame');
+  } catch {
+    // Non-fatal: the output still falls back once frames stop.
+  }
+}
+
 export interface MonitorSummary {
   index: number;
   name: string;

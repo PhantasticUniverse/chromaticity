@@ -68,6 +68,7 @@ fn nonzero_settings() -> Settings {
             screen_fitting: "fill".to_string(),
             fps_slider_enabled: true,
             native_output: true,
+            native_output_hold_mix: true,
         },
         storage: StorageSettings {
             media_folders: vec![
@@ -148,6 +149,7 @@ fn nonzero_payload() -> SettingsPayload {
             screen_fitting: "fill".to_string(),
             fps_slider_enabled: true,
             native_output: true,
+            native_output_hold_mix: true,
         },
         storage: StorageSettingsPayload {
             media_folders: vec![

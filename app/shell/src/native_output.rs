@@ -163,6 +163,25 @@ pub fn start(app: &AppHandle, window: &WebviewWindow) -> Result<(), String> {
 const BLACK: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
 const WHITE: [f64; 4] = [1.0, 1.0, 1.0, 1.0];
 
+/// The Mix program frame to show, if any: the newest one while frames
+/// keep arriving; after they stop (Mix's window hidden), the last one when
+/// `graphics.native_output_hold_mix` is on, else none (the scene). Closing
+/// Mix clears the feed, so it always returns to the scene.
+fn mix_program_frame(state: &AppState, now: Instant) -> Option<(u64, Arc<Vec<u8>>)> {
+    if let Some(frame) = state.program_feed.fresh(now) {
+        return Some(frame);
+    }
+    let hold = match state.settings.lock() {
+        Ok(g) => g.graphics.native_output_hold_mix,
+        Err(p) => p.into_inner().graphics.native_output_hold_mix,
+    };
+    if hold {
+        state.program_feed.latest()
+    } else {
+        None
+    }
+}
+
 fn run(
     app: &AppHandle,
     mut presenter: SurfacePresenter,
@@ -215,7 +234,7 @@ fn run(
             presenter.draw_solid(&frame, BLACK);
         } else if fx.strobe {
             presenter.draw_solid(&frame, WHITE);
-        } else if let Some((seq, jpeg)) = state.program_feed.fresh(Instant::now()) {
+        } else if let Some((seq, jpeg)) = mix_program_frame(&state, Instant::now()) {
             // Mix is live: show its composited program (milestone 4b),
             // decoding only when a new frame has arrived. Like the canvas
             // output's mirror, the Meta controls are not applied to it.
@@ -337,6 +356,7 @@ fn report(
 }
 
 #[cfg(test)]
+#[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod tests {
     use super::*;
 
@@ -346,6 +366,31 @@ mod tests {
         assert_eq!(render_size((2880, 1800)), (1728, 1080));
         assert_eq!(render_size((3840, 2160)), (1920, 1080));
         assert_eq!(render_size((0, 0)), (1, 1));
+    }
+
+    #[test]
+    fn a_paused_mix_falls_back_to_the_scene_unless_set_to_hold() {
+        let state = AppState::new();
+        let later = Instant::now() + crate::program_feed::FRESH_FOR * 2;
+        assert!(mix_program_frame(&state, Instant::now()).is_none());
+        let seq = state.program_feed.push(&[0xFF, 0xD8, 1]).unwrap();
+        assert_eq!(
+            mix_program_frame(&state, Instant::now()).map(|f| f.0),
+            Some(seq)
+        );
+        // Frames stopped: default is the scene.
+        assert!(mix_program_frame(&state, later).is_none());
+        // Set to hold: the last frame stays...
+        state
+            .settings
+            .lock()
+            .unwrap()
+            .graphics
+            .native_output_hold_mix = true;
+        assert_eq!(mix_program_frame(&state, later).map(|f| f.0), Some(seq));
+        // ...until Mix closes.
+        state.program_feed.clear();
+        assert!(mix_program_frame(&state, later).is_none());
     }
 
     #[test]

@@ -50,6 +50,7 @@ const SAMPLE_PAYLOAD: SettingsPayload = {
     screen_fitting: 'fill',
     fps_slider_enabled: true,
     native_output: false,
+    native_output_hold_mix: false,
   },
   storage: {
     media_folders: ['/tmp/A', '/tmp/B'],
@@ -256,6 +257,7 @@ describe('settingsStore', () => {
             screen_fitting: 'fit',
             fps_slider_enabled: false,
             native_output: false,
+            native_output_hold_mix: false,
           },
           storage: {
             media_folders: [],
@@ -338,6 +340,7 @@ describe('settingsStore', () => {
         screen_fitting: 'fit',
         fps_slider_enabled: false,
         native_output: false,
+        native_output_hold_mix: false,
       },
       storage: {
         media_folders: [],

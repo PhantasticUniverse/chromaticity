@@ -1140,7 +1140,30 @@ SPDX-FileCopyrightText: 2026 Chromaticity
             </button>
             <span class="settings__hint settings__hint--inline">
               experimental: draw the output window straight from the GPU (reopen the window to
-              apply; the Mix program feed is not shown)
+              apply)
+            </span>
+          </div>
+        </div>
+        <div class="settings__field">
+          <span class="settings__label">When Mix pauses</span>
+          <div class="settings__field-row">
+            <button
+              type="button"
+              class="settings__pill-toggle"
+              class:on={graphicsSnapshot.native_output_hold_mix}
+              aria-pressed={graphicsSnapshot.native_output_hold_mix}
+              aria-label="Hold the last Mix frame on the native output"
+              onclick={() =>
+                settingsStore.update({
+                  graphics: {
+                    native_output_hold_mix: !graphicsSnapshot.native_output_hold_mix,
+                  },
+                })}
+            >
+              <span class="settings__pill-thumb"></span>
+            </button>
+            <span class="settings__hint settings__hint--inline">
+              hold the last Mix frame when Mix stops sending (native output); off shows the scene
             </span>
           </div>
         </div>

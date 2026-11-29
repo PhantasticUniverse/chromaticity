@@ -8,4 +8,8 @@ export type GraphicsSettingsPayload = { resolution_preset: string, custom_resolu
 /**
  * Native GPU surface for the stage output window (experimental).
  */
-native_output: boolean, };
+native_output: boolean,
+/**
+ * Native output keeps the last Mix frame when Mix pauses (else the scene).
+ */
+native_output_hold_mix: boolean, };

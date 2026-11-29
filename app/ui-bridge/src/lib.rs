@@ -1571,6 +1571,8 @@ pub struct GraphicsSettingsPayload {
     pub fps_slider_enabled: bool,
     /// Native GPU surface for the stage output window (experimental).
     pub native_output: bool,
+    /// Native output keeps the last Mix frame when Mix pauses (else the scene).
+    pub native_output_hold_mix: bool,
 }
 
 impl From<chromaticity_runtime::settings::GraphicsSettings> for GraphicsSettingsPayload {
@@ -1590,6 +1592,7 @@ impl From<chromaticity_runtime::settings::GraphicsSettings> for GraphicsSettings
             screen_fitting: s.screen_fitting,
             fps_slider_enabled: s.fps_slider_enabled,
             native_output: s.native_output,
+            native_output_hold_mix: s.native_output_hold_mix,
         }
     }
 }
@@ -1611,6 +1614,7 @@ impl From<GraphicsSettingsPayload> for chromaticity_runtime::settings::GraphicsS
             screen_fitting: p.screen_fitting,
             fps_slider_enabled: p.fps_slider_enabled,
             native_output: p.native_output,
+            native_output_hold_mix: p.native_output_hold_mix,
         }
     }
 }

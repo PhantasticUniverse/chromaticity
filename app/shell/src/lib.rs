@@ -553,6 +553,7 @@ pub fn run() -> Result<(), tauri::Error> {
             commands::output::close_output_window,
             commands::output::toggle_output_fullscreen,
             commands::output::push_program_frame,
+            commands::output::clear_program_frame,
             commands::output::output_window_status,
             commands::recorder::start_recording,
             commands::recorder::stop_recording,

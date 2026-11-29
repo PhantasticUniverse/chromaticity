@@ -85,6 +85,17 @@ impl ProgramFeed {
             .map(|l| (l.seq, Arc::clone(&l.jpeg)))
     }
 
+    /// The newest frame whatever its age (for "hold the last Mix frame"),
+    /// until [`Self::clear`] says Mix has closed.
+    #[must_use]
+    pub fn latest(&self) -> Option<(u64, Arc<Vec<u8>>)> {
+        let latest = match self.latest.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        latest.as_ref().map(|l| (l.seq, Arc::clone(&l.jpeg)))
+    }
+
     /// Forget the current frame (the output falls back to the scene).
     pub fn clear(&self) {
         match self.latest.lock() {
@@ -182,7 +193,10 @@ mod tests {
         assert_eq!((got, bytes.len()), (seq, 4));
         assert!(feed.fresh(Instant::now() + FRESH_FOR * 2).is_none());
         assert_eq!(feed.push(&[0xFF, 0xD8]).unwrap(), seq + 1);
+        // A stale frame is still the latest until Mix clears it.
+        assert_eq!(feed.latest().unwrap().0, seq + 1);
         feed.clear();
         assert!(feed.fresh(Instant::now()).is_none());
+        assert!(feed.latest().is_none());
     }
 }

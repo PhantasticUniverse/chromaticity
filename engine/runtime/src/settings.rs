@@ -184,6 +184,11 @@ pub struct GraphicsSettings {
     /// default).
     #[serde(default)]
     pub native_output: bool,
+    /// With native output, keep showing the last Mix program frame when
+    /// Mix stops sending frames without being closed (e.g. its window is
+    /// hidden); off (the default) falls back to the active scene.
+    #[serde(default)]
+    pub native_output_hold_mix: bool,
 }
 
 impl GraphicsSettings {
@@ -240,6 +245,7 @@ impl Default for GraphicsSettings {
             screen_fitting: Self::default_screen_fitting(),
             fps_slider_enabled: false,
             native_output: false,
+            native_output_hold_mix: false,
         }
     }
 }

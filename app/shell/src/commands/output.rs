@@ -39,6 +39,14 @@ pub fn push_program_frame(
     app_state.program_feed.push(bytes)
 }
 
+/// Mix has closed: forget its last program frame, so the native output
+/// returns to the active scene even when it is set to hold the last Mix
+/// frame.
+#[tauri::command]
+pub fn clear_program_frame(app_state: tauri::State<'_, crate::state::AppState>) {
+    app_state.program_feed.clear();
+}
+
 /// Serializable monitor descriptor for output routing selectors.
 #[derive(Debug, Clone, Serialize)]
 pub struct MonitorSummary {

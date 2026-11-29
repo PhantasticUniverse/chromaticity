@@ -60,14 +60,19 @@ display:
   frame copy back to the CPU, full display refresh rate, and Retina
   resolution (scenes render at up to 1920 × 1080 and are scaled to fit,
   letterboxed if the window's shape differs). Blackout and strobe still
-  apply. The output window has no controls of its own in this mode, as
+  apply. While the Mix view is open, the output shows the Mix program
+  instead of the active scene. The output window has no controls of its own in this mode, as
   in dedicated live-visuals apps: use the fullscreen button next to LIVE
   OUT in the top bar, or View → Enter Full Screen (Ctrl-Cmd-F) with the
   output window focused; F, Esc and double-click inside the output window
   do nothing. The pointer is hidden over the output while it is
-  fullscreen. The Mix program feed is not
-  shown in this mode yet. Close and reopen the output window (GO LIVE)
-  after changing it.
+  fullscreen. Close and reopen the output window (GO LIVE) after changing
+  it.
+- When Mix pauses (off by default) — with native output, what the output
+  shows if Mix stops sending frames while it is still open (for example,
+  on one screen, its fullscreen window is out of sight and macOS pauses
+  it): off falls back to the active scene; on holds the last Mix frame.
+  Closing the Mix view always returns the output to the scene.
 
 !!! note "Preference persistence vs. live runtime enforcement"
 
