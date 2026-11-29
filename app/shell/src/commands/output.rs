@@ -123,8 +123,14 @@ pub fn open_output_window(
         let app_main = app.clone();
         let window_main = window.clone();
         let queued = app.run_on_main_thread(move || {
-            if let Err(err) = crate::native_output::start(&app_main, &window_main) {
-                eprintln!("[chromaticity-shell] native output unavailable: {err}");
+            match crate::native_output::start(&app_main, &window_main) {
+                Ok(()) => native_output_chrome(&window_main),
+                Err(err) => {
+                    eprintln!(
+                        "[chromaticity-shell] native output unavailable, using the canvas path: {err}"
+                    );
+                    let _ = window_main.eval("location.replace('index.html?mode=output')");
+                }
             }
         });
         if let Err(err) = queued {
@@ -132,6 +138,24 @@ pub fn open_output_window(
         }
     }
     window_status(&window)
+}
+
+/// Window chrome for native output mode. The webview is drawn above the
+/// surface's Metal layer, so it is hidden and the window shows only the
+/// GPU picture, the way dedicated live-visuals apps treat their output:
+/// no UI inside it, driven from the main window (the top bar's fullscreen
+/// toggle) or the system's own fullscreen command (View → Enter Full
+/// Screen, Ctrl-Cmd-F, which acts on whichever window is focused). The
+/// webview's own F / Esc / double-click handling goes with it, so the
+/// cursor is hidden from here instead.
+fn native_output_chrome(window: &tauri::WebviewWindow) {
+    let webview: &tauri::Webview = window.as_ref();
+    if let Err(err) = webview.hide() {
+        eprintln!("[chromaticity-shell] could not hide the output webview: {err}");
+    }
+    if let Err(err) = window.set_cursor_visible(false) {
+        eprintln!("[chromaticity-shell] could not hide the cursor on the output: {err}");
+    }
 }
 
 /// Close the stage output window if open.

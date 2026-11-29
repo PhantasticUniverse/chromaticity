@@ -63,7 +63,13 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   //     the `osc_health_snapshot` Tauri command every 5 s (Wave 2.1
   //     D.3 shipped the command + bridge type).
   import Icon from './Icon.svelte';
-  import { closeOutputWindow, monitorIndexForDisplaySetting, openOutputWindow } from './ipc/output';
+  import {
+    closeOutputWindow,
+    getOutputWindowStatus,
+    monitorIndexForDisplaySetting,
+    openOutputWindow,
+    toggleOutputFullscreen,
+  } from './ipc/output';
   import { getRecorderStatus, startRecording, stopRecording } from './ipc/recorder';
   import { fetchGpuRenderStatus } from './ipc/render';
   import { audioSnapshotStore } from './stores/audioSnapshot.svelte';
@@ -352,6 +358,35 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 
   /** Stage output window open state toggled by the GO LIVE button. */
   let outputWindowOpen = $state(false);
+  /** Whether the open stage output window is fullscreen. */
+  let outputFullscreen = $state(false);
+
+  // While the output is open, follow its real state once a second: it can
+  // be closed from its own title bar or put fullscreen by the system
+  // command (Ctrl-Cmd-F), and in native output mode it has no UI of its
+  // own to report back.
+  $effect(() => {
+    if (!outputWindowOpen) return;
+    const timer = setInterval(() => {
+      void getOutputWindowStatus()
+        .then((status) => {
+          outputWindowOpen = status.open;
+          outputFullscreen = status.open && status.fullscreen;
+        })
+        .catch(() => {});
+    }, 1000);
+    return () => clearInterval(timer);
+  });
+
+  async function handleOutputFullscreenClick(): Promise<void> {
+    try {
+      const status = await toggleOutputFullscreen();
+      outputWindowOpen = status.open;
+      outputFullscreen = status.open && status.fullscreen;
+    } catch {
+      // Non-fatal in headless / browser preview mode.
+    }
+  }
 
   /** OUT pill state — `ok` only when live stage output window is actually open. */
   const outState: AdapterPillState = $derived(outputWindowOpen ? 'ok' : 'off');
@@ -504,12 +539,14 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       if (outputWindowOpen) {
         const status = await closeOutputWindow();
         outputWindowOpen = status.open;
+        outputFullscreen = false;
       } else {
         const status = await openOutputWindow({
           fullscreen: false,
           monitorIndex: monitorIndexForDisplaySetting(settingsStore.snapshot.graphics.display),
         });
         outputWindowOpen = status.open;
+        outputFullscreen = status.open && status.fullscreen;
       }
     } catch {
       // Non-fatal in headless / browser preview mode.
@@ -859,6 +896,21 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         <span class="top-bar__dj-dot" aria-hidden="true"></span>
         <span>DJ</span>
       </button>
+      {#if outputWindowOpen}
+        <button
+          type="button"
+          class="top-bar__stage-full"
+          data-testid="top-bar-output-fullscreen"
+          aria-pressed={outputFullscreen ? 'true' : 'false'}
+          aria-label={outputFullscreen ? 'Exit stage output fullscreen' : 'Stage output fullscreen'}
+          title={outputFullscreen
+            ? 'Exit fullscreen on the stage output (Ctrl-Cmd-F with the output focused)'
+            : 'Make the stage output fullscreen (Ctrl-Cmd-F with the output focused)'}
+          onclick={() => void handleOutputFullscreenClick()}
+        >
+          <Icon name="fullscreen" size={11} />
+        </button>
+      {/if}
       <button
         type="button"
         class="top-bar__go-live"
@@ -1602,6 +1654,30 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   .top-bar__stage-btn--active {
     border-color: var(--color-primary);
     color: var(--color-primary);
+  }
+
+  .top-bar__stage-full {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 4px var(--space-sm);
+    background: var(--color-bg-2);
+    color: var(--color-text-2);
+    border: 1px solid var(--color-line-2);
+    border-radius: var(--radius-xs);
+    flex-shrink: 0;
+    cursor: pointer;
+  }
+
+  .top-bar__stage-full:hover,
+  .top-bar__stage-full[aria-pressed='true'] {
+    border-color: var(--color-signal-red);
+    color: var(--color-signal-red);
+  }
+
+  .top-bar__stage-full:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 2px;
   }
 
   .top-bar__go-live-glyph {

@@ -40,6 +40,8 @@ const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: invokeMock,
+  // Browser-preview mode: the output IPC wrappers answer locally.
+  isTauri: () => false,
 }));
 
 // Shared-primitive backfill — TopBar now mounts the `Timecode` widget
@@ -186,6 +188,24 @@ describe('TopBar shell component', () => {
     const glyph = button?.querySelector('.top-bar__go-live-glyph svg');
     expect(glyph).not.toBeNull();
     expect(glyph?.getAttribute('width')).toBe('11');
+  });
+
+  it('shows a stage output fullscreen toggle only while the output is open', async () => {
+    const { container } = render(TopBar);
+    const goLive = container.querySelector('button.top-bar__go-live') as HTMLButtonElement;
+    expect(container.querySelector('[data-testid="top-bar-output-fullscreen"]')).toBeNull();
+    // GO LIVE is a two-click confirm.
+    await fireEvent.click(goLive);
+    await fireEvent.click(goLive);
+    const full = await vi.waitFor(() => {
+      const el = container.querySelector('[data-testid="top-bar-output-fullscreen"]');
+      expect(el).not.toBeNull();
+      return el as HTMLButtonElement;
+    });
+    expect(full.getAttribute('aria-pressed')).toBe('false');
+    await fireEvent.click(full);
+    await vi.waitFor(() => expect(full.getAttribute('aria-pressed')).toBe('true'));
+    expect(full.getAttribute('aria-label')).toBe('Exit stage output fullscreen');
   });
 
   // Wave 2.1 Lane B.1 — STANDARD / CONSOLE variant toggle. Renders only
