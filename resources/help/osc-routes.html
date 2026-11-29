@@ -1340,6 +1340,10 @@ plurality and alias rules below.</p>
 </tr>
 </tbody>
 </table>
+<p><code>{name}</code> is a scene's name (<code>demo-kaleido</code> or <code>demo-kaleido.chroma</code>), found
+in the bundled library, the default scene folder or a scene folder added in
+Settings. Paths are refused: OSC arrives over the network, and loading a
+scene runs its shaders and script.</p>
 <p>The legacy singular-root forms <code>/scene/{name}</code> and <code>/scene/{name}
 {preset}</code> are accepted as <code>compat-syn-v1</code> aliases. Outbound emission
 during the dual-emit window publishes both the canonical plural form

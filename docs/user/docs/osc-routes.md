@@ -78,6 +78,11 @@ plurality and alias rules below.
 | `/scenes/{name} {preset?}` | inbound | scene name; optional preset name | Launch scene; unsupplied preset resolves to Snap 0 / gold |
 | `/scenes/{name}` | outbound | scene name | Scene-change announcement emitted on every cut or transition completion |
 
+`{name}` is a scene's name (`demo-kaleido` or `demo-kaleido.chroma`), found
+in the bundled library, the default scene folder or a scene folder added in
+Settings. Paths are refused: OSC arrives over the network, and loading a
+scene runs its shaders and script.
+
 The legacy singular-root forms `/scene/{name}` and `/scene/{name}
 {preset}` are accepted as `compat-syn-v1` aliases. Outbound emission
 during the dual-emit window publishes both the canonical plural form
