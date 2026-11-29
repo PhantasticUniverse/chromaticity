@@ -510,7 +510,57 @@ mod tests {
         )
     }
 
+    /// Closed loop against a model of the tap (no resampling, so it runs
+    /// in milliseconds): the device adds `rate * ratio` frames per 10 ms
+    /// block in 512-frame callbacks, the mixer takes 480.
+    fn model_drift(ppm: f64, secs: u64, steering: bool) -> (f64, f64) {
+        let mut c = DriftController::default();
+        let device = 480.0 * (1.0 + ppm * 1e-6);
+        let mut fill = DRIFT_TARGET_FRAMES;
+        let mut ratio = 1.0;
+        let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+        let mut owed = 0.0;
+        for block in 0..secs * 100 {
+            owed += device * ratio;
+            while owed >= 512.0 {
+                fill += 512.0;
+                owed -= 512.0;
+            }
+            fill = (fill - 480.0).max(0.0);
+            if steering {
+                ratio = c.update(fill as usize);
+            }
+            if block > 2_000 {
+                lo = lo.min(fill);
+                hi = hi.max(fill);
+            }
+        }
+        (lo, hi)
+    }
+
     #[test]
+    fn drift_control_loop_holds_the_fill_between_the_limits() {
+        for ppm in [500.0, -500.0, 1_500.0, -1_500.0] {
+            let (lo, hi) = model_drift(ppm, 600, true);
+            assert!(
+                lo > 0.0 && hi < TRIM_ABOVE as f64,
+                "{ppm} ppm steered: {lo}..{hi}"
+            );
+        }
+        let (_, hi) = model_drift(500.0, 600, false);
+        assert!(
+            hi >= TRIM_ABOVE as f64,
+            "fast unsteered clock should overfill: {hi}"
+        );
+        let (lo, _) = model_drift(-500.0, 600, false);
+        assert!(lo <= 0.0, "slow unsteered clock should run dry: {lo}");
+    }
+
+    /// The same check through the real steerable tap and resampler.
+    /// Slow in a debug build; run with `cargo test --release -p
+    /// chromaticity-app --lib drift_steering -- --ignored`.
+    #[test]
+    #[ignore = "slow in debug builds (real sinc resampling of 800 simulated seconds)"]
     fn drift_steering_keeps_a_fast_or_slow_device_clock_inside_the_limits() {
         for ppm in [500.0, -500.0] {
             let (trimmed, underrun, fill) = simulate_drift(ppm, 200, true);
