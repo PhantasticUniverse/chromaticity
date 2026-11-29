@@ -557,7 +557,26 @@ pub(crate) fn drain_queued_osc_actions(app: &AppState) -> Result<usize, String> 
     Ok(count)
 }
 
+/// Whether an OSC scene id is a bare scene name (`welcome`,
+/// `demo-kaleido.chroma`): no path separators, no `..` or leading dot,
+/// no drive or absolute prefix. OSC is network input and a scene load
+/// runs the scene's shaders and `script.js`, so it may only name scenes
+/// inside the known scene roots.
+fn is_bare_scene_name(scene_id: &str) -> bool {
+    let id = scene_id.trim();
+    !id.is_empty()
+        && !id.starts_with('.')
+        && !id.contains(['/', '\\', ':', '\0'])
+        && Path::new(id).components().count() == 1
+}
+
 fn load_scene_by_id_impl(app: &AppState, scene_id: &str) -> Result<LoadedScenePayload, String> {
+    if !is_bare_scene_name(scene_id) {
+        return Err(format!(
+            "osc scene target {:?} must be a scene name, not a path",
+            scene_id.trim()
+        ));
+    }
     let candidates = scene_candidates(app, scene_id);
     let mut attempted = Vec::new();
     for path in candidates {
@@ -587,11 +606,6 @@ fn scene_candidates(app: &AppState, scene_id: &str) -> Vec<PathBuf> {
         return candidates;
     }
 
-    let direct = PathBuf::from(trimmed);
-    if direct.is_absolute() || direct.extension().and_then(|ext| ext.to_str()) == Some("chroma") {
-        push_candidate(&mut candidates, direct);
-    }
-
     let mut roots = Vec::new();
     if let Some(root) = match app.bundled_scene_root.lock() {
         Ok(g) => g.clone(),
@@ -616,9 +630,20 @@ fn scene_candidates(app: &AppState, scene_id: &str) -> Vec<PathBuf> {
         format!("{trimmed}.chroma")
     };
     for root in roots {
-        push_candidate(&mut candidates, root.join(&package_name));
+        let Ok(root_real) = root.canonicalize() else {
+            continue;
+        };
+        let mut push_inside = |path: PathBuf| {
+            // Canonicalise so a symlink cannot lead outside the root.
+            if let Ok(real) = path.canonicalize() {
+                if real.starts_with(&root_real) {
+                    push_candidate(&mut candidates, real);
+                }
+            }
+        };
+        push_inside(root.join(&package_name));
         for subdir in BUNDLED_USER_FACING_SCENE_SUBDIRS {
-            push_candidate(&mut candidates, root.join(subdir).join(&package_name));
+            push_inside(root.join(subdir).join(&package_name));
         }
     }
     candidates
@@ -1130,6 +1155,40 @@ mod tests {
             Some(chromaticity_runtime::PresetId(5)),
             "preset must be recalled after scene load",
         );
+    }
+
+    #[test]
+    fn osc_scene_loads_accept_scene_names_only() {
+        // Evidence: EV-NET-HARDENING (T1) — OSC is network input and a
+        // scene load runs shaders and script.js: only bare names that
+        // resolve inside a scene root are loaded.
+        let app = AppState::new();
+        app.install_bundled_scene_root(fixture_scene_root());
+        for bad in [
+            "/etc",
+            "../welcome",
+            "welcome/../../x",
+            "sub/welcome",
+            "..",
+            ".hidden",
+            "C:\\scenes\\x",
+            "\\\\server\\share",
+        ] {
+            let err = dispatch_osc_action_impl(
+                &app,
+                OscDispatchAction::SceneLoad {
+                    scene_id: bad.to_string(),
+                    preset: None,
+                },
+            )
+            .expect_err(bad);
+            assert!(
+                err.contains("must be a scene name") || err.contains("did not resolve"),
+                "{bad}: {err}"
+            );
+        }
+        assert!(app.loaded_scene.lock().unwrap().is_none(), "nothing loaded");
+        assert!(is_bare_scene_name("welcome") && is_bare_scene_name("demo-kaleido.chroma"));
     }
 
     #[test]
