@@ -28,6 +28,7 @@ pub mod frame_stats;
 pub mod live_fx;
 pub mod native_output;
 pub mod output_cursor;
+pub mod paced_encoder;
 pub mod render;
 pub mod script_host;
 pub mod state;
@@ -407,6 +408,38 @@ pub fn run() -> Result<(), tauri::Error> {
                 if let Ok(mut gpu) = app_state.gpu_renderer.lock() {
                     gpu.set_scene("smoke".into(), std::path::Path::new(&dir));
                 }
+            }
+            // Smoke aid: record N seconds shortly after launch, then stop
+            // and print where the file went (no UI interaction needed).
+            if let Some(secs) = std::env::var("CHROMA_SMOKE_RECORD_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                let handle = app.handle().clone();
+                let _ = std::thread::Builder::new()
+                    .name("chromaticity-smoke-record".into())
+                    .spawn(move || {
+                        std::thread::sleep(Duration::from_secs(4));
+                        let state = handle.state::<AppState>();
+                        let dir = handle.path().app_data_dir().ok();
+                        match commands::recorder::start_recording_to_dir_impl(
+                            &state,
+                            dir.as_deref(),
+                            None,
+                            None,
+                        ) {
+                            Ok(_) => eprintln!("chromaticity-app: smoke recording started"),
+                            Err(err) => {
+                                eprintln!("chromaticity-app: smoke recording failed: {err}");
+                                return;
+                            }
+                        }
+                        std::thread::sleep(Duration::from_secs(secs));
+                        match commands::recorder::stop_recording_impl(&state) {
+                            Ok(status) => eprintln!("chromaticity-app: smoke recording stopped: {}", status.state),
+                            Err(err) => eprintln!("chromaticity-app: smoke recording stop: {err}"),
+                        }
+                    });
             }
             if std::env::var("CHROMA_OPEN_OUTPUT_ON_START").as_deref() == Ok("1") {
                 if let Err(err) =

@@ -8,8 +8,9 @@
 //! [`BLOCK_FRAMES`] blocks on its own 10 ms clock, routes the block to the
 //! live source's bus of the 4-bus [`BroadcastMixer`] (system audio → the
 //! `master` bus, any other input → `mic`), and appends the mixed stereo
-//! output to [`BroadcastAudio::program`], which the recorder and stream
-//! sinks read (slice 3c onward). The mixer's meters therefore reflect real
+//! output to every registered program sink ([`BroadcastAudio::add_sink`]):
+//! one ring per consumer (recorder, replay, stream), so each drains at its
+//! own pace. The mixer's meters therefore reflect real
 //! audio; the previous scheduler-tick feed (a constant block of the scalar
 //! RMS) is gone.
 //!
@@ -43,8 +44,8 @@ pub const TRIM_KEEP: usize = BLOCK_FRAMES * 2;
 /// Capture-side ring: half a second.
 const TAP_FRAMES: usize = (BROADCAST_RATE_HZ / 2) as usize;
 
-/// Program-output ring: one second.
-const PROGRAM_FRAMES: usize = BROADCAST_RATE_HZ as usize;
+/// Program-sink ring: half a second.
+const SINK_FRAMES: usize = (BROADCAST_RATE_HZ / 2) as usize;
 
 const BUS_MASTER: u8 = 0;
 const BUS_MIC: u8 = 1;
@@ -54,8 +55,8 @@ const BUS_MIC: u8 = 1;
 pub struct BroadcastAudio {
     /// Captured PCM at 48 kHz stereo, filled by the audio runtime.
     pub tap: PcmTap,
-    /// Mixed program audio at 48 kHz stereo, read by the sinks.
-    pub program: PcmTap,
+    sinks: Mutex<Vec<(u64, PcmTap)>>,
+    next_sink: AtomicU64,
     source_bus: AtomicU8,
     trimmed_frames: AtomicU64,
     blocks: AtomicU64,
@@ -73,10 +74,32 @@ impl BroadcastAudio {
     pub fn new() -> Self {
         Self {
             tap: PcmTap::new(TAP_FRAMES),
-            program: PcmTap::new(PROGRAM_FRAMES),
+            sinks: Mutex::new(Vec::new()),
+            next_sink: AtomicU64::new(1),
             source_bus: AtomicU8::new(BUS_MASTER),
             trimmed_frames: AtomicU64::new(0),
             blocks: AtomicU64::new(0),
+        }
+    }
+
+    /// Register a program sink: a ring that receives every mixed block
+    /// from now on. Returns its id (for [`Self::remove_sink`]) and the ring.
+    pub fn add_sink(&self) -> (u64, PcmTap) {
+        let id = self.next_sink.fetch_add(1, Ordering::Relaxed);
+        let ring = PcmTap::new(SINK_FRAMES);
+        self.lock_sinks().push((id, ring.clone()));
+        (id, ring)
+    }
+
+    /// Stop feeding the sink `id`.
+    pub fn remove_sink(&self, id: u64) {
+        self.lock_sinks().retain(|(sink, _)| *sink != id);
+    }
+
+    fn lock_sinks(&self) -> std::sync::MutexGuard<'_, Vec<(u64, PcmTap)>> {
+        match self.sinks.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
         }
     }
 
@@ -115,7 +138,7 @@ impl BroadcastAudio {
 
     /// One mixer block: drain [`BLOCK_FRAMES`] from the tap (silence where
     /// it runs dry), mix it on the live source's bus, append the result to
-    /// the program ring. `input` / `output` are scratch buffers of
+    /// every program sink. `input` / `output` are scratch buffers of
     /// `BLOCK_FRAMES * 2` samples.
     pub fn step(&self, mixer: &Mutex<BroadcastMixer>, input: &mut [f32], output: &mut [f32]) {
         let trimmed = self.tap.trim(TRIM_ABOVE, TRIM_KEEP);
@@ -131,7 +154,9 @@ impl BroadcastAudio {
             };
             mixer.mix_stereo_block(&[(self.source_bus(), &*input)], output);
         }
-        self.program.push(BROADCAST_RATE_HZ, 2, output);
+        for (_, sink) in self.lock_sinks().iter() {
+            sink.push(BROADCAST_RATE_HZ, 2, output);
+        }
         self.blocks.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -227,12 +252,29 @@ mod tests {
     }
 
     fn run_block(audio: &BroadcastAudio, mixer: &Mutex<BroadcastMixer>) -> Vec<f32> {
+        let (id, sink) = audio.add_sink();
         let mut input = vec![0.0; BLOCK_FRAMES * 2];
         let mut output = vec![0.0; BLOCK_FRAMES * 2];
         audio.step(mixer, &mut input, &mut output);
+        audio.remove_sink(id);
         let mut program = vec![0.0; BLOCK_FRAMES * 2];
-        assert_eq!(audio.program.pop_into(&mut program), BLOCK_FRAMES);
+        assert_eq!(sink.pop_into(&mut program), BLOCK_FRAMES);
         program
+    }
+
+    #[test]
+    fn every_sink_gets_each_block_until_removed() {
+        let audio = BroadcastAudio::new();
+        let mixer = Mutex::new(BroadcastMixer::new(48_000));
+        let (a, ring_a) = audio.add_sink();
+        let (_b, ring_b) = audio.add_sink();
+        let mut input = vec![0.0; BLOCK_FRAMES * 2];
+        let mut output = vec![0.0; BLOCK_FRAMES * 2];
+        audio.step(&mixer, &mut input, &mut output);
+        audio.remove_sink(a);
+        audio.step(&mixer, &mut input, &mut output);
+        assert_eq!(ring_a.stats().buffered_frames, BLOCK_FRAMES);
+        assert_eq!(ring_b.stats().buffered_frames, BLOCK_FRAMES * 2);
     }
 
     #[test]

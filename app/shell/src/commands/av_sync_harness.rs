@@ -244,6 +244,22 @@ fn detect(ffmpeg: &Path, file: &Path, filter_flag: &str, filter: &str, key: &str
         .collect()
 }
 
+fn probe_duration(file: &Path) -> f64 {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(file)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+}
+
 fn probe_start_times(file: &Path) -> String {
     let out = Command::new("ffprobe")
         .args([
@@ -315,4 +331,230 @@ fn av_sync_harness_wallclock() {
     // -33.3 ms; run 2 drifting -34.3 → -38.3 ms then -6.0 ms. Not stable
     // run to run; kept for comparison only.
     let _ = report("wallclock");
+}
+
+/// End to end through the shell's own pipeline: tone pushed into the
+/// broadcast tap and mixed on a 10 ms clock, JPEG frames pushed on their
+/// own ~30 Hz cadence (offset phase), the real `PacedEncoder` writing the
+/// recording. Flash and burst are pushed at the same wall-clock instants,
+/// so the measured offset is what the recorder itself adds (capture-side
+/// latency is not included).
+fn pipeline_offsets() -> Vec<f64> {
+    use crate::broadcast_audio::{BLOCK_FRAMES, BroadcastAudio};
+    use crate::paced_encoder::PacedEncoder;
+    use chromaticity_audio::mixer::BroadcastMixer;
+    use std::sync::Mutex;
+
+    let ffmpeg = resolve_ffmpeg_binary().expect("ffmpeg");
+    let black = still_jpeg(&ffmpeg, "black");
+    let white = still_jpeg(&ffmpeg, "white");
+    let out = out_dir().join("pipeline.mp4");
+    let audio = BroadcastAudio::new();
+    let mixer = Mutex::new(BroadcastMixer::new(48_000));
+    let encoder = PacedEncoder::start(
+        &ffmpeg,
+        FPS,
+        &["-y".into(), "-loglevel".into(), "error".into()],
+        &[
+            "-c:v".into(),
+            video_encoder().into(),
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "192k".into(),
+            "-movflags".into(),
+            "+frag_keyframe+empty_moov+default_base_moof".into(),
+            out.display().to_string(),
+        ],
+        &audio,
+        black.clone(),
+    )
+    .unwrap();
+
+    let flashing = |t: f64| (1..=EVENTS).any(|e| t >= f64::from(e) && t < f64::from(e) + 0.1);
+    let start = Instant::now();
+    let mut input = vec![0.0_f32; BLOCK_FRAMES * 2];
+    let mut output = vec![0.0_f32; BLOCK_FRAMES * 2];
+    let mut block: u64 = 0;
+    let mut next_frame = Duration::from_millis(7);
+    let end = Duration::from_secs(u64::from(EVENTS) + 2);
+    while start.elapsed() < end {
+        let now = start.elapsed();
+        if now >= next_frame {
+            let t = now.as_secs_f64();
+            encoder.push_frame(if flashing(t) {
+                white.clone()
+            } else {
+                black.clone()
+            });
+            next_frame += Duration::from_secs_f64(1.0 / 30.0);
+        }
+        let block_due = Duration::from_millis(10 * block);
+        if now >= block_due {
+            let t0 = block_due.as_secs_f64();
+            let samples: Vec<f32> = (0..BLOCK_FRAMES)
+                .flat_map(|i| {
+                    let t = t0 + i as f64 / f64::from(RATE);
+                    let v = if flashing(t) {
+                        (0.5 * (2.0 * std::f64::consts::PI * 1000.0 * t).sin()) as f32
+                    } else {
+                        0.0
+                    };
+                    [v, v]
+                })
+                .collect();
+            audio.tap.push(RATE, 2, &samples);
+            audio.step(&mixer, &mut input, &mut output);
+            block += 1;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    eprintln!("   sink: {:?}", encoder.audio_stats());
+    encoder.finish(&audio, Duration::from_secs(10)).unwrap();
+
+    let video = detect(
+        &ffmpeg,
+        &out,
+        "-vf",
+        "blackdetect=d=0.03:pix_th=0.10",
+        "black_end:",
+    );
+    let audio_on = detect(
+        &ffmpeg,
+        &out,
+        "-af",
+        "silencedetect=n=-40dB:d=0.03",
+        "silence_end:",
+    );
+    eprintln!("== pipeline: {}", out.display());
+    eprintln!(
+        "   streams: {}",
+        probe_start_times(&out).trim().replace('\n', " ; ")
+    );
+    eprintln!("   video onsets {video:?}");
+    eprintln!("   audio onsets {audio_on:?}");
+    let offsets: Vec<f64> = video
+        .iter()
+        .zip(audio_on.iter())
+        .take(EVENTS as usize)
+        .map(|(v, a)| (a - v) * 1000.0)
+        .collect();
+    eprintln!("   audio - video (ms) {offsets:.1?}");
+    assert_eq!(offsets.len(), EVENTS as usize, "every event detected");
+    offsets
+}
+
+#[test]
+#[ignore = "manual A/V sync measurement through PacedEncoder; needs ffmpeg; real time"]
+fn av_sync_harness_pipeline() {
+    // Measured 2026-11-29 with the 10 ms audio feed and one-block jitter
+    // cushion: -23.3 ms on all six events (audio early). Audio trails its
+    // source by the cushion (~10 ms); video by where the frame pushes fall
+    // against the 30 fps ticks (0–33 ms, 33.3 ms in this run). The real
+    // app adds render / JPEG / IPC latency to video, which this harness
+    // does not include. Bound asserted: one frame.
+    for ms in pipeline_offsets() {
+        assert!(ms.abs() <= 1000.0 / f64::from(FPS) + 0.5, "{ms:.1} ms");
+    }
+}
+
+/// Near-zero runs of at least 1 ms in `file`'s audio (mono mix), as
+/// `(start_s, samples)`; continuous tone should have none.
+fn silent_runs(ffmpeg: &Path, file: &Path) -> Vec<(f64, usize)> {
+    let out = Command::new(ffmpeg)
+        .args(["-loglevel", "error", "-i"])
+        .arg(file)
+        .args(["-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "pipe:1"])
+        .output()
+        .unwrap();
+    let x: Vec<f32> = out
+        .stdout
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    let mut runs = Vec::new();
+    let mut start = None;
+    for (i, v) in x.iter().enumerate() {
+        if v.abs() < 2e-4 {
+            start.get_or_insert(i);
+        } else if let Some(s) = start.take() {
+            if i - s >= 48 {
+                runs.push((s as f64 / 48_000.0, i - s));
+            }
+        }
+    }
+    runs
+}
+
+/// A continuous 440 Hz tone through the broadcast clock and the real
+/// `PacedEncoder`: after the start (cushion, AAC priming) the recorded
+/// audio must have no gaps.
+#[test]
+#[ignore = "manual gap check through PacedEncoder; needs ffmpeg; real time"]
+fn av_sync_harness_continuous_tone_has_no_gaps() {
+    use crate::broadcast_audio::{BLOCK_FRAMES, BroadcastAudio};
+    use crate::paced_encoder::PacedEncoder;
+    use chromaticity_audio::mixer::BroadcastMixer;
+    use std::sync::Mutex;
+
+    let ffmpeg = resolve_ffmpeg_binary().expect("ffmpeg");
+    let black = still_jpeg(&ffmpeg, "black");
+    let out = out_dir().join("continuous.mp4");
+    let audio = BroadcastAudio::new();
+    let mixer = Mutex::new(BroadcastMixer::new(48_000));
+    let encoder = PacedEncoder::start(
+        &ffmpeg,
+        FPS,
+        &["-y".into(), "-loglevel".into(), "error".into()],
+        &[
+            "-c:v".into(),
+            video_encoder().into(),
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "192k".into(),
+            "-movflags".into(),
+            "+frag_keyframe+empty_moov+default_base_moof".into(),
+            out.display().to_string(),
+        ],
+        &audio,
+        black,
+    )
+    .unwrap();
+    let start = Instant::now();
+    let mut input = vec![0.0_f32; BLOCK_FRAMES * 2];
+    let mut output = vec![0.0_f32; BLOCK_FRAMES * 2];
+    let mut block: u64 = 0;
+    while start.elapsed() < Duration::from_secs(5) {
+        if start.elapsed() >= Duration::from_millis(10 * block) {
+            let n0 = block * BLOCK_FRAMES as u64;
+            let samples: Vec<f32> = (0..BLOCK_FRAMES as u64)
+                .flat_map(|i| {
+                    let t = (n0 + i) as f64 / 48_000.0;
+                    let v = (0.3 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()) as f32;
+                    [v, v]
+                })
+                .collect();
+            audio.tap.push(RATE, 2, &samples);
+            audio.step(&mixer, &mut input, &mut output);
+            block += 1;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    eprintln!("   sink: {:?}", encoder.audio_stats());
+    encoder.finish(&audio, Duration::from_secs(10)).unwrap();
+    let runs = silent_runs(&ffmpeg, &out);
+    eprintln!("   near-zero runs: {runs:?}");
+    // The start (priming, AAC priming) and the last few ms (end-of-stream
+    // padding) are not gaps.
+    let end = probe_duration(&out);
+    let gaps: Vec<_> = runs
+        .iter()
+        .filter(|(t, n)| *t > 0.1 && t + *n as f64 / 48_000.0 < end - 0.005)
+        .collect();
+    assert!(gaps.is_empty(), "gaps after the start: {gaps:?}");
 }

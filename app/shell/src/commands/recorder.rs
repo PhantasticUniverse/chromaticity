@@ -89,15 +89,46 @@ pub fn replay_schedule(offsets: &[Duration], fps: u32) -> Vec<usize> {
     out
 }
 
-/// Open on-disk fMP4 file (and optional live `ffmpeg` H.264 encoder subprocess)
-/// backing an active recording session.
+/// Open on-disk fMP4 file (and, once frames arrive, the paced `ffmpeg`
+/// encoder writing H.264 video plus program audio) backing an active
+/// recording session.
 #[derive(Debug)]
 pub struct ActiveRecordingFile {
     pub path: PathBuf,
     pub file: Option<std::fs::File>,
-    pub ffmpeg_child: Option<std::process::Child>,
-    pub ffmpeg_stdin: Option<std::process::ChildStdin>,
+    pub encoder: Option<crate::paced_encoder::PacedEncoder>,
     pub ffmpeg_frames: u64,
+}
+
+/// Output frame rate of local recordings (divides 48 kHz, so every frame
+/// carries exactly 1600 audio frames).
+pub const RECORDING_FPS: u32 = 30;
+
+/// How long `stop_recording` waits for ffmpeg to finalise the file.
+const RECORDING_FINISH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// ffmpeg codec / container arguments for a local recording to `path`:
+/// H.264 (VideoToolbox on macOS, libx264 elsewhere) and AAC in fragmented
+/// MP4, so a crash still leaves a playable file.
+fn recording_output_args(path: &Path) -> Vec<String> {
+    let encoder = if cfg!(target_os = "macos") {
+        "h264_videotoolbox"
+    } else {
+        "libx264"
+    };
+    vec![
+        "-c:v".into(),
+        encoder.into(),
+        "-pix_fmt".into(),
+        "yuv420p".into(),
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        "192k".into(),
+        "-movflags".into(),
+        "+frag_keyframe+empty_moov+default_base_moof".into(),
+        path.display().to_string(),
+    ]
 }
 
 /// Monotonic counter used to disambiguate atomic temporary files within a process.
@@ -423,8 +454,7 @@ pub fn start_recording_to_dir_impl(
         *file_guard = Some(ActiveRecordingFile {
             path: target_path,
             file: Some(file),
-            ffmpeg_child: None,
-            ffmpeg_stdin: None,
+            encoder: None,
             ffmpeg_frames: 0,
         });
     }
@@ -483,10 +513,16 @@ pub fn stop_recording_impl(app: &AppState) -> Result<RecorderStatusDto, String> 
         Err(p) => p.into_inner(),
     };
     if let Some(mut active_file) = file_guard.take() {
-        if let Some(mut child) = active_file.ffmpeg_child.take() {
-            // Drop stdin first so ffmpeg flushes its final fMP4 fragment and exits cleanly.
-            drop(active_file.ffmpeg_stdin.take());
-            let _ = child.wait();
+        if let Some(encoder) = active_file.encoder.take() {
+            // Closing both inputs lets ffmpeg flush its final fragment.
+            encoder
+                .finish(&app.broadcast_audio, RECORDING_FINISH_TIMEOUT)
+                .map_err(|err| {
+                    format!(
+                        "recording {} may be incomplete: {err}",
+                        active_file.path.display()
+                    )
+                })?;
         } else if let Some(mut file) = active_file.file.take() {
             let has_final = final_fragment
                 .as_ref()
@@ -816,57 +852,36 @@ pub fn push_recorder_jpeg_frame_impl(app: &AppState, jpeg_bytes: &[u8]) -> Resul
     let Some(active) = file_guard.as_mut() else {
         return Ok(0);
     };
-    if active.ffmpeg_stdin.is_none() {
-        // Close the raw fMP4 File handle before spawning ffmpeg -y on the same path.
-        drop(active.file.take());
-        let encoder = if cfg!(target_os = "macos") {
-            "h264_videotoolbox"
-        } else {
-            "libx264"
-        };
-        let ffmpeg_bin = crate::commands::stream::resolve_ffmpeg_binary().ok_or_else(|| {
-            "local video recording requires ffmpeg (checked /opt/homebrew/bin/ffmpeg, /usr/local/bin/ffmpeg, and PATH)"
-                .to_string()
-        })?;
-        let mut child = std::process::Command::new(ffmpeg_bin)
-            .args([
-                "-y",
-                "-loglevel",
-                "error",
-                "-use_wallclock_as_timestamps",
-                "1",
-                "-f",
-                "mjpeg",
-                "-i",
-                "pipe:0",
-                "-fps_mode",
-                "vfr",
-                "-c:v",
-                encoder,
-                "-pix_fmt",
-                "yuv420p",
-                "-movflags",
-                "+frag_keyframe+empty_moov+default_base_moof",
-            ])
-            .arg(&active.path)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|err| format!("local video recording requires ffmpeg: {err}"))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "failed to open ffmpeg stdin pipe".to_string())?;
-        active.ffmpeg_child = Some(child);
-        active.ffmpeg_stdin = Some(stdin);
+    match active.encoder.as_ref() {
+        Some(encoder) => {
+            if let Some(err) = encoder.error() {
+                return Err(format!("local recording stopped: {err}"));
+            }
+            encoder.push_frame(jpeg_bytes.to_vec());
+        }
+        None => {
+            // Close the raw fMP4 File handle before ffmpeg -y takes the path.
+            drop(active.file.take());
+            let ffmpeg_bin = crate::commands::stream::resolve_ffmpeg_binary().ok_or_else(|| {
+                "local video recording requires ffmpeg (checked /opt/homebrew/bin/ffmpeg, /usr/local/bin/ffmpeg, and PATH)"
+                    .to_string()
+            })?;
+            let encoder = crate::paced_encoder::PacedEncoder::start(
+                &ffmpeg_bin,
+                RECORDING_FPS,
+                &["-y".into(), "-loglevel".into(), "error".into()],
+                &recording_output_args(&active.path),
+                &app.broadcast_audio,
+                jpeg_bytes.to_vec(),
+            )
+            .map_err(|err| format!("local video recording: {err}"))?;
+            active.encoder = Some(encoder);
+        }
     }
-    if let Some(stdin) = active.ffmpeg_stdin.as_mut() {
-        stdin
-            .write_all(jpeg_bytes)
-            .map_err(|err| format!("failed to write JPEG frame to ffmpeg recorder: {err}"))?;
-        active.ffmpeg_frames = active.ffmpeg_frames.saturating_add(1);
-    }
+    active.ffmpeg_frames = active.encoder.as_ref().map_or(
+        active.ffmpeg_frames,
+        crate::paced_encoder::PacedEncoder::frames,
+    );
     Ok(active.ffmpeg_frames)
 }
 
