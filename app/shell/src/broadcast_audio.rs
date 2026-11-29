@@ -58,6 +58,55 @@ struct ReplayBlock {
     samples: Box<[f32]>,
 }
 
+/// Tap fill the drift controller steers towards: 20 ms.
+pub const DRIFT_TARGET_FRAMES: f64 = (BLOCK_FRAMES * 2) as f64;
+
+/// Largest ratio correction the controller applies: ±2000 ppm, well beyond
+/// real crystal tolerances (tens of ppm) and inaudible as pitch.
+const DRIFT_MAX_CORRECTION: f64 = 0.002;
+
+/// Proportional drift control: the tap's fill (smoothed over about a
+/// second) is driven to [`DRIFT_TARGET_FRAMES`] by nudging the capture
+/// resampler's ratio so the error would clear in about five seconds. Two
+/// clocks a few ppm apart then never meet the trim or underrun limits.
+#[derive(Debug, Clone)]
+pub struct DriftController {
+    fill_ema: f64,
+    primed: bool,
+}
+
+impl Default for DriftController {
+    fn default() -> Self {
+        Self {
+            fill_ema: DRIFT_TARGET_FRAMES,
+            primed: false,
+        }
+    }
+}
+
+impl DriftController {
+    /// Smoothing per 10 ms block: a one-second time constant.
+    const EMA_ALPHA: f64 = 0.01;
+    /// Seconds over which a fill error is corrected.
+    const CORRECT_SECS: f64 = 5.0;
+
+    /// Feed the fill after a block (frames); returns the relative ratio
+    /// for the capture resampler (below 1 when the fill is too high).
+    pub fn update(&mut self, fill_frames: usize) -> f64 {
+        let fill = fill_frames as f64;
+        if self.primed {
+            self.fill_ema += Self::EMA_ALPHA * (fill - self.fill_ema);
+        } else {
+            self.fill_ema = fill;
+            self.primed = true;
+        }
+        let error_secs = (self.fill_ema - DRIFT_TARGET_FRAMES) / f64::from(BROADCAST_RATE_HZ);
+        let correction =
+            (error_secs / Self::CORRECT_SECS).clamp(-DRIFT_MAX_CORRECTION, DRIFT_MAX_CORRECTION);
+        1.0 - correction
+    }
+}
+
 /// Program-sink ring: half a second.
 const SINK_FRAMES: usize = (BROADCAST_RATE_HZ / 2) as usize;
 
@@ -71,6 +120,9 @@ pub struct BroadcastAudio {
     pub tap: PcmTap,
     sinks: Mutex<Vec<(u64, PcmTap)>>,
     replay: Mutex<std::collections::VecDeque<ReplayBlock>>,
+    drift: Mutex<DriftController>,
+    steering: AtomicBool,
+    ratio_ppm: std::sync::atomic::AtomicI64,
     next_sink: AtomicU64,
     source_bus: AtomicU8,
     trimmed_frames: AtomicU64,
@@ -88,14 +140,27 @@ impl BroadcastAudio {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            tap: PcmTap::new(TAP_FRAMES),
+            tap: PcmTap::new_steerable(TAP_FRAMES),
             sinks: Mutex::new(Vec::new()),
             replay: Mutex::new(std::collections::VecDeque::new()),
+            drift: Mutex::new(DriftController::default()),
+            steering: AtomicBool::new(true),
+            ratio_ppm: std::sync::atomic::AtomicI64::new(0),
             next_sink: AtomicU64::new(1),
             source_bus: AtomicU8::new(BUS_MASTER),
             trimmed_frames: AtomicU64::new(0),
             blocks: AtomicU64::new(0),
         }
+    }
+
+    /// A plain pass-through tap with drift steering off, so tests of the
+    /// mixing, routing and replay logic see bit-exact samples.
+    #[cfg(test)]
+    fn unsteered() -> Self {
+        let mut audio = Self::new();
+        audio.tap = PcmTap::new(TAP_FRAMES);
+        audio.steering.store(false, Ordering::Relaxed);
+        audio
     }
 
     /// Register a program sink: a ring that receives every mixed block
@@ -172,6 +237,21 @@ impl BroadcastAudio {
         }
     }
 
+    /// Turn clock-drift steering on or off (on by default).
+    pub fn set_drift_steering(&self, on: bool) {
+        self.steering.store(on, Ordering::Relaxed);
+        if !on {
+            self.tap.set_ratio_relative(1.0);
+            self.ratio_ppm.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Current drift correction applied to the capture resampler, in ppm.
+    #[must_use]
+    pub fn drift_correction_ppm(&self) -> i64 {
+        self.ratio_ppm.load(Ordering::Relaxed)
+    }
+
     /// Input frames dropped to bound latency.
     #[must_use]
     pub fn trimmed_frames(&self) -> u64 {
@@ -208,6 +288,16 @@ impl BroadcastAudio {
                 .fetch_add(trimmed as u64, Ordering::Relaxed);
         }
         self.tap.pop_into(input);
+        if self.steering.load(Ordering::Relaxed) {
+            let fill = self.tap.stats().buffered_frames;
+            let ratio = match self.drift.lock() {
+                Ok(mut g) => g.update(fill),
+                Err(p) => p.into_inner().update(fill),
+            };
+            self.tap.set_ratio_relative(ratio);
+            self.ratio_ppm
+                .store(((ratio - 1.0) * 1e6).round() as i64, Ordering::Relaxed);
+        }
         {
             let mut mixer = match mixer.lock() {
                 Ok(g) => g,
@@ -305,7 +395,7 @@ fn log_stats_line(audio: &BroadcastAudio, mixer: &Mutex<BroadcastMixer>) {
         }
     };
     eprintln!(
-        "[chromaticity-shell] broadcast audio: source {} Hz on {:?}, in {} / out {} frames, buffered {} frames, underrun {}, overflow {}, trimmed {}, dropped input {}; bus peak {:.1} dBFS, master peak {:.1} / rms {:.1} dBFS, {} blocks",
+        "[chromaticity-shell] broadcast audio: source {} Hz on {:?}, in {} / out {} frames, buffered {} frames, underrun {}, overflow {}, trimmed {}, dropped input {}, drift correction {} ppm; bus peak {:.1} dBFS, master peak {:.1} / rms {:.1} dBFS, {} blocks",
         tap.source_rate_hz,
         audio.source_bus(),
         tap.input_frames,
@@ -315,6 +405,7 @@ fn log_stats_line(audio: &BroadcastAudio, mixer: &Mutex<BroadcastMixer>) {
         tap.overflow_frames,
         audio.trimmed_frames(),
         tap.dropped_input_frames,
+        audio.drift_correction_ppm(),
         bus.map_or(f32::NEG_INFINITY, |b| db(b.left_peak.max(b.right_peak))),
         db(master.left_peak.max(master.right_peak)),
         db(master.left_rms.max(master.right_rms)),
@@ -350,7 +441,7 @@ mod tests {
 
     #[test]
     fn replay_window_places_blocks_by_their_clock_time() {
-        let audio = BroadcastAudio::new();
+        let audio = BroadcastAudio::unsteered();
         let mixer = Mutex::new(BroadcastMixer::new(48_000));
         let t0 = Instant::now();
         let mut input = vec![0.0; BLOCK_FRAMES * 2];
@@ -381,6 +472,85 @@ mod tests {
         assert!((early[240 * 2] - 0.0).abs() < 1e-6 && early.len() == 960);
     }
 
+    /// A device clock `ppm` off nominal, delivering 512-frame callbacks,
+    /// against the 10 ms mixer clock for `secs` simulated seconds. Returns
+    /// (trimmed, underrun frames) counted after the first 60 s, and the
+    /// final fill.
+    fn simulate_drift(ppm: f64, secs: u64, steering: bool) -> (u64, u64, usize) {
+        let audio = BroadcastAudio::new();
+        audio.set_drift_steering(steering);
+        let mixer = Mutex::new(BroadcastMixer::new(48_000));
+        let mut input = vec![0.0; BLOCK_FRAMES * 2];
+        let mut output = vec![0.0; BLOCK_FRAMES * 2];
+        let chunk = vec![0.1_f32; 512 * 2];
+        let device_rate = 48_000.0 * (1.0 + ppm * 1e-6);
+        let mut delivered = 0.0_f64;
+        let t0 = Instant::now();
+        let mut baseline = (0, 0);
+        for block in 1..=(secs * 100) {
+            let due = device_rate * block as f64 / 100.0;
+            while delivered + 512.0 <= due {
+                audio.tap.push(48_000, 2, &chunk);
+                delivered += 512.0;
+            }
+            audio.step_at(
+                t0 + Duration::from_millis(10 * block),
+                &mixer,
+                &mut input,
+                &mut output,
+            );
+            if block == 6_000 {
+                baseline = (audio.trimmed_frames(), audio.tap.stats().underrun_frames);
+            }
+        }
+        (
+            audio.trimmed_frames() - baseline.0,
+            audio.tap.stats().underrun_frames - baseline.1,
+            audio.tap.stats().buffered_frames,
+        )
+    }
+
+    #[test]
+    fn drift_steering_keeps_a_fast_or_slow_device_clock_inside_the_limits() {
+        for ppm in [500.0, -500.0] {
+            let (trimmed, underrun, fill) = simulate_drift(ppm, 200, true);
+            assert_eq!(
+                (trimmed, underrun),
+                (0, 0),
+                "{ppm} ppm steered, fill {fill}"
+            );
+            assert!(fill < TRIM_ABOVE, "{ppm} ppm fill {fill}");
+        }
+        // The same clocks unsteered do hit the limits (the test means
+        // something): fast fills up to the trim, slow runs dry.
+        let (trimmed, _, _) = simulate_drift(500.0, 200, false);
+        assert!(trimmed > 0, "fast unsteered clock never trimmed");
+        let (_, underrun, _) = simulate_drift(-500.0, 200, false);
+        assert!(underrun > 0, "slow unsteered clock never ran dry");
+    }
+
+    #[test]
+    fn drift_controller_moves_the_ratio_against_the_fill_error() {
+        let mut c = DriftController::default();
+        assert!((c.update(DRIFT_TARGET_FRAMES as usize) - 1.0).abs() < 1e-9);
+        let mut r = 1.0;
+        for _ in 0..1_000 {
+            r = c.update(2_400);
+        }
+        assert!(
+            (1.0 - DRIFT_MAX_CORRECTION..1.0).contains(&r),
+            "too full slows output: {r}"
+        );
+        let mut c = DriftController::default();
+        for _ in 0..1_000 {
+            r = c.update(0);
+        }
+        assert!(
+            r > 1.0 && r <= 1.0 + DRIFT_MAX_CORRECTION,
+            "too empty speeds output: {r}"
+        );
+    }
+
     #[test]
     fn every_sink_gets_each_block_until_removed() {
         let audio = BroadcastAudio::new();
@@ -402,7 +572,7 @@ mod tests {
 
     #[test]
     fn system_audio_reaches_the_program_through_the_master_bus() {
-        let audio = BroadcastAudio::new();
+        let audio = BroadcastAudio::unsteered();
         audio.set_source_for_preference(Some(SYSTEM_AUDIO_PREFERENCE));
         assert_eq!(audio.source_bus(), BusId::MasterAudio);
         let mixer = Mutex::new(BroadcastMixer::new(48_000));
@@ -420,7 +590,7 @@ mod tests {
 
     #[test]
     fn a_mic_source_follows_the_mic_fader_and_mute() {
-        let audio = BroadcastAudio::new();
+        let audio = BroadcastAudio::unsteered();
         audio.set_source_for_preference(Some("default"));
         assert_eq!(audio.source_bus(), BusId::Microphone);
         let mixer = Mutex::new(BroadcastMixer::new(48_000));
@@ -448,7 +618,7 @@ mod tests {
 
     #[test]
     fn a_backlog_is_trimmed_and_a_dry_tap_gives_silence() {
-        let audio = BroadcastAudio::new();
+        let audio = BroadcastAudio::unsteered();
         let mixer = Mutex::new(BroadcastMixer::new(48_000));
         audio.tap.push(48_000, 2, &tone(TRIM_ABOVE + 1_000));
         run_block(&audio, &mixer);

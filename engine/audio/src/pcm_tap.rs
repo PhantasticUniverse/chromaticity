@@ -24,7 +24,9 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{Async, FixedAsync, Resampler, SincInterpolationParameters, WindowFunction};
+use rubato::{
+    Adjustable, Async, FixedAsync, Resampler, SincInterpolationParameters, WindowFunction,
+};
 
 /// Sample rate of the broadcast mix and everything downstream of it.
 pub const BROADCAST_RATE_HZ: u32 = 48_000;
@@ -70,6 +72,11 @@ struct TapInner {
     output_frames: u64,
     /// The source rate has no working resampler; input is dropped.
     unsupported_rate: bool,
+    /// Always resample (even at the broadcast rate) so the ratio can be
+    /// steered against clock drift; see [`PcmTap::new_steerable`].
+    steerable: bool,
+    /// Relative resampling ratio applied on top of the rate conversion.
+    ratio_rel: f64,
 }
 
 /// Shared handle to the broadcast PCM ring. See the module docs.
@@ -91,6 +98,19 @@ impl PcmTap {
     /// [`BROADCAST_RATE_HZ`] (at least one chunk).
     #[must_use]
     pub fn new(capacity_frames: usize) -> Self {
+        Self::build(capacity_frames, false)
+    }
+
+    /// Like [`PcmTap::new`], but the source always goes through the
+    /// resampler, even at [`BROADCAST_RATE_HZ`], so
+    /// [`PcmTap::set_ratio_relative`] can absorb the slow drift between
+    /// the capture device's clock and the consumer's.
+    #[must_use]
+    pub fn new_steerable(capacity_frames: usize) -> Self {
+        Self::build(capacity_frames, true)
+    }
+
+    fn build(capacity_frames: usize, steerable: bool) -> Self {
         let capacity_frames = capacity_frames.max(RESAMPLE_CHUNK);
         Self {
             inner: Arc::new(Mutex::new(TapInner {
@@ -106,6 +126,8 @@ impl PcmTap {
                 input_frames: 0,
                 output_frames: 0,
                 unsupported_rate: false,
+                steerable,
+                ratio_rel: 1.0,
             })),
         }
     }
@@ -185,6 +207,23 @@ impl PcmTap {
         Arc::strong_count(&self.inner) > 1
     }
 
+    /// Nudge the resampling ratio: values below 1 produce slightly fewer
+    /// output frames per input frame (the consumer is falling behind),
+    /// above 1 slightly more. Clamped to ±1 %; ramped smoothly over the
+    /// next chunk. A no-op for a tap without a resampler.
+    pub fn set_ratio_relative(&self, rel: f64) {
+        let rel = if rel.is_finite() {
+            rel.clamp(0.99, 1.01)
+        } else {
+            1.0
+        };
+        let mut inner = self.lock();
+        inner.ratio_rel = rel;
+        if let Some(r) = inner.resampler.as_mut() {
+            let _ = r.set_resample_ratio_relative(rel, true);
+        }
+    }
+
     /// Drop everything buffered (counters are kept).
     pub fn clear(&self) {
         let mut inner = self.lock();
@@ -221,7 +260,7 @@ impl TapInner {
         self.pending.clear();
         self.unsupported_rate = false;
         self.resampler = None;
-        if rate == BROADCAST_RATE_HZ {
+        if rate == BROADCAST_RATE_HZ && !self.steerable {
             return;
         }
         let params = SincInterpolationParameters::new(SINC_LEN, WindowFunction::BlackmanHarris2);
@@ -233,7 +272,10 @@ impl TapInner {
             2,
             FixedAsync::Input,
         ) {
-            Ok(r) => {
+            Ok(mut r) => {
+                if (self.ratio_rel - 1.0).abs() > f64::EPSILON {
+                    let _ = r.set_resample_ratio_relative(self.ratio_rel, false);
+                }
                 self.scratch_out = vec![0.0; r.output_frames_max() * 2];
                 self.resampler = Some(r);
             }
@@ -389,6 +431,28 @@ mod tests {
         tap.pop_into(&mut out);
         assert_eq!(out, vec![2_040.0, 2_040.0]);
         assert_eq!(tap.stats().overflow_frames, 0);
+    }
+
+    #[test]
+    fn a_steerable_tap_resamples_48k_and_its_ratio_changes_the_output_rate() {
+        let tap = PcmTap::new_steerable(96_000);
+        let input = sine(48_000, 1000.0, 48_000, 2);
+        for chunk in input.chunks(2 * 480) {
+            tap.push(48_000, 2, chunk);
+        }
+        let unity = tap.stats().output_frames;
+        assert!((47_000..=48_000).contains(&unity), "{unity}");
+        // 0.5 % fewer output frames for the next second of input.
+        tap.set_ratio_relative(0.995);
+        for chunk in input.chunks(2 * 480) {
+            tap.push(48_000, 2, chunk);
+        }
+        let second = tap.stats().output_frames - unity;
+        let expected = 48_000.0 * 0.995;
+        assert!(
+            (second as f64 - expected).abs() < 120.0,
+            "{second} frames vs {expected}"
+        );
     }
 
     #[test]
