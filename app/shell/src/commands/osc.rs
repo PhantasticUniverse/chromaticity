@@ -50,8 +50,6 @@ use chromaticity_runtime::{
     Command, CommandBus, ControlId as RuntimeControlId, ControlValue as RuntimeControlValue,
     PresetId, SnapSlotId,
 };
-use chromaticity_scene::loader::load_chroma_dir;
-use chromaticity_scene::schema::Scene;
 use chromaticity_ui_bridge::{
     LoadedScenePayload, OscHealthSnapshot, OscHealthState, OscRoutePayload,
 };
@@ -59,8 +57,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use tauri::State;
 
-use crate::commands::scene::build_loaded_scene_payload;
-use crate::state::{AppState, LoadedSceneRecord};
+use crate::state::AppState;
 
 const BUNDLED_USER_FACING_SCENE_SUBDIRS: &[&str] = &["library", "welcome", "examples"];
 
@@ -576,31 +573,11 @@ fn load_scene_by_id_impl(app: &AppState, scene_id: &str) -> Result<LoadedScenePa
     ))
 }
 
+/// Load through the same path as the UI's `load_scene` (renderer and
+/// script host armed, a hard cut). Before, an OSC scene load only
+/// recorded the scene: the picture never changed.
 fn load_scene_path(app: &AppState, path: &Path) -> Result<LoadedScenePayload, String> {
-    let scene = load_chroma_dir(path).map_err(|err| err.to_string())?;
-    store_loaded_scene(app, scene, path)
-}
-
-fn store_loaded_scene(
-    app: &AppState,
-    scene: Scene,
-    path: &Path,
-) -> Result<LoadedScenePayload, String> {
-    let payload = build_loaded_scene_payload(&scene, path);
-    let record = LoadedSceneRecord {
-        scene,
-        path: path.to_path_buf(),
-    };
-    match app.loaded_scene.lock() {
-        Ok(mut guard) => {
-            *guard = Some(record);
-        }
-        Err(poisoned) => {
-            let mut guard = poisoned.into_inner();
-            *guard = Some(record);
-        }
-    }
-    Ok(payload)
+    crate::commands::scene::load_scene_impl(app, path.display().to_string(), None)
 }
 
 fn scene_candidates(app: &AppState, scene_id: &str) -> Vec<PathBuf> {
@@ -1174,6 +1151,13 @@ mod tests {
         let guard = app.loaded_scene.lock().expect("loaded scene lock");
         let record = guard.as_ref().expect("scene loaded");
         assert!(record.path.ends_with("welcome/welcome.chroma"));
+        drop(guard);
+        // The scene reaches the renderer too (it used to update only the
+        // record, so OSC scene loads never changed the picture).
+        let gpu = app.gpu_renderer.lock().expect("gpu lock");
+        assert_eq!(gpu.state_name(), "active");
+        assert_eq!(gpu.status().scene_id.as_deref(), Some("welcome"));
+        drop(gpu);
 
         let state = app.state.lock().expect("state lock");
         assert_eq!(
