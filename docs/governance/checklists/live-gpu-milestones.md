@@ -15,7 +15,7 @@ pick up the next item.
 | 2a | Live `chroma_Media` GPU texture upload | Done | Engine `MediaInput` at bind group 1 (`engine/render/src/media_input.rs`); shell ingest `push_scene_media_frame` / `clear_scene_media` (`app/shell/src/commands/media.rs`) synced on the render path; native media prelude in `app/shell/src/render.rs`; import bridge samples it (`syn_compat.rs`); webview producer `src/lib/stores/sceneMedia.svelte.ts` driven by the Perform MediaStrip; example `examples/media-mirror.chroma`. |
 | 1 | Native `wgpu` stage swapchain + GPU meta post-pass | In progress | Replaces readback + CPU `apply_meta_color_pass` + IPC Canvas2D blit. `MultipassRenderer::instance()` already exposed for surfaces. Split into slices below. |
 | 3 | Real audio in local REC/replay + 4-bus `BroadcastMixer` | Done (slices 3a–3e) | Re-surveyed 2026-11-29; slices and deferred items below. |
-| 4 | GPU crossfades, Syphon/Spout/NDI, native compositor in Mix | Open | `TransitionOrchestrator` still uses `commit_hard_cut()`. |
+| 4 | GPU crossfades, Syphon/Spout/NDI, native compositor in Mix | In progress | Re-surveyed 2026-11-29; slices below. |
 | 5 | Mix production features + fixture cleanup | Open | Scene collections, per-layer capture, scene-scoped presets, >16 controls. Scope copied from the handoff; not re-checked. |
 
 ## Platform verification policy (AO decision 2026-11-29)
@@ -344,6 +344,61 @@ Resampler pitch and gap checks move to 3b, where the resampler lands.
   13–23 ms early before that), Linux / Windows builds (CI runs only on
   pull requests and `main`, so this branch has not been compiled for
   them; platform-gated items were fixed by inspection).
+
+### After milestone 3 (2026-11-29)
+
+- **Clock drift:** the capture tap is now steerable
+  (`PcmTap::new_steerable`, always resampled) and a proportional
+  `DriftController` in `BroadcastAudio` keeps its fill near 20 ms
+  (±2000 ppm). Simulated ±500 ppm device clocks: no trims or underruns
+  after 60 s when steered, both hit limits unsteered. Live mic, 195 s: no
+  trims, correction within about 46 ppm.
+- **Real A/V offset, measured:** clicks through the speakers into the
+  mic, recording a scene that turns white on the audio peak, 30 fps
+  frames. 15 of 16 flashes land on the frame about 5 ms before the
+  recorded click (8) or about 28 ms after (7): the picture reacts about
+  11 ms after the sound end to end, on a light scene. Default delay stays
+  0. Found on the way: frame producers learned about recording only from
+  the REC button, so recordings started elsewhere ran at 10 fps; the top
+  bar now polls the recorder and announces changes.
+- **A/V delay control:** `set_broadcast_audio_delay` (0–500 ms on all
+  buses), shown in the Mix audio panel.
+
+## Milestone 4 slices
+
+Starting point (survey 2026-11-29):
+
+- **Mix program:** Canvas2D in the webview, scraping on-screen DOM
+  elements. Most layer sources exist only there: `getUserMedia` webcam
+  and screen, blob-URL video, YouTube `<video>`, procedural Canvas2D
+  "shader" layers (not the `.chroma` GLSL scenes), and text. Program
+  frames leave as a `BroadcastChannel` bitmap to the output window and as
+  JPEGs to the recorder and stream. The engine `compositor.rs`
+  (`LayerStack`, 10 blend / key modes, CPU byte layers, readback) is
+  filled by `set_mix_layer_stack` but never rendered and never called
+  from the UI.
+- **Scene switches:** all hard cuts. `TransitionOrchestrator` is a
+  data-only state machine whose only caller cues, primes and hard-cuts in
+  `set_scene`. `composition::compose_transition_frame_gpu` is a working
+  one-shot GPU crossfade with readback, unused. `GpuPreviewEngine` holds
+  one scene (one state, caches keyed by size, one script host).
+  Playlist cue `transition` / `crossfade` fields and DJ Autopilot's
+  `crossfadeMs` never reach Rust; OSC `SceneLoad` updates `loaded_scene`
+  but not the renderer.
+- **Syphon:** bindings, traits and commands exist; publish is a stub,
+  `publishFrameTexture` is not declared, no IOSurface extraction exists,
+  and `Syphon.framework` is not built on this Mac (ADR-021 keeps the
+  binary out of the repo; the crate is allowed `unsafe` for FFI).
+- **Spout / NDI:** no code. ADR-011's Spout plan assumes DX12, which the
+  render crate disables; NDI has no licence decision.
+
+| Slice | Scope | Status |
+| ----- | ----- | ------ |
+| 4a | GPU scene crossfade: keep the outgoing scene's pipelines through a transition, render both, mix with a cached crossfade pass; shared by the preview and the native output. Transition length from the caller (`load_scene` gains a fade duration; the UI's choice wired through). | Open |
+| 4b | Mix program on the native output: the composited program frame reaches the native surface (unblocks 1c, retiring the canvas output path). | Open |
+| 4c | Native compositor for Rust-sourced layers (scenes, media) built on `compositor.rs`, cached and texture-based. | Open |
+| 4d | Syphon publish on macOS (framework build, IOSurface-backed output texture, `publishFrameTexture`). | Open |
+| 4e | Spout / NDI. | Deferred: Spout with the Windows PC test (and a DX11 / DX12 decision); NDI needs a licence review. |
 
 Deferred, recorded here: simultaneous mic + system capture (one source
 today); a separate Media bus (the macOS tap already captures the app's

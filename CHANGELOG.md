@@ -62,9 +62,19 @@ development. Highlights since initial scaffolding:
   the mixer's output, written with the video from one clock. Silent and
   device options are unchanged. Real-app audio/video offset is not yet
   measured (tests: within one frame, audio slightly early).
+- Recordings started without the REC button (hotkeys, OSC, scripts) now
+  record at the full 30 fps; the frame producers used to keep pushing at
+  10 fps because only the button told them.
 - The Mix view's audio faders start from the broadcast mixer's actual state
   (0 dB by default), so what they show is what recordings and the
   program-mix stream carry.
+- Long sessions no longer drift: the capture resampler is nudged (tens of
+  ppm) so the device's clock and the mixer's never drift into dropped or
+  padded audio.
+- An **A/V delay** field in the Mix audio panel delays all program audio
+  (0–500 ms) to line it up with the picture in recordings and streams.
+  Measured on a light scene, the picture reacts about 11 ms after the
+  sound, so the default is 0.
 - Frame-pacing logs: the native output logs present-interval, vsync-wait,
   lock-wait and inputs-to-present percentiles every 5 s; the webview preview
   does the same with `CHROMA_FRAME_STATS=1`.
