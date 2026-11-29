@@ -567,6 +567,7 @@ pub fn run() -> Result<(), tauri::Error> {
             commands::stream::list_stream_audio_devices,
             commands::subsystems::get_broadcast_mixer_status,
             commands::subsystems::set_broadcast_bus_config,
+            commands::subsystems::set_broadcast_audio_delay,
             commands::subsystems::get_clock_sync_status,
             commands::subsystems::dispatch_footswitch_action,
             commands::subsystems::get_dmx_universe_status,

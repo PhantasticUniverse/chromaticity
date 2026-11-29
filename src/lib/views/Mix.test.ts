@@ -17,7 +17,7 @@ import {
   startTwitchStreamDetailed,
   stopTwitchStream,
 } from '../ipc/stream';
-import { getBroadcastMixerStatus } from '../ipc/subsystems';
+import { getBroadcastMixerStatus, setBroadcastAudioDelay } from '../ipc/subsystems';
 import { liveBroadcastStore } from '../stores/liveBroadcast.svelte';
 import { liveMediaStore } from '../stores/liveMedia.svelte';
 import { videoMixerStore } from '../stores/videoMixer.svelte';
@@ -34,7 +34,12 @@ vi.mock('../ipc/mix', () => ({
 
 vi.mock('../ipc/subsystems', () => ({
   getBroadcastMixerStatus: vi.fn(() => Promise.reject(new Error('no backend'))),
-  setBroadcastBusConfig: vi.fn(() => Promise.resolve({ sample_rate_hz: 48000, buses: [] })),
+  setBroadcastBusConfig: vi.fn(() =>
+    Promise.resolve({ sample_rate_hz: 48000, buses: [], audio_delay_ms: 0 }),
+  ),
+  setBroadcastAudioDelay: vi.fn(() =>
+    Promise.resolve({ sample_rate_hz: 48000, buses: [], audio_delay_ms: 0 }),
+  ),
 }));
 
 vi.mock('../ipc/recorder', () => ({
@@ -138,6 +143,7 @@ describe('Mix view', () => {
     vi.mocked(getBroadcastMixerStatus).mockResolvedValueOnce({
       sample_rate_hz: 48000,
       buses: [bus('master', 0, false), bus('mic', -6.0206, true)],
+      audio_delay_ms: 40,
     });
     const { getByLabelText } = render(Mix);
     await waitFor(() =>
@@ -145,6 +151,10 @@ describe('Mix view', () => {
     );
     expect((getByLabelText('Microphone gain') as HTMLInputElement).value).toBe('0.5');
     expect(getByLabelText('Mute Microphone')).toHaveAttribute('aria-pressed', 'true');
+    expect((getByLabelText('Audio delay in milliseconds') as HTMLInputElement).value).toBe('40');
+    const delay = getByLabelText('Audio delay in milliseconds') as HTMLInputElement;
+    await fireEvent.change(delay, { target: { value: '9999' } });
+    expect(vi.mocked(setBroadcastAudioDelay)).toHaveBeenLastCalledWith(500);
   });
 
   it('offers the program mix as a stream audio source without selecting it by default', async () => {

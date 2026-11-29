@@ -17,6 +17,8 @@ export interface BroadcastBusStatusDto {
 export interface BroadcastMixerStatusDto {
   readonly sample_rate_hz: number;
   readonly buses: readonly BroadcastBusStatusDto[];
+  /** Delay on all program audio (ms) to line it up with the picture. */
+  readonly audio_delay_ms: number;
 }
 
 export interface ClockSyncStatusDto {
@@ -46,6 +48,13 @@ export interface ObservabilityStatusDto {
 
 export async function getBroadcastMixerStatus(): Promise<BroadcastMixerStatusDto> {
   return invoke<BroadcastMixerStatusDto>('get_broadcast_mixer_status');
+}
+
+/** Delay all program audio by `delayMs` (0 to 500). */
+export async function setBroadcastAudioDelay(delayMs: number): Promise<BroadcastMixerStatusDto> {
+  return invoke<BroadcastMixerStatusDto>('set_broadcast_audio_delay', {
+    delayMs: Math.max(0, Math.min(500, Math.round(delayMs))),
+  });
 }
 
 export async function setBroadcastBusConfig(

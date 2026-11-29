@@ -17,7 +17,11 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     pushStreamFrame,
     type StreamAudioDeviceDto,
   } from '../ipc/stream';
-  import { getBroadcastMixerStatus, setBroadcastBusConfig } from '../ipc/subsystems';
+  import {
+    getBroadcastMixerStatus,
+    setBroadcastAudioDelay,
+    setBroadcastBusConfig,
+  } from '../ipc/subsystems';
   import { audioSnapshotStore } from '../stores/audioSnapshot.svelte';
   import {
     DEFAULT_BROADCAST_FPS,
@@ -272,6 +276,18 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         0.82,
       );
     }
+  }
+
+  /** Delay on all program audio (ms), lining it up with the picture in
+   *  recordings and streams; loaded from the backend mixer on mount. */
+  let audioDelayMs = $state(0);
+
+  function applyAudioDelay(raw: string): void {
+    const parsed = Number.parseFloat(raw);
+    audioDelayMs = Number.isFinite(parsed) ? Math.max(0, Math.min(500, Math.round(parsed))) : 0;
+    void setBroadcastAudioDelay(audioDelayMs).catch(() => {
+      // Browser preview without Tauri backend.
+    });
   }
 
   function syncAudioBusToBackend(channelId: string): void {
@@ -777,6 +793,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     // only in browser preview, with no backend).
     void getBroadcastMixerStatus()
       .then((status) => {
+        audioDelayMs = status.audio_delay_ms;
         for (const bus of status.buses) {
           if (
             bus.id === 'master' ||
@@ -3589,6 +3606,24 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     <div class="mix__audio-title">
       <span>Audio Mixer</span>
       <span class="mix__audio-sub">4-Bus Live</span>
+      <label
+        class="mix__audio-delay"
+        title="Delay program audio to line it up with the picture in recordings and streams (0–500 ms)"
+      >
+        <span class="mix__audio-sub">A/V delay</span>
+        <input
+          type="number"
+          class="mix__audio-delay-input"
+          data-testid="mix-audio-delay"
+          min="0"
+          max="500"
+          step="5"
+          value={String(audioDelayMs)}
+          aria-label="Audio delay in milliseconds"
+          onchange={(e) => applyAudioDelay((e.currentTarget as HTMLInputElement).value)}
+        />
+        <span class="mix__audio-sub">ms</span>
+      </label>
     </div>
 
     <div class="mix__audio-channels">
@@ -4968,6 +5003,26 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     font-size: 10px;
     color: var(--color-text-2);
     letter-spacing: 0.04em;
+  }
+
+  .mix__audio-delay {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+    margin-top: var(--space-xs, 4px);
+    text-transform: none;
+  }
+
+  .mix__audio-delay-input {
+    width: 52px;
+    padding: 2px 4px;
+    background: var(--color-bg-2);
+    color: var(--color-text-1);
+    border: 1px solid var(--color-line-2);
+    border-radius: var(--radius-xs);
+    font-family: var(--font-family-mono);
+    font-size: 11px;
   }
 
   .mix__audio-channels {

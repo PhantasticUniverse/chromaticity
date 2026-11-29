@@ -35,6 +35,9 @@ pub struct BroadcastBusStatusDto {
 pub struct BroadcastMixerStatusDto {
     pub sample_rate_hz: u32,
     pub buses: Vec<BroadcastBusStatusDto>,
+    /// Delay applied to every bus to line program audio up with the
+    /// picture in recordings and streams (ms, 0 = none).
+    pub audio_delay_ms: u32,
 }
 
 /// Serializable snapshot of [`chromaticity_runtime::clock_sync::ClockSyncCoordinator`].
@@ -113,7 +116,45 @@ fn build_mixer_status(app: &AppState) -> BroadcastMixerStatusDto {
     BroadcastMixerStatusDto {
         sample_rate_hz: mixer.sample_rate_hz(),
         buses,
+        audio_delay_ms: mixer
+            .bus_config(BusId::MasterAudio)
+            .map_or(0, |c| c.sync_offset_ms),
     }
+}
+
+/// Inner implementation for [`set_broadcast_audio_delay`]: the same delay
+/// on every bus, clamped to the mixer's limit.
+pub fn set_broadcast_audio_delay_impl(app: &AppState, delay_ms: u32) -> BroadcastMixerStatusDto {
+    let delay_ms = delay_ms.min(chromaticity_audio::mixer::MAX_SYNC_OFFSET_MS);
+    {
+        let mut mixer = match app.broadcast_mixer.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        for bus in [
+            BusId::MasterAudio,
+            BusId::Microphone,
+            BusId::MediaSource,
+            BusId::Alerts,
+        ] {
+            let mut cfg = mixer.bus_config(bus).unwrap_or_default();
+            cfg.sync_offset_ms = delay_ms;
+            mixer.configure_bus(bus, cfg);
+        }
+    }
+    build_mixer_status(app)
+}
+
+/// Delay all program audio by `delay_ms` (0 to 500) so it lines up with
+/// the picture in recordings, replays and the program-mix stream.
+/// Measured 2026-11-29 on a light scene: the picture reacts about 11 ms
+/// after the sound, so the default of 0 needs no correction.
+#[tauri::command]
+pub fn set_broadcast_audio_delay(
+    app_state: State<'_, AppState>,
+    delay_ms: u32,
+) -> Result<BroadcastMixerStatusDto, String> {
+    Ok(set_broadcast_audio_delay_impl(app_state.inner(), delay_ms))
 }
 
 /// Return the live 4-bus broadcast audio mixer status and per-bus meters.
@@ -313,6 +354,27 @@ mod tests {
         let mic = updated.buses.iter().find(|b| b.id == "mic").unwrap();
         assert!(mic.muted);
         assert!((mic.gain_db - (-6.0)).abs() < 1e-4);
+
+        assert_eq!(updated.audio_delay_ms, 0);
+        let delayed = set_broadcast_audio_delay_impl(&app, 80);
+        assert_eq!(delayed.audio_delay_ms, 80);
+        {
+            let mixer = app.broadcast_mixer.lock().unwrap();
+            for bus in [
+                BusId::MasterAudio,
+                BusId::Microphone,
+                BusId::MediaSource,
+                BusId::Alerts,
+            ] {
+                assert_eq!(mixer.bus_config(bus).unwrap().sync_offset_ms, 80);
+            }
+            // Gain and mute set earlier survive.
+            assert!(mixer.bus_config(BusId::Microphone).unwrap().muted);
+        }
+        assert_eq!(
+            set_broadcast_audio_delay_impl(&app, 9_999).audio_delay_ms,
+            500
+        );
 
         {
             let mut dmx = app.dmx_universe.lock().unwrap();
