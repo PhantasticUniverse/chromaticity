@@ -17,7 +17,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     pushStreamFrame,
     type StreamAudioDeviceDto,
   } from '../ipc/stream';
-  import { setBroadcastBusConfig } from '../ipc/subsystems';
+  import { getBroadcastMixerStatus, setBroadcastBusConfig } from '../ipc/subsystems';
   import { audioSnapshotStore } from '../stores/audioSnapshot.svelte';
   import {
     DEFAULT_BROADCAST_FPS,
@@ -74,7 +74,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 
   const TWITCH_BITRATE_OPTIONS: ReadonlyArray<number> = [3500, 4500, 6000];
   /** Streams the BroadcastMixer output (the live input with the Mix faders),
-   *  fed in sync with the video; value matches `PROGRAM_MIX_AUDIO` in
+   *  written with the video from one clock; value matches `PROGRAM_MIX_AUDIO` in
    *  `app/shell/src/commands/stream.rs`. */
   const PROGRAM_MIX_AUDIO_OPTION: StreamAudioDeviceDto = {
     value: 'program-mix',
@@ -772,6 +772,25 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }
 
   onMount(() => {
+    // The backend mixer shapes recorded and streamed audio, so the faders
+    // start from its state rather than the store's seed values (which stay
+    // only in browser preview, with no backend).
+    void getBroadcastMixerStatus()
+      .then((status) => {
+        for (const bus of status.buses) {
+          if (
+            bus.id === 'master' ||
+            bus.id === 'mic' ||
+            bus.id === 'media' ||
+            bus.id === 'alerts'
+          ) {
+            videoMixerStore.applyBackendBus(bus.id, bus.gain_db, bus.muted, bus.solo);
+          }
+        }
+      })
+      .catch(() => {
+        // Browser preview without Tauri backend.
+      });
     (globalThis as { __chromaticityMixMounted?: boolean }).__chromaticityMixMounted = true;
     void audioSnapshotStore.subscribe();
     void liveMediaStore.refreshVideoDevices();

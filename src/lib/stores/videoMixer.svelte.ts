@@ -1067,6 +1067,18 @@ class VideoMixerStore {
     });
   }
 
+  /** Mirror the backend BroadcastMixer's state for one bus (fader gain is
+   *  linear 0..1, i.e. at most 0 dB), so the faders show what recordings
+   *  and the program-mix stream actually carry. */
+  applyBackendBus(id: AudioChannelId, gainDb: number, muted: boolean, solo: boolean): void {
+    const linear = gainDb <= -60 ? 0 : 10 ** (gainDb / 20);
+    this.audioChannelList = this.audioChannelList.map((ch) => {
+      if (ch.id !== id) return ch;
+      const gain = roundTo(clamp(linear, 0, 1, ch.gain), 2);
+      return { ...ch, gain, muted, solo, level: muted ? 0 : roundTo(gain * 0.85, 2) };
+    });
+  }
+
   toggleAudioMute(id: AudioChannelId): void {
     this.audioChannelList = this.audioChannelList.map((ch) => {
       if (ch.id !== id) return ch;

@@ -17,6 +17,7 @@ import {
   startTwitchStreamDetailed,
   stopTwitchStream,
 } from '../ipc/stream';
+import { getBroadcastMixerStatus } from '../ipc/subsystems';
 import { liveBroadcastStore } from '../stores/liveBroadcast.svelte';
 import { liveMediaStore } from '../stores/liveMedia.svelte';
 import { videoMixerStore } from '../stores/videoMixer.svelte';
@@ -29,6 +30,11 @@ vi.mock('../ipc/mix', () => ({
   getCompositorCapabilities: vi.fn(),
   resolveYouTubeStream: vi.fn().mockResolvedValue(null),
   resolveYouTubeStreamDetailed: vi.fn().mockResolvedValue({ stream: null, error: null }),
+}));
+
+vi.mock('../ipc/subsystems', () => ({
+  getBroadcastMixerStatus: vi.fn(() => Promise.reject(new Error('no backend'))),
+  setBroadcastBusConfig: vi.fn(() => Promise.resolve({ sample_rate_hz: 48000, buses: [] })),
 }));
 
 vi.mock('../ipc/recorder', () => ({
@@ -116,6 +122,29 @@ describe('Mix view', () => {
     expect(within(audioMixer).getByText('Microphone')).toBeInTheDocument();
     expect(within(audioMixer).getByText('YouTube / Media')).toBeInTheDocument();
     expect(within(audioMixer).getByText('Alerts')).toBeInTheDocument();
+  });
+
+  it('starts the audio faders from the backend mixer state', async () => {
+    const bus = (id: string, gain_db: number, muted: boolean) => ({
+      id,
+      gain_db,
+      muted,
+      solo: false,
+      rms_left: 0,
+      rms_right: 0,
+      peak_left: 0,
+      peak_right: 0,
+    });
+    vi.mocked(getBroadcastMixerStatus).mockResolvedValueOnce({
+      sample_rate_hz: 48000,
+      buses: [bus('master', 0, false), bus('mic', -6.0206, true)],
+    });
+    const { getByLabelText } = render(Mix);
+    await waitFor(() =>
+      expect((getByLabelText('DJ / Master gain') as HTMLInputElement).value).toBe('1'),
+    );
+    expect((getByLabelText('Microphone gain') as HTMLInputElement).value).toBe('0.5');
+    expect(getByLabelText('Mute Microphone')).toHaveAttribute('aria-pressed', 'true');
   });
 
   it('offers the program mix as a stream audio source without selecting it by default', async () => {
