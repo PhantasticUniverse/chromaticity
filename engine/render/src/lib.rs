@@ -398,8 +398,9 @@ pub use meta_pass::{
     META_PASS_WGSL, MetaColorConfig, MetaPostPass, ResolvedMeta, apply_meta_color_pass, fit_rect,
 };
 pub use multipass::{
-    CachedMultipass, CachedSinglePass, MultipassRenderer, MultipassSpec, PassDef, PassInputBinding,
-    TargetFormat, UniformInput, UniformValue, compile_and_render_multipass,
+    CachedMultipass, CachedSinglePass, FloatArrayLayout, MultipassRenderer, MultipassSpec, PassDef,
+    PassInputBinding, TargetFormat, UniformInput, UniformValue, compile_and_render_multipass,
+    float_array_layout,
 };
 pub use multipass_pingpong::{DEFAULT_FEEDBACK_WGSL, FeedbackUniforms, PingPongFeedbackPipeline};
 pub use nv12_convert::{ColorRange, Nv12Converter, Nv12Frame};

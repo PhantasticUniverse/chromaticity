@@ -539,6 +539,7 @@ impl MultipassRenderer {
 
         let media = crate::media_input::MediaInput::new(&device, &queue);
 
+        let _ = FLOAT_ARRAY_LAYOUT.set(FloatArrayLayout::for_backend(adapter.get_info().backend));
         Ok(Self {
             _instance: instance,
             adapter,
@@ -1722,15 +1723,67 @@ pub(crate) fn readback_texture_to_bytes(
     readback_texture(device, queue, texture)
 }
 
-/// Encode a slice of [`UniformInput`] into vec4-aligned 16-byte
-/// slots. Each value lives at the start of its slot; remaining bytes
-/// are zero pad. See module-level doc for the std140-friendly
-/// rationale.
+/// How the GPU backend lays out `uniform float arr[N]` inside a uniform
+/// block, which decides how [`UniformValue::FloatArray`] is packed.
+///
+/// naga's IR gives such arrays the std140 stride of 16 bytes, and the
+/// SPIR-V path honours it. naga 26's Metal (MSL) writer does not: it emits
+/// `float inner[N]` with a 4-byte stride (found 2026-11-29: a scene's
+/// `chroma_Ctrl0` read `chroma_AudioFFT[2]` and `chroma_AudioFFT[3]` read
+/// padding on this Mac). On Metal the array is therefore packed four
+/// floats per 16-byte slot, which also keeps every later member at the
+/// offset the Metal struct expects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatArrayLayout {
+    /// One 16-byte slot per element (std140; Vulkan, GL, DX).
+    Std140,
+    /// Four elements per 16-byte slot (naga's Metal output).
+    Tight,
+}
+
+impl FloatArrayLayout {
+    /// The layout a renderer on `backend` reads.
+    #[must_use]
+    pub fn for_backend(backend: wgpu::Backend) -> Self {
+        if backend == wgpu::Backend::Metal {
+            Self::Tight
+        } else {
+            Self::Std140
+        }
+    }
+}
+
+/// Layout of the first renderer created in this process (one GPU backend
+/// per process); std140 until a renderer exists.
+static FLOAT_ARRAY_LAYOUT: std::sync::OnceLock<FloatArrayLayout> = std::sync::OnceLock::new();
+
+/// The float-array layout uniform encoding uses in this process.
+#[must_use]
+pub fn float_array_layout() -> FloatArrayLayout {
+    FLOAT_ARRAY_LAYOUT
+        .get()
+        .copied()
+        .unwrap_or(FloatArrayLayout::Std140)
+}
+
 fn encode_uniform_slots(
     uniforms: &[UniformInput],
     pass_label: &str,
 ) -> Result<Vec<UniformSlot>, RenderError> {
+    encode_uniform_slots_with(uniforms, pass_label, float_array_layout())
+}
+
+/// Encode a slice of [`UniformInput`] into vec4-aligned 16-byte
+/// slots. Each value lives at the start of its slot; remaining bytes
+/// are zero pad. See module-level doc for the std140-friendly
+/// rationale.
+fn encode_uniform_slots_with(
+    uniforms: &[UniformInput],
+    pass_label: &str,
+    float_arrays: FloatArrayLayout,
+) -> Result<Vec<UniformSlot>, RenderError> {
     let mut slots = Vec::with_capacity(uniforms.len());
+    let mut trailing_pad = 0_usize;
     for input in uniforms {
         if input.name.is_empty() {
             return Err(RenderError::UniformBindingFailed {
@@ -1776,20 +1829,36 @@ fn encode_uniform_slots(
                 slot.bytes[0..4].copy_from_slice(&v.to_le_bytes());
                 slots.push(slot);
             }
-            UniformValue::FloatArray(arr) => {
+            UniformValue::FloatArray(arr) => match float_arrays {
                 // std140 array-of-float: each element is vec4-aligned
-                // to 16 bytes with the f32 in the first 4 bytes of
-                // its slot. Emit `arr.len()` consecutive slots; the
-                // shader-side `uniform float chroma_AudioFFT[N]`
-                // declaration reads element K from offset `K * 16`.
-                for v in arr {
-                    let mut slot = UniformSlot::default();
-                    slot.bytes[0..4].copy_from_slice(&v.to_le_bytes());
-                    slots.push(slot);
+                // to 16 bytes with the f32 in the first 4 bytes of its
+                // slot; element K is read from offset `K * 16`.
+                FloatArrayLayout::Std140 => {
+                    for v in arr {
+                        let mut slot = UniformSlot::default();
+                        slot.bytes[0..4].copy_from_slice(&v.to_le_bytes());
+                        slots.push(slot);
+                    }
                 }
-            }
+                // Metal (see [`FloatArrayLayout`]): element K at
+                // `K * 4`, the array padded to a whole slot. wgpu still
+                // validates the bound size against naga's std140 size, so
+                // the slots saved here are added back at the end.
+                FloatArrayLayout::Tight => {
+                    let used = arr.len().div_ceil(4);
+                    for chunk in arr.chunks(4) {
+                        let mut slot = UniformSlot::default();
+                        for (i, v) in chunk.iter().enumerate() {
+                            slot.bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                        }
+                        slots.push(slot);
+                    }
+                    trailing_pad += arr.len().saturating_sub(used);
+                }
+            },
         }
     }
+    slots.extend(std::iter::repeat_n(UniformSlot::default(), trailing_pad));
     Ok(slots)
 }
 
@@ -1841,8 +1910,9 @@ mod multipass_drift_pins {
     use std::sync::Arc;
 
     use super::{
-        MultipassRenderer, MultipassSpec, PassDef, PassInputBinding, RenderError, TargetFormat,
-        UniformInput, UniformValue, compile_and_render_multipass, encode_uniform_slots,
+        FloatArrayLayout, MultipassRenderer, MultipassSpec, PassDef, PassInputBinding, RenderError,
+        TargetFormat, UniformInput, UniformSlot, UniformValue, compile_and_render_multipass,
+        encode_uniform_slots_with, float_array_layout,
     };
 
     #[test]
@@ -2047,8 +2117,8 @@ void main() { fragColor = vec4(uv, 0.0, 1.0); }
             name: "u_value".to_string(),
             value: UniformValue::Scalar(0.5),
         }];
-        let slots =
-            encode_uniform_slots(&inputs, "drift-pin").expect("scalar marshalling must succeed");
+        let slots = encode_uniform_slots_with(&inputs, "drift-pin", FloatArrayLayout::Std140)
+            .expect("scalar marshalling must succeed");
         assert_eq!(slots.len(), 1);
         let bytes = slots[0].bytes;
         assert_eq!(&bytes[0..4], &0.5_f32.to_le_bytes());
@@ -2066,8 +2136,8 @@ void main() { fragColor = vec4(uv, 0.0, 1.0); }
             name: "u_color".to_string(),
             value: UniformValue::Vec3([0.25, 0.5, 0.75]),
         }];
-        let slots =
-            encode_uniform_slots(&inputs, "drift-pin").expect("vec3 marshalling must succeed");
+        let slots = encode_uniform_slots_with(&inputs, "drift-pin", FloatArrayLayout::Std140)
+            .expect("vec3 marshalling must succeed");
         assert_eq!(slots.len(), 1);
         let bytes = slots[0].bytes;
         assert_eq!(&bytes[0..4], &0.25_f32.to_le_bytes());
@@ -2091,7 +2161,7 @@ void main() { fragColor = vec4(uv, 0.0, 1.0); }
             name: "u_array".to_string(),
             value: UniformValue::FloatArray(vec![0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80]),
         }];
-        let slots = encode_uniform_slots(&inputs, "drift-pin")
+        let slots = encode_uniform_slots_with(&inputs, "drift-pin", FloatArrayLayout::Std140)
             .expect("float-array marshalling must succeed");
         assert_eq!(
             slots.len(),
@@ -2115,6 +2185,69 @@ void main() { fragColor = vec4(uv, 0.0, 1.0); }
     }
 
     #[test]
+    fn float_array_tight_layout_packs_four_per_slot() {
+        let inputs = vec![UniformInput {
+            name: "u_array".to_string(),
+            value: UniformValue::FloatArray(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6]),
+        }];
+        let slots = encode_uniform_slots_with(&inputs, "drift-pin", FloatArrayLayout::Tight)
+            .expect("float-array marshalling must succeed");
+        assert_eq!(
+            slots.len(),
+            6,
+            "2 packed slots, then 4 trailing pad slots (std140 size)"
+        );
+        let read = |slot: &UniformSlot, k: usize| {
+            f32::from_le_bytes(slot.bytes[k * 4..k * 4 + 4].try_into().unwrap())
+        };
+        assert_eq!(read(&slots[0], 3), 0.4);
+        assert_eq!(read(&slots[1], 1), 0.6);
+        assert_eq!(read(&slots[1], 2), 0.0);
+    }
+
+    #[test]
+    fn float_array_and_later_members_reach_the_shader_where_it_reads_them() {
+        // The real check behind FloatArrayLayout: distinct values in every
+        // position, read back through this machine's GPU backend.
+        let Ok(renderer) = MultipassRenderer::new() else {
+            eprintln!("no GPU adapter; skipping");
+            return;
+        };
+        const SRC: &str = "#version 450\nlayout(location = 0) in vec2 uv;\nlayout(location = 0) out vec4 fragColor;\nlayout(set = 0, binding = 0) uniform Uniforms { vec4 a; float fft[8]; vec4 ctrl; vec4 ctrl1; };\nvoid main() { fragColor = vec4(fft[3], fft[6], ctrl.y, ctrl1.x); }\n";
+        let uniforms = vec![
+            UniformInput {
+                name: "a".into(),
+                value: UniformValue::Vec4([0.9, 0.9, 0.9, 0.9]),
+            },
+            UniformInput {
+                name: "fft".into(),
+                value: UniformValue::FloatArray(vec![0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7]),
+            },
+            UniformInput {
+                name: "ctrl".into(),
+                value: UniformValue::Vec4([0.15, 0.8, 0.0, 0.0]),
+            },
+            UniformInput {
+                name: "ctrl1".into(),
+                value: UniformValue::Vec4([0.25, 0.0, 0.0, 0.0]),
+            },
+        ];
+        let mut pass = renderer
+            .compile_cached_single_pass("layout-probe", SRC, &uniforms, (4, 4))
+            .expect("probe compiles");
+        let bytes = pass
+            .render(&renderer, (4, 4), &uniforms)
+            .expect("probe renders");
+        let expect = |v: f32| (v * 255.0).round() as u8;
+        assert_eq!(
+            &bytes[..4],
+            &[expect(0.3), expect(0.6), expect(0.8), expect(0.25)],
+            "fft[3], fft[6], ctrl.y, ctrl1.x as the shader reads them ({:?} layout)",
+            float_array_layout()
+        );
+    }
+
+    #[test]
     fn uniform_marshalling_int_uint_layout() {
         let inputs = vec![
             UniformInput {
@@ -2126,8 +2259,8 @@ void main() { fragColor = vec4(uv, 0.0, 1.0); }
                 value: UniformValue::UInt(42),
             },
         ];
-        let slots =
-            encode_uniform_slots(&inputs, "drift-pin").expect("int/uint marshalling must succeed");
+        let slots = encode_uniform_slots_with(&inputs, "drift-pin", FloatArrayLayout::Std140)
+            .expect("int/uint marshalling must succeed");
         assert_eq!(slots.len(), 2);
         assert_eq!(&slots[0].bytes[0..4], &(-7_i32).to_le_bytes());
         assert!(slots[0].bytes[4..16].iter().all(|b| *b == 0));
@@ -2145,8 +2278,8 @@ void main() { fragColor = vec4(uv, 0.0, 1.0); }
             name: String::new(),
             value: UniformValue::Scalar(1.0),
         }];
-        let err =
-            encode_uniform_slots(&inputs, "drift-pin").expect_err("empty uniform name must reject");
+        let err = encode_uniform_slots_with(&inputs, "drift-pin", FloatArrayLayout::Std140)
+            .expect_err("empty uniform name must reject");
         match err {
             RenderError::UniformBindingFailed {
                 pass_label,
