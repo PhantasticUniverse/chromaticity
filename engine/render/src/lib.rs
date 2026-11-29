@@ -353,6 +353,7 @@ pub mod audio_adapter;
 pub mod camera_adapter;
 pub mod composition;
 pub mod compositor;
+pub mod crossfade;
 pub mod glsl_includes;
 pub mod gpu_cost;
 pub mod media_input;
@@ -389,6 +390,7 @@ pub use camera_adapter::{
 };
 pub use composition::{PreparedScene, compose_transition_frame, compose_transition_frame_gpu};
 pub use compositor::{BlendMode, CompositeLayer, LayerStack, LayerTransform, render_layer_stack};
+pub use crossfade::{CrossfadePass, crossfade_cpu, read_texture_rgba8};
 pub use glsl_includes::{
     IncludeError, MAX_INCLUDE_DEPTH, resolve_includes, resolve_includes_multi,
 };

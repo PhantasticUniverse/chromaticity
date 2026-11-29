@@ -11,9 +11,9 @@
 
 use chromaticity_audio::{AudioUniformSnapshot, SynAudioEnvelopeBank, SynAudioEnvelopes};
 use chromaticity_render::{
-    CachedMultipass, CachedSinglePass, MediaKind, MetaColorConfig, MetaPostPass, MultipassRenderer,
-    MultipassSpec, PassDef, PassInputBinding, TargetFormat, TransitionOrchestrator, UniformInput,
-    UniformValue, resolve_includes_multi,
+    CachedMultipass, CachedSinglePass, CrossfadePass, MediaKind, MetaColorConfig, MetaPostPass,
+    MultipassRenderer, MultipassSpec, PassDef, PassInputBinding, TargetFormat,
+    TransitionOrchestrator, UniformInput, UniformValue, read_texture_rgba8, resolve_includes_multi,
 };
 use chromaticity_scene::loader::parse_scene_json;
 use serde::{Deserialize, Serialize};
@@ -612,18 +612,88 @@ fn build_multipass_spec(
 /// feedback history intact instead of resetting it on every alternation.
 const MAX_CACHED_MULTIPASS_SIZES: usize = 3;
 
-/// Long-lived GPU preview engine owned by [`crate::state::AppState`].
-pub struct GpuPreviewEngine {
+/// One armed scene: its source, compiled pipelines and feedback history.
+/// The engine holds the live scene in [`GpuPreviewEngine::current`] and,
+/// during a crossfade only, the outgoing one in [`Fade::outgoing`].
+struct SceneSlot {
     state: GpuRenderState,
-    renderer: Option<MultipassRenderer>,
     cached_pass: Option<CachedSinglePass>,
     cached_multipass_sources: Option<CachedMultipassSources>,
     /// Compiled multipass pipelines with persistent feedback history,
     /// most-recently-used last, at most [`MAX_CACHED_MULTIPASS_SIZES`].
     cached_multipass: Vec<CachedMultipass>,
+    multipass_frame_index: u32,
+    /// Controls of the last frame this slot rendered (frozen into the
+    /// outgoing scene when a crossfade starts).
+    last_controls: [f32; 16],
+}
+
+impl SceneSlot {
+    fn with_state(state: GpuRenderState) -> Self {
+        Self {
+            state,
+            cached_pass: None,
+            cached_multipass_sources: None,
+            cached_multipass: Vec::new(),
+            multipass_frame_index: 0,
+            last_controls: [0.5; 16],
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        matches!(self.state, GpuRenderState::Active { .. })
+    }
+
+    /// Read `<scene_dir>/main.glsl` (and its `PASSES`) into a fresh slot:
+    /// active, idle when there is no `main.glsl`, or an error.
+    fn load(scene_id: String, scene_dir: &Path) -> Self {
+        let shader_path = scene_dir.join("main.glsl");
+        if !shader_path.is_file() {
+            return Self::with_state(GpuRenderState::Idle);
+        }
+        match std::fs::read_to_string(&shader_path) {
+            Ok(fragment_source) => Self::with_state(GpuRenderState::Active {
+                scene_id,
+                shader_path,
+                fragment_source,
+                extra_passes: load_scene_extra_passes(scene_dir),
+                frames_rendered: 0,
+                last_frame_ms: 0.0,
+            }),
+            Err(err) => Self::with_state(GpuRenderState::Error {
+                scene_id,
+                message: format!("failed to read {}: {err}", shader_path.display()),
+            }),
+        }
+    }
+}
+
+/// A crossfade in progress (milestone 4a). Progress is a function of the
+/// clock (`elapsed_secs` from the callers), not of render calls, so the
+/// preview and the native output see the same fade whatever their rates.
+struct Fade {
+    outgoing: SceneSlot,
+    duration_secs: f32,
+    /// Clock time of the incoming scene's first successful frame; the fade
+    /// runs from there (a first compile under the engine lock would
+    /// otherwise eat into it).
+    start_secs: Option<f32>,
+    /// The outgoing scene keeps the controls it last rendered with: the
+    /// global controls and the script host now belong to the new scene.
+    frozen_controls: [f32; 16],
+}
+
+/// Long-lived GPU preview engine owned by [`crate::state::AppState`].
+pub struct GpuPreviewEngine {
+    /// The live (or, during a fade, incoming) scene.
+    current: SceneSlot,
+    /// The outgoing scene while a crossfade runs.
+    fade: Option<Fade>,
+    /// Cached crossfade pass, built on the first fade.
+    crossfade: Option<CrossfadePass>,
+    renderer: Option<MultipassRenderer>,
     /// Scene-media slot sequence last applied to the renderer's media input.
     media_seq_applied: u64,
-    multipass_frame_index: u32,
     envelopes: SynAudioEnvelopeBank,
     last_elapsed_secs: f32,
     transition_orchestrator: TransitionOrchestrator,
@@ -655,13 +725,11 @@ impl GpuPreviewEngine {
             frame_count: 1,
         };
         Self {
-            state: GpuRenderState::Idle,
+            current: SceneSlot::with_state(GpuRenderState::Idle),
+            fade: None,
+            crossfade: None,
             renderer: None,
-            cached_pass: None,
-            cached_multipass_sources: None,
-            cached_multipass: Vec::new(),
             media_seq_applied: 0,
-            multipass_frame_index: 0,
             envelopes: SynAudioEnvelopeBank::new(),
             last_elapsed_secs: 0.0,
             transition_orchestrator: TransitionOrchestrator::new(idle_spec),
@@ -689,8 +757,9 @@ impl GpuPreviewEngine {
     /// Install the packaged Tauri `resource_dir` for resolving bundled shader includes.
     pub fn set_resource_dir(&mut self, dir: PathBuf) {
         self.resource_dir = Some(dir);
-        self.cached_multipass_sources = None;
-        self.cached_multipass.clear();
+        self.fade = None;
+        self.current.cached_multipass_sources = None;
+        self.current.cached_multipass.clear();
     }
 
     /// Apply the scene-media slot to the renderer's `chroma_Media` input.
@@ -729,104 +798,116 @@ impl GpuPreviewEngine {
         self.transition_orchestrator.current_state().label()
     }
 
-    /// Resolve `#include "lygia/..."` and `#include "hg_sdf/..."` directives
-    /// and inject SSF helper functions when referenced.
-    fn preprocess_shader_source(&self, source: &str) -> Result<String, String> {
-        self.preprocess_shader_source_for_pass(source, 0)
-    }
-
-    /// Same as [`Self::preprocess_shader_source`] with an explicit `PASSINDEX`
-    /// for multi-pass `.synScene` pipelines.
-    fn preprocess_shader_source_for_pass(
-        &self,
-        source: &str,
-        pass_index: u32,
-    ) -> Result<String, String> {
-        preprocess_shader_with_helpers(source, self.resource_dir.as_deref(), pass_index)
-    }
-
-    /// Arm the GPU preview engine from a loaded `.chroma` scene directory.
+    /// Arm the GPU preview engine from a loaded `.chroma` scene directory
+    /// with a hard cut.
     ///
     /// If `<scene_dir>/main.glsl` exists, reads it, cues the ADR-007
     /// [`TransitionOrchestrator`], and transitions to [`GpuRenderState::Active`].
     /// If no `main.glsl` exists, transitions cleanly to [`GpuRenderState::Idle`].
     pub fn set_scene(&mut self, scene_id: String, scene_dir: &Path) {
-        self.cached_pass = None;
-        self.cached_multipass_sources = None;
-        self.cached_multipass.clear();
-        self.multipass_frame_index = 0;
-        let shader_path = scene_dir.join("main.glsl");
-        if !shader_path.is_file() {
-            self.state = GpuRenderState::Idle;
-            return;
-        }
-        match std::fs::read_to_string(&shader_path) {
-            Ok(fragment_source) => {
-                let extra_passes = load_scene_extra_passes(scene_dir);
-                let next_spec = MultipassSpec {
-                    passes: vec![PassDef {
-                        label: Some(scene_id.clone()),
-                        fragment_glsl: fragment_source.clone(),
-                        uniforms: Vec::new(),
-                        input_textures: Vec::new(),
-                        target_format: TargetFormat::Rgba8Unorm,
-                        feedback_self: false,
-                    }],
-                    target_size: (640, 360),
-                    frame_count: 1,
-                };
-                if self.transition_orchestrator.cue_next(next_spec).is_ok() {
-                    let _ = self.transition_orchestrator.mark_primed();
-                    let _ = self.transition_orchestrator.commit_hard_cut();
-                }
-                self.state = GpuRenderState::Active {
-                    scene_id,
-                    shader_path,
-                    fragment_source,
-                    extra_passes,
-                    frames_rendered: 0,
-                    last_frame_ms: 0.0,
-                };
-            }
-            Err(err) => {
-                self.state = GpuRenderState::Error {
-                    scene_id,
-                    message: format!("failed to read {}: {err}", shader_path.display()),
-                };
+        self.fade = None;
+        let slot = SceneSlot::load(scene_id.clone(), scene_dir);
+        if let GpuRenderState::Active {
+            fragment_source, ..
+        } = &slot.state
+        {
+            if self
+                .transition_orchestrator
+                .cue_next(orchestrator_spec(&scene_id, fragment_source))
+                .is_ok()
+            {
+                let _ = self.transition_orchestrator.mark_primed();
+                let _ = self.transition_orchestrator.commit_hard_cut();
             }
         }
+        self.current = slot;
+    }
+
+    /// Switch to the scene in `scene_dir` with a GPU crossfade of
+    /// `fade_secs` (milestone 4a, ADR-007 `CrossfadeOrHardCut`). With no
+    /// fade, or nothing live to fade from, this is [`Self::set_scene`].
+    ///
+    /// The live scene keeps rendering (frozen controls) while the new one
+    /// primes; the fade starts at the new scene's first successful frame
+    /// and both render until it ends. A fade already running is finished
+    /// first, so at most two scenes are ever held. If the new scene cannot
+    /// be read, the switch is aborted and the live scene stays on screen
+    /// (ADR-007); a compile failure on its first frame does the same.
+    ///
+    /// # Errors
+    ///
+    /// The reason the new scene could not be armed (the live one is kept).
+    pub fn set_scene_with_fade(
+        &mut self,
+        scene_id: String,
+        scene_dir: &Path,
+        fade_secs: f32,
+    ) -> Result<(), String> {
+        if !(fade_secs.is_finite() && fade_secs > 0.0 && self.current.is_active()) {
+            self.set_scene(scene_id, scene_dir);
+            return Ok(());
+        }
+        // Never three scenes: a running fade completes now.
+        if self.fade.take().is_some() {
+            let _ = self.transition_orchestrator.commit_hard_cut();
+        }
+        let incoming = SceneSlot::load(scene_id.clone(), scene_dir);
+        let fragment_source = match &incoming.state {
+            GpuRenderState::Active {
+                fragment_source, ..
+            } => fragment_source.clone(),
+            GpuRenderState::Idle => {
+                return Err(format!(
+                    "scene {scene_id} has no main.glsl; kept the live scene"
+                ));
+            }
+            GpuRenderState::Error { message, .. } => {
+                return Err(format!("{message}; kept the live scene"));
+            }
+        };
+        let _ = self
+            .transition_orchestrator
+            .cue_next(orchestrator_spec(&scene_id, &fragment_source));
+        let outgoing = std::mem::replace(&mut self.current, incoming);
+        self.fade = Some(Fade {
+            frozen_controls: outgoing.last_controls,
+            outgoing,
+            duration_secs: fade_secs,
+            start_secs: None,
+        });
+        Ok(())
+    }
+
+    /// Whether a crossfade is running.
+    #[must_use]
+    pub fn is_fading(&self) -> bool {
+        self.fade.is_some()
     }
 
     /// Arm an in-memory GLSL 4.50 fragment shader directly (used by live
-    /// Author preview and unit tests).
+    /// Author preview and unit tests). Always a hard cut.
     pub fn set_inline_shader(&mut self, scene_id: String, fragment_source: String) {
-        self.cached_pass = None;
-        self.cached_multipass_sources = None;
-        self.cached_multipass.clear();
-        self.multipass_frame_index = 0;
-        self.state = GpuRenderState::Active {
+        self.fade = None;
+        self.current = SceneSlot::with_state(GpuRenderState::Active {
             scene_id,
             shader_path: PathBuf::from("<inline>"),
             fragment_source,
             extra_passes: Vec::new(),
             frames_rendered: 0,
             last_frame_ms: 0.0,
-        };
+        });
     }
 
     /// Disarm the GPU preview engine back to [`GpuRenderState::Idle`].
     pub fn clear_scene(&mut self) {
-        self.cached_pass = None;
-        self.cached_multipass_sources = None;
-        self.cached_multipass.clear();
-        self.multipass_frame_index = 0;
-        self.state = GpuRenderState::Idle;
+        self.fade = None;
+        self.current = SceneSlot::with_state(GpuRenderState::Idle);
     }
 
     /// Read-only status snapshot for the UI HUD and state-machine diagnostics.
     #[must_use]
     pub fn status(&self) -> GpuRenderStatus {
-        match &self.state {
+        match &self.current.state {
             GpuRenderState::Idle => GpuRenderStatus {
                 state: "idle",
                 scene_id: None,
@@ -865,7 +946,7 @@ impl GpuPreviewEngine {
     /// Short state tag for `inspect_state_machines`.
     #[must_use]
     pub fn state_name(&self) -> &'static str {
-        match &self.state {
+        match &self.current.state {
             GpuRenderState::Idle => "idle",
             GpuRenderState::Active { .. } => "active",
             GpuRenderState::Error { .. } => "error",
@@ -1022,21 +1103,6 @@ impl GpuPreviewEngine {
             &mut Option<MetaPostPass>,
         ) -> Result<R, chromaticity_render::RenderError>,
     ) -> Result<R, String> {
-        let (scene_id, fragment_source, extra_passes) = match &self.state {
-            GpuRenderState::Idle => return Err("gpu renderer is idle (no active main.glsl)".into()),
-            GpuRenderState::Error { message, .. } => return Err(message.clone()),
-            GpuRenderState::Active {
-                scene_id,
-                fragment_source,
-                extra_passes,
-                ..
-            } => (
-                scene_id.clone(),
-                fragment_source.clone(),
-                extra_passes.clone(),
-            ),
-        };
-
         let w = width.clamp(MIN_PREVIEW_DIM, MAX_PREVIEW_WIDTH);
         let h = height.clamp(MIN_PREVIEW_DIM, MAX_PREVIEW_HEIGHT);
 
@@ -1045,7 +1111,12 @@ impl GpuPreviewEngine {
                 Ok(r) => self.renderer = Some(r),
                 Err(err) => {
                     let msg = format!("wgpu init failed: {err}");
-                    self.state = GpuRenderState::Error {
+                    let scene_id = match &self.current.state {
+                        GpuRenderState::Active { scene_id, .. }
+                        | GpuRenderState::Error { scene_id, .. } => scene_id.clone(),
+                        GpuRenderState::Idle => String::new(),
+                    };
+                    self.current.state = GpuRenderState::Error {
                         scene_id,
                         message: msg.clone(),
                     };
@@ -1062,228 +1133,448 @@ impl GpuPreviewEngine {
         let resolved_bpm = resolve_bpm_uniforms(elapsed_secs, audio.bpm, bpm_override);
         let envelopes = self.envelopes.advance(audio, dt, resolved_bpm.beat_time);
 
-        let mut uniforms = build_standard_uniforms_with_bpm(
+        // A fade that has run its course commits (time-based, so whichever
+        // consumer renders first after the end does it, once).
+        if self.fade.as_ref().is_some_and(|f| {
+            f.start_secs
+                .is_some_and(|start| elapsed_secs - start >= f.duration_secs)
+        }) {
+            self.fade = None;
+            let _ = self.transition_orchestrator.commit_next();
+        }
+
+        let Self {
+            current,
+            fade,
+            crossfade,
+            renderer,
+            resource_dir,
+            meta_pass,
+            transition_orchestrator,
+            ..
+        } = self;
+        let Some(renderer) = renderer.as_ref() else {
+            return Err("wgpu renderer unavailable".into());
+        };
+        let resource_dir = resource_dir.as_deref();
+
+        let Some(active_fade) = fade.as_mut() else {
+            return render_slot(
+                current,
+                renderer,
+                resource_dir,
+                meta_pass,
+                (w, h),
+                elapsed_secs,
+                frame,
+                audio,
+                controls,
+                bpm_override,
+                &envelopes,
+                records_frame_time,
+                finish,
+            );
+        };
+
+        // Crossfade: render the incoming scene, then the outgoing one with
+        // its frozen controls, blend, and hand the blend to `finish`.
+        let progress = active_fade.start_secs.map_or(0.0, |start| {
+            ((elapsed_secs - start) / active_fade.duration_secs).clamp(0.0, 1.0)
+        });
+        let frozen = active_fade.frozen_controls;
+        let outgoing = &mut active_fade.outgoing;
+        let blend = crossfade.get_or_insert_with(|| CrossfadePass::new(renderer.device()));
+        let mut finish_cell = Some(finish);
+        let mut outgoing_failed = None;
+        let outcome = render_slot(
+            current,
+            renderer,
+            resource_dir,
+            meta_pass,
             (w, h),
             elapsed_secs,
             frame,
             audio,
             controls,
             bpm_override,
-        );
-        let needs_envelopes = fragment_source.contains("chroma_AudioEnv0")
-            || fragment_source.contains("uniform _ChromaSynBuiltins")
-            || extra_passes.iter().any(|p| {
-                p.fragment_glsl.contains("chroma_AudioEnv0")
-                    || p.fragment_glsl.contains("uniform _ChromaSynBuiltins")
-            });
-        if needs_envelopes {
-            append_audio_envelope_uniforms(&mut uniforms, &envelopes);
-        }
-
-        let started = Instant::now();
-
-        // Multi-pass execution path when `scene.json` declares intermediate `PASSES` shaders.
-        if !extra_passes.is_empty() {
-            if self.cached_multipass_sources.is_none() {
-                let mut resolved_passes: Vec<ScenePassSource> =
-                    Vec::with_capacity(extra_passes.len());
-                for (idx, p) in extra_passes.iter().enumerate() {
-                    let resolved_pass = match self
-                        .preprocess_shader_source_for_pass(&p.fragment_glsl, idx as u32)
-                    {
-                        Ok(src) => src,
-                        Err(msg) => {
-                            self.state = GpuRenderState::Error {
-                                scene_id,
-                                message: msg.clone(),
-                            };
-                            return Err(msg);
+            &envelopes,
+            false,
+            |incoming_target, r, meta| {
+                let incoming_tex = incoming_target.texture(r)?;
+                let mut no_meta = None;
+                let mixed = render_slot(
+                    outgoing,
+                    r,
+                    resource_dir,
+                    &mut no_meta,
+                    (w, h),
+                    elapsed_secs,
+                    frame,
+                    audio,
+                    frozen,
+                    bpm_override,
+                    &envelopes,
+                    false,
+                    |outgoing_target, r2, _| {
+                        let outgoing_tex = outgoing_target.texture(r2)?;
+                        let blended = blend.blend(r2, outgoing_tex, incoming_tex, progress)?;
+                        let f = finish_cell.take().ok_or_else(|| {
+                            chromaticity_render::RenderError::Transition("finish used twice".into())
+                        })?;
+                        f(RenderTarget::Ready { texture: blended }, r2, meta)
+                    },
+                );
+                match mixed {
+                    Ok(out) => Ok(out),
+                    Err(err) => {
+                        // The outgoing scene broke: show the incoming alone
+                        // and end the fade.
+                        outgoing_failed = Some(err.clone());
+                        match finish_cell.take() {
+                            Some(f) => f(
+                                RenderTarget::Ready {
+                                    texture: incoming_tex,
+                                },
+                                r,
+                                meta,
+                            ),
+                            None => Err(chromaticity_render::RenderError::Transition(err)),
                         }
-                    };
-                    resolved_passes.push(ScenePassSource {
-                        label: p.label.clone(),
-                        fragment_glsl: resolved_pass,
-                        target_format: p.target_format,
-                        feedback_self: p.feedback_self,
-                    });
+                    }
                 }
-                let resolved_main = match self
-                    .preprocess_shader_source_for_pass(&fragment_source, extra_passes.len() as u32)
-                {
+            },
+        );
+
+        match outcome {
+            Ok(out) => {
+                if active_fade.start_secs.is_none() {
+                    // First good incoming frame: ADR-007 PrimeNext → Crossfade.
+                    // Priming past the warm-switch timeout degrades to a cut.
+                    match transition_orchestrator.mark_primed() {
+                        Ok(()) => {
+                            let _ = transition_orchestrator.begin_crossfade();
+                            active_fade.start_secs = Some(elapsed_secs);
+                        }
+                        Err(_) => {
+                            let _ = transition_orchestrator.commit_hard_cut();
+                            *fade = None;
+                        }
+                    }
+                }
+                if let Some(err) = outgoing_failed {
+                    eprintln!(
+                        "[chromaticity-shell] crossfade ended early, outgoing scene failed: {err}"
+                    );
+                    *fade = None;
+                    let _ = transition_orchestrator.commit_hard_cut();
+                }
+                Ok(out)
+            }
+            Err(err) => {
+                // The incoming scene failed (compile or render): abort the
+                // switch and keep the live picture (ADR-007).
+                eprintln!("[chromaticity-shell] scene switch aborted, kept the live scene: {err}");
+                let _ = transition_orchestrator.abort();
+                if let Some(f) = fade.take() {
+                    *current = f.outgoing;
+                }
+                match finish_cell.take() {
+                    Some(finish) => render_slot(
+                        current,
+                        renderer,
+                        resource_dir,
+                        meta_pass,
+                        (w, h),
+                        elapsed_secs,
+                        frame,
+                        audio,
+                        controls,
+                        bpm_override,
+                        &envelopes,
+                        records_frame_time,
+                        finish,
+                    ),
+                    None => Err(err),
+                }
+            }
+        }
+    }
+}
+
+/// Render one frame of `slot` (the body every render entry point shares):
+/// resolve the scene, keep its cached pipelines, and let `finish` choose
+/// what happens to the frame (readback, Meta pass, a texture visit, or the
+/// crossfade). `records_frame_time` is set only when `finish` waits for
+/// the GPU (a readback): a texture visit returns after encoding, so its
+/// elapsed time is CPU-only and would make `last_frame_ms` (and every
+/// GPU-load readout built on it) far too small.
+#[allow(clippy::too_many_arguments)]
+fn render_slot<R>(
+    slot: &mut SceneSlot,
+    renderer: &MultipassRenderer,
+    resource_dir: Option<&Path>,
+    meta_pass: &mut Option<MetaPostPass>,
+    (w, h): (u32, u32),
+    elapsed_secs: f32,
+    frame: u64,
+    audio: &AudioUniformSnapshot,
+    controls: [f32; 16],
+    bpm_override: &BpmOverrideState,
+    envelopes: &SynAudioEnvelopes,
+    records_frame_time: bool,
+    finish: impl FnOnce(
+        RenderTarget<'_>,
+        &MultipassRenderer,
+        &mut Option<MetaPostPass>,
+    ) -> Result<R, chromaticity_render::RenderError>,
+) -> Result<R, String> {
+    let (scene_id, fragment_source, extra_passes) = match &slot.state {
+        GpuRenderState::Idle => return Err("gpu renderer is idle (no active main.glsl)".into()),
+        GpuRenderState::Error { message, .. } => return Err(message.clone()),
+        GpuRenderState::Active {
+            scene_id,
+            fragment_source,
+            extra_passes,
+            ..
+        } => (
+            scene_id.clone(),
+            fragment_source.clone(),
+            extra_passes.clone(),
+        ),
+    };
+
+    let mut uniforms = build_standard_uniforms_with_bpm(
+        (w, h),
+        elapsed_secs,
+        frame,
+        audio,
+        controls,
+        bpm_override,
+    );
+    let needs_envelopes = fragment_source.contains("chroma_AudioEnv0")
+        || fragment_source.contains("uniform _ChromaSynBuiltins")
+        || extra_passes.iter().any(|p| {
+            p.fragment_glsl.contains("chroma_AudioEnv0")
+                || p.fragment_glsl.contains("uniform _ChromaSynBuiltins")
+        });
+    if needs_envelopes {
+        append_audio_envelope_uniforms(&mut uniforms, envelopes);
+    }
+
+    let started = Instant::now();
+
+    // Multi-pass execution path when `scene.json` declares intermediate `PASSES` shaders.
+    if !extra_passes.is_empty() {
+        if slot.cached_multipass_sources.is_none() {
+            let mut resolved_passes: Vec<ScenePassSource> = Vec::with_capacity(extra_passes.len());
+            for (idx, p) in extra_passes.iter().enumerate() {
+                let resolved_pass = match preprocess_shader_with_helpers(
+                    &p.fragment_glsl,
+                    resource_dir,
+                    idx as u32,
+                ) {
                     Ok(src) => src,
                     Err(msg) => {
-                        self.state = GpuRenderState::Error {
+                        slot.state = GpuRenderState::Error {
                             scene_id,
                             message: msg.clone(),
                         };
                         return Err(msg);
                     }
                 };
-                self.cached_multipass_sources = Some(CachedMultipassSources {
-                    passes: resolved_passes,
-                    final_fragment_glsl: resolved_main,
+                resolved_passes.push(ScenePassSource {
+                    label: p.label.clone(),
+                    fragment_glsl: resolved_pass,
+                    target_format: p.target_format,
+                    feedback_self: p.feedback_self,
                 });
             }
-
-            let Some(cached_sources) = self.cached_multipass_sources.as_ref() else {
-                return Err("cached multipass sources unavailable".into());
-            };
-            let Some(renderer) = self.renderer.as_ref() else {
-                return Err("wgpu renderer unavailable".into());
-            };
-
-            let cache_pos = self
-                .cached_multipass
-                .iter()
-                .position(|c| c.target_size() == (w, h));
-            let freshly_compiled = cache_pos.is_none();
-            let mut cache = match cache_pos {
-                Some(pos) => self.cached_multipass.remove(pos),
-                None => {
-                    let spec = build_multipass_spec(cached_sources, &scene_id, &uniforms, (w, h));
-                    match renderer.compile_cached_multipass(&spec) {
-                        Ok(cache) => cache,
-                        Err(err) => {
-                            let msg = format!("multipass compile failed: {err}");
-                            self.cached_multipass_sources = None;
-                            self.cached_multipass.clear();
-                            self.state = GpuRenderState::Error {
-                                scene_id,
-                                message: msg.clone(),
-                            };
-                            return Err(msg);
-                        }
-                    }
-                }
-            };
-            // A freshly compiled feedback pipeline records two frames on
-            // its first call so the first visible frame already samples
-            // real prior-frame output rather than the black cold-start
-            // buffer (single-call consumers such as thumbnails rely on
-            // this). Every later call advances exactly one frame, so
-            // feedback history accumulates across calls without a cap.
-            let frames = if freshly_compiled && cache.has_feedback() {
-                2
-            } else {
-                1
-            };
-            let result = finish(
-                RenderTarget::Multi {
-                    cache: &mut cache,
-                    uniforms: &uniforms,
-                    frames,
-                },
-                renderer,
-                &mut self.meta_pass,
-            )
-            .map_err(|err| format!("multipass render failed: {err}"));
-            if result.is_ok() {
-                if self.cached_multipass.len() >= MAX_CACHED_MULTIPASS_SIZES {
-                    self.cached_multipass.remove(0);
-                }
-                self.cached_multipass.push(cache);
-            }
-            match result {
-                Ok(bytes) => {
-                    let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
-                    self.multipass_frame_index = self.multipass_frame_index.saturating_add(1);
-                    if let GpuRenderState::Active {
-                        frames_rendered,
-                        last_frame_ms,
-                        ..
-                    } = &mut self.state
-                    {
-                        *frames_rendered = frames_rendered.saturating_add(1);
-                        if records_frame_time {
-                            *last_frame_ms = elapsed_ms;
-                        }
-                    }
-                    return Ok(bytes);
-                }
-                Err(msg) => {
-                    self.cached_multipass_sources = None;
-                    self.cached_multipass.clear();
-                    self.state = GpuRenderState::Error {
-                        scene_id,
-                        message: msg.clone(),
-                    };
-                    return Err(msg);
-                }
-            }
-        }
-
-        let Some(renderer) = self.renderer.as_ref() else {
-            return Err("wgpu renderer unavailable".into());
-        };
-
-        if self.cached_pass.is_none() {
-            let resolved_source = match self.preprocess_shader_source(&fragment_source) {
+            let resolved_main = match preprocess_shader_with_helpers(
+                &fragment_source,
+                resource_dir,
+                extra_passes.len() as u32,
+            ) {
                 Ok(src) => src,
                 Err(msg) => {
-                    self.state = GpuRenderState::Error {
+                    slot.state = GpuRenderState::Error {
                         scene_id,
                         message: msg.clone(),
                     };
                     return Err(msg);
                 }
             };
-            match renderer.compile_cached_single_pass(
-                &scene_id,
-                &resolved_source,
-                &uniforms,
-                (w, h),
-            ) {
-                Ok(pass) => self.cached_pass = Some(pass),
-                Err(err) => {
-                    let msg = format!("shader compile failed: {err}");
-                    self.state = GpuRenderState::Error {
-                        scene_id,
-                        message: msg.clone(),
-                    };
-                    return Err(msg);
-                }
-            }
+            slot.cached_multipass_sources = Some(CachedMultipassSources {
+                passes: resolved_passes,
+                final_fragment_glsl: resolved_main,
+            });
         }
 
-        let Some(cached) = self.cached_pass.as_mut() else {
-            return Err("cached GPU pipeline unavailable".into());
+        let Some(cached_sources) = slot.cached_multipass_sources.as_ref() else {
+            return Err("cached multipass sources unavailable".into());
         };
 
-        let rendered = finish(
-            RenderTarget::Single {
-                pass: cached,
-                size: (w, h),
+        let cache_pos = slot
+            .cached_multipass
+            .iter()
+            .position(|c| c.target_size() == (w, h));
+        let freshly_compiled = cache_pos.is_none();
+        let mut cache = match cache_pos {
+            Some(pos) => slot.cached_multipass.remove(pos),
+            None => {
+                let spec = build_multipass_spec(cached_sources, &scene_id, &uniforms, (w, h));
+                match renderer.compile_cached_multipass(&spec) {
+                    Ok(cache) => cache,
+                    Err(err) => {
+                        let msg = format!("multipass compile failed: {err}");
+                        slot.cached_multipass_sources = None;
+                        slot.cached_multipass.clear();
+                        slot.state = GpuRenderState::Error {
+                            scene_id,
+                            message: msg.clone(),
+                        };
+                        return Err(msg);
+                    }
+                }
+            }
+        };
+        // A freshly compiled feedback pipeline records two frames on
+        // its first call so the first visible frame already samples
+        // real prior-frame output rather than the black cold-start
+        // buffer (single-call consumers such as thumbnails rely on
+        // this). Every later call advances exactly one frame, so
+        // feedback history accumulates across calls without a cap.
+        let frames = if freshly_compiled && cache.has_feedback() {
+            2
+        } else {
+            1
+        };
+        let result = finish(
+            RenderTarget::Multi {
+                cache: &mut cache,
                 uniforms: &uniforms,
+                frames,
             },
             renderer,
-            &mut self.meta_pass,
-        );
-        match rendered {
+            meta_pass,
+        )
+        .map_err(|err| format!("multipass render failed: {err}"));
+        if result.is_ok() {
+            if slot.cached_multipass.len() >= MAX_CACHED_MULTIPASS_SIZES {
+                slot.cached_multipass.remove(0);
+            }
+            slot.cached_multipass.push(cache);
+        }
+        match result {
             Ok(bytes) => {
                 let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
+                slot.multipass_frame_index = slot.multipass_frame_index.saturating_add(1);
                 if let GpuRenderState::Active {
                     frames_rendered,
                     last_frame_ms,
                     ..
-                } = &mut self.state
+                } = &mut slot.state
                 {
                     *frames_rendered = frames_rendered.saturating_add(1);
                     if records_frame_time {
                         *last_frame_ms = elapsed_ms;
                     }
                 }
-                Ok(bytes)
+                slot.last_controls = controls;
+                return Ok(bytes);
             }
-            Err(err) => {
-                self.cached_pass = None;
-                let msg = format!("shader render failed: {err}");
-                self.state = GpuRenderState::Error {
+            Err(msg) => {
+                slot.cached_multipass_sources = None;
+                slot.cached_multipass.clear();
+                slot.state = GpuRenderState::Error {
                     scene_id,
                     message: msg.clone(),
                 };
-                Err(msg)
+                return Err(msg);
             }
         }
+    }
+
+    if slot.cached_pass.is_none() {
+        let resolved_source =
+            match preprocess_shader_with_helpers(&fragment_source, resource_dir, 0) {
+                Ok(src) => src,
+                Err(msg) => {
+                    slot.state = GpuRenderState::Error {
+                        scene_id,
+                        message: msg.clone(),
+                    };
+                    return Err(msg);
+                }
+            };
+        match renderer.compile_cached_single_pass(&scene_id, &resolved_source, &uniforms, (w, h)) {
+            Ok(pass) => slot.cached_pass = Some(pass),
+            Err(err) => {
+                let msg = format!("shader compile failed: {err}");
+                slot.state = GpuRenderState::Error {
+                    scene_id,
+                    message: msg.clone(),
+                };
+                return Err(msg);
+            }
+        }
+    }
+
+    let Some(cached) = slot.cached_pass.as_mut() else {
+        return Err("cached GPU pipeline unavailable".into());
+    };
+
+    let rendered = finish(
+        RenderTarget::Single {
+            pass: cached,
+            size: (w, h),
+            uniforms: &uniforms,
+        },
+        renderer,
+        meta_pass,
+    );
+    match rendered {
+        Ok(bytes) => {
+            let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
+            if let GpuRenderState::Active {
+                frames_rendered,
+                last_frame_ms,
+                ..
+            } = &mut slot.state
+            {
+                *frames_rendered = frames_rendered.saturating_add(1);
+                if records_frame_time {
+                    *last_frame_ms = elapsed_ms;
+                }
+            }
+            slot.last_controls = controls;
+            Ok(bytes)
+        }
+        Err(err) => {
+            slot.cached_pass = None;
+            let msg = format!("shader render failed: {err}");
+            slot.state = GpuRenderState::Error {
+                scene_id,
+                message: msg.clone(),
+            };
+            Err(msg)
+        }
+    }
+}
+
+/// The data-only spec the ADR-007 [`TransitionOrchestrator`] is cued with
+/// (it tracks the lifecycle; rendering uses the scene slots).
+fn orchestrator_spec(scene_id: &str, fragment_source: &str) -> MultipassSpec {
+    MultipassSpec {
+        passes: vec![PassDef {
+            label: Some(scene_id.to_owned()),
+            fragment_glsl: fragment_source.to_owned(),
+            uniforms: Vec::new(),
+            input_textures: Vec::new(),
+            target_format: TargetFormat::Rgba8Unorm,
+            feedback_self: false,
+        }],
+        target_size: (640, 360),
+        frame_count: 1,
     }
 }
 
@@ -1299,6 +1590,11 @@ enum RenderTarget<'a> {
         cache: &'a mut CachedMultipass,
         uniforms: &'a [UniformInput],
         frames: u32,
+    },
+    /// An already rendered frame (a crossfade blend, or the incoming scene
+    /// alone when the outgoing one failed).
+    Ready {
+        texture: &'a chromaticity_render::wgpu::Texture,
     },
 }
 
@@ -1319,6 +1615,7 @@ impl<'a> RenderTarget<'a> {
                 uniforms,
                 frames,
             } => cache.render_frames(renderer, uniforms, frames),
+            Self::Ready { texture } => read_texture_rgba8(renderer, texture),
         }
     }
 
@@ -1338,6 +1635,7 @@ impl<'a> RenderTarget<'a> {
                 uniforms,
                 frames,
             } => cache.render_frames_to_texture(renderer, uniforms, frames),
+            Self::Ready { texture } => Ok(texture),
         }
     }
 }
@@ -2137,6 +2435,143 @@ void main() {
     /// Render the same frame plain and with a non-identity Meta config, and
     /// check the GPU post-pass equals the CPU reference applied to the
     /// plain frame (1 LSB tolerance; alpha exact).
+    /// A scene directory whose `main.glsl` writes `rgb` (GLSL expressions).
+    fn colour_scene(name: &str, rgb: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("chromaticity-fade-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("main.glsl"),
+            format!(
+                "#version 450\nlayout(location = 0) in vec2 uv;\nlayout(location = 0) out vec4 fragColor;\n\
+                 layout(set = 0, binding = 0) uniform Uniforms {{ vec4 chroma_Time; vec4 chroma_Resolution; \
+                 vec4 chroma_BPM; vec4 chroma_AudioRMS; vec4 chroma_AudioPeak; float chroma_AudioFFT[8]; \
+                 vec4 chroma_Ctrl0; vec4 chroma_Ctrl1; }};\n\
+                 void main() {{ fragColor = vec4({rgb}, 1.0); }}\n"
+            ),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn frame_at(engine: &mut GpuPreviewEngine, size: (u32, u32), t: f32, ctrl0: f32) -> [u8; 4] {
+        let mut controls = [0.5_f32; 16];
+        controls[0] = ctrl0;
+        let bytes = engine
+            .render_frame_with_bpm(
+                size.0,
+                size.1,
+                t,
+                1,
+                &AudioUniformSnapshot::default(),
+                controls,
+                &BpmOverrideState::default(),
+            )
+            .unwrap();
+        [bytes[0], bytes[1], bytes[2], bytes[3]]
+    }
+
+    #[test]
+    fn crossfade_runs_on_the_clock_and_commits_to_the_new_scene() {
+        let mut engine = GpuPreviewEngine::new();
+        engine.set_scene("red".into(), &colour_scene("red", "1.0, 0.0, 0.0"));
+        assert_eq!(frame_at(&mut engine, (32, 18), 9.0, 0.5), [255, 0, 0, 255]);
+        engine
+            .set_scene_with_fade("blue".into(), &colour_scene("blue", "0.0, 0.0, 1.0"), 1.0)
+            .unwrap();
+        assert!(engine.is_fading());
+        // First incoming frame starts the clock: still all outgoing.
+        assert_eq!(frame_at(&mut engine, (32, 18), 10.0, 0.5), [255, 0, 0, 255]);
+        // Another consumer, another size, same clock: same progress.
+        let mid_a = frame_at(&mut engine, (32, 18), 10.5, 0.5);
+        let mid_b = frame_at(&mut engine, (64, 36), 10.5, 0.5);
+        assert_eq!(mid_a, mid_b, "two consumers see the same fade");
+        assert!(
+            mid_a[0].abs_diff(128) <= 1 && mid_a[2].abs_diff(128) <= 1,
+            "{mid_a:?}"
+        );
+        assert!(engine.is_fading());
+        assert_eq!(frame_at(&mut engine, (32, 18), 11.0, 0.5), [0, 0, 255, 255]);
+        assert!(
+            !engine.is_fading(),
+            "the outgoing scene is dropped at the end"
+        );
+        assert_eq!(engine.status().scene_id.as_deref(), Some("blue"));
+    }
+
+    #[test]
+    fn the_outgoing_scene_keeps_its_last_controls() {
+        let mut engine = GpuPreviewEngine::new();
+        engine.set_scene(
+            "ctrl".into(),
+            &colour_scene("ctrl", "chroma_Ctrl0.x, 0.0, 0.0"),
+        );
+        assert_eq!(frame_at(&mut engine, (16, 16), 1.0, 1.0)[0], 255);
+        engine
+            .set_scene_with_fade("black".into(), &colour_scene("black", "0.0, 0.0, 0.0"), 2.0)
+            .unwrap();
+        // The new scene's controls are 0; the outgoing scene still shows
+        // its frozen 1.0 at the start of the fade.
+        assert_eq!(frame_at(&mut engine, (16, 16), 2.0, 0.0)[0], 255);
+    }
+
+    #[test]
+    fn a_cue_during_a_fade_finishes_it_first_and_holds_two_scenes() {
+        let mut engine = GpuPreviewEngine::new();
+        engine.set_scene("red".into(), &colour_scene("red2", "1.0, 0.0, 0.0"));
+        frame_at(&mut engine, (16, 16), 1.0, 0.5);
+        engine
+            .set_scene_with_fade("green".into(), &colour_scene("green", "0.0, 1.0, 0.0"), 4.0)
+            .unwrap();
+        frame_at(&mut engine, (16, 16), 2.0, 0.5);
+        engine
+            .set_scene_with_fade("blue".into(), &colour_scene("blue2", "0.0, 0.0, 1.0"), 1.0)
+            .unwrap();
+        // Red is gone: the fade runs green → blue.
+        assert_eq!(frame_at(&mut engine, (16, 16), 3.0, 0.5), [0, 255, 0, 255]);
+        assert_eq!(frame_at(&mut engine, (16, 16), 4.0, 0.5), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn a_broken_incoming_scene_aborts_and_keeps_the_live_one() {
+        let mut engine = GpuPreviewEngine::new();
+        engine.set_scene("red".into(), &colour_scene("red3", "1.0, 0.0, 0.0"));
+        frame_at(&mut engine, (16, 16), 1.0, 0.5);
+        engine
+            .set_scene_with_fade(
+                "broken".into(),
+                &colour_scene("broken", "not_a_function()"),
+                1.0,
+            )
+            .unwrap();
+        assert_eq!(frame_at(&mut engine, (16, 16), 2.0, 0.5), [255, 0, 0, 255]);
+        assert!(!engine.is_fading());
+        assert_eq!(engine.state_name(), "active");
+        assert_eq!(engine.status().scene_id.as_deref(), Some("red"));
+        // A missing scene is refused up front, also keeping red.
+        let empty =
+            std::env::temp_dir().join(format!("chromaticity-fade-{}-none", std::process::id()));
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(
+            engine
+                .set_scene_with_fade("none".into(), &empty, 1.0)
+                .is_err()
+        );
+        assert_eq!(frame_at(&mut engine, (16, 16), 3.0, 0.5), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_zero_fade_is_the_old_hard_cut() {
+        let mut engine = GpuPreviewEngine::new();
+        engine.set_scene("red".into(), &colour_scene("red4", "1.0, 0.0, 0.0"));
+        frame_at(&mut engine, (16, 16), 1.0, 0.5);
+        engine
+            .set_scene_with_fade("blue".into(), &colour_scene("blue4", "0.0, 0.0, 1.0"), 0.0)
+            .unwrap();
+        assert!(!engine.is_fading());
+        assert_eq!(frame_at(&mut engine, (16, 16), 1.1, 0.5), [0, 0, 255, 255]);
+    }
+
     fn assert_gpu_meta_matches_cpu(engine: &mut GpuPreviewEngine, w: u32, h: u32) {
         let audio = AudioUniformSnapshot::default();
         let bpm = BpmOverrideState::default();
@@ -2456,8 +2891,8 @@ void main() {
         let bytes1 = engine
             .render_frame(32, 32, 0.0, 1, &AudioUniformSnapshot::default(), [0.5; 16])
             .expect("feedback multipass frame 1 must render");
-        assert!(engine.cached_multipass_sources.is_some());
-        assert_eq!(engine.multipass_frame_index, 1);
+        assert!(engine.current.cached_multipass_sources.is_some());
+        assert_eq!(engine.current.multipass_frame_index, 1);
         // Frame 1 runs 2 ping-pong iterations => 0.50 (~128), strictly above single-pass 0.25 (~64).
         assert!(
             bytes1[0] >= 115,
@@ -2475,7 +2910,7 @@ void main() {
                 [0.5; 16],
             )
             .expect("feedback multipass frame 2 must reuse cached sources");
-        assert_eq!(engine.multipass_frame_index, 2);
+        assert_eq!(engine.current.multipass_frame_index, 2);
         assert!(bytes2[0] >= 115);
         // Persistent history: call 1 recorded 2 frames (0.50), call 2 one
         // more (0.75). The pre-cache path re-simulated from black every
@@ -2503,7 +2938,7 @@ void main() {
             "fresh 48x24 pipeline must cold-start at ~0.50 (128), got {}",
             other[0]
         );
-        assert_eq!(engine.cached_multipass.len(), 2);
+        assert_eq!(engine.current.cached_multipass.len(), 2);
         let bytes3 = engine
             .render_frame(
                 32,
@@ -2521,7 +2956,7 @@ void main() {
 
         // Re-arming the scene drops every persistent pipeline (cold start).
         engine.set_scene("multipass-feedback".into(), &tmp_dir);
-        assert!(engine.cached_multipass.is_empty());
+        assert!(engine.current.cached_multipass.is_empty());
         let restarted = engine
             .render_frame(
                 32,

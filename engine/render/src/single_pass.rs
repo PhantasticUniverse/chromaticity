@@ -231,6 +231,10 @@ pub enum RenderError {
     /// (`SurfacePresenter`, milestone 1b).
     #[error("window surface failed: {0}")]
     Surface(String),
+    /// A scene crossfade could not render one of its two scenes
+    /// (milestone 4a); carries the engine's message.
+    #[error("scene transition failed: {0}")]
+    Transition(String),
 }
 
 /// GLSL source for the hardcoded full-screen triangle vertex shader.
