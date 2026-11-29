@@ -18,8 +18,10 @@
 //!    it through the Meta pass into the image, unlock;
 //! 3. present.
 //!
-//! Every five seconds the thread logs the presented frame rate, size and
-//! swapchain format to stderr. Known limits: the Mix program feed is not
+//! Every five seconds the thread logs the presented frame rate and the
+//! p50 / p99 / max of the present interval, the vsync wait in `acquire`,
+//! the GPU-engine lock wait and the inputs-to-present time
+//! ([`crate::frame_stats`]). Known limits: the Mix program feed is not
 //! shown (milestone 4); when the webview preview renders at a different
 //! size, the single-pass scene target is reallocated as the two
 //! alternate, and `script.js` ticks once per consumer per frame.
@@ -33,13 +35,11 @@ use chromaticity_render::SurfacePresenter;
 use tauri::{AppHandle, Manager, WebviewWindow, WindowEvent};
 
 use crate::commands::render::gather_frame_inputs;
+use crate::frame_stats::{Durations, FramePacing, REPORT_EVERY};
 use crate::state::AppState;
 
 /// Largest scene render size; the surface may be larger (scaled up).
 const MAX_RENDER: (u32, u32) = (1920, 1080);
-
-/// How often the loop logs its presented frame rate.
-const REPORT_EVERY: Duration = Duration::from_secs(5);
 
 /// A running native output loop.
 pub struct NativeOutputHandle {
@@ -167,13 +167,20 @@ fn run(
 ) {
     let state = app.state::<AppState>();
     let mut window_start = Instant::now();
-    let mut presented = 0u32;
     let mut skipped = 0u32;
     let mut scene_frames = 0u32;
-    let mut lock_wait = Duration::ZERO;
-    let mut render_time = Duration::ZERO;
+    // Time blocked waiting for a swapchain image (vsync back-pressure).
+    let mut acquire_wait = Durations::default();
+    // Time waiting for the shared GPU engine lock.
+    let mut lock_wait = Durations::default();
+    // From the acquired image to the `present` call: inputs, render, Meta
+    // pass (CPU-side encode and submit; GPU execution is not included).
+    let mut pipeline = Durations::default();
+    // Interval between successive `present` calls.
+    let mut pacing = FramePacing::default();
     while !stop.load(Ordering::Relaxed) {
         presenter.resize(unpack(latest_size.load(Ordering::Relaxed)));
+        let acquire_start = Instant::now();
         let frame = match presenter.acquire() {
             Ok(Some(frame)) => frame,
             Ok(None) => {
@@ -186,6 +193,8 @@ fn run(
                 break;
             }
         };
+        let acquired = Instant::now();
+        acquire_wait.push(acquired - acquire_start);
 
         let fx = {
             let guard = match state.state.lock() {
@@ -208,10 +217,8 @@ fn run(
                     Ok(g) => g,
                     Err(p) => p.into_inner(),
                 };
-                let render_start = Instant::now();
-                lock_wait += render_start - wait_start;
-                let result = gpu
-                    .sync_media(media_seq, media_frame.as_deref())
+                lock_wait.push(wait_start.elapsed());
+                gpu.sync_media(media_seq, media_frame.as_deref())
                     .and_then(|()| {
                         gpu.render_frame_visit(
                             rw,
@@ -223,9 +230,7 @@ fn run(
                             &inputs.bpm_override,
                             |_, texture| presenter.draw_scene(&frame, texture, &inputs.meta),
                         )
-                    });
-                render_time += render_start.elapsed();
-                result
+                    })
             };
             match drawn {
                 Ok(()) => scene_frames += 1,
@@ -234,31 +239,56 @@ fn run(
             }
         }
         let size = frame.size();
+        pipeline.push(acquired.elapsed());
         frame.present();
-        presented += 1;
+        pacing.mark(Instant::now());
 
         let elapsed = window_start.elapsed();
         if elapsed >= REPORT_EVERY {
-            eprintln!(
-                "[chromaticity-shell] native output: {:.1} fps presented ({} with a scene, mean lock wait {:.2} ms, mean render {:.2} ms), {} skipped, surface {}x{}, render {}x{}",
-                f64::from(presented) / elapsed.as_secs_f64(),
+            report(
+                elapsed,
+                size,
                 scene_frames,
-                lock_wait.as_secs_f64() * 1000.0 / f64::from(scene_frames.max(1)),
-                render_time.as_secs_f64() * 1000.0 / f64::from(scene_frames.max(1)),
                 skipped,
-                size.0,
-                size.1,
-                render_size(size).0,
-                render_size(size).1,
+                &mut pacing,
+                &mut acquire_wait,
+                &mut lock_wait,
+                &mut pipeline,
             );
             window_start = Instant::now();
-            presented = 0;
             skipped = 0;
             scene_frames = 0;
-            lock_wait = Duration::ZERO;
-            render_time = Duration::ZERO;
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn report(
+    elapsed: Duration,
+    size: (u32, u32),
+    scene_frames: u32,
+    skipped: u32,
+    pacing: &mut FramePacing,
+    acquire_wait: &mut Durations,
+    lock_wait: &mut Durations,
+    pipeline: &mut Durations,
+) {
+    let fmt = |s: Option<crate::frame_stats::Summary>| {
+        s.map_or_else(|| "n/a".to_owned(), |s| s.to_string())
+    };
+    let interval = pacing.drain();
+    let presented = interval.map_or(0, |s| s.count);
+    let (rw, rh) = render_size(size);
+    eprintln!(
+        "[chromaticity-shell] native output: {:.1} fps presented ({scene_frames} with a scene, {skipped} skipped), surface {}x{}, render {rw}x{rh}\n  present interval {}\n  acquire wait {}\n  lock wait {}\n  inputs to present {}",
+        presented as f64 / elapsed.as_secs_f64(),
+        size.0,
+        size.1,
+        fmt(interval),
+        fmt(acquire_wait.drain()),
+        fmt(lock_wait.drain()),
+        fmt(pipeline.drain()),
+    );
 }
 
 #[cfg(test)]

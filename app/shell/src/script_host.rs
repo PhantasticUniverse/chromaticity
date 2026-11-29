@@ -365,7 +365,17 @@ pub struct ScriptHost {
     worker_join: Option<JoinHandle<()>>,
     last_emitted: HashMap<String, f32>,
     envelopes: SynAudioEnvelopeBank,
+    /// Clock value of the previous [`ScriptHost::tick_at`] call, so `dt`
+    /// follows real time however many consumers request frames.
+    last_tick_elapsed: Option<f32>,
 }
+
+/// `dt` for the first tick after a scene loads.
+const FIRST_TICK_DT: f32 = 1.0 / 60.0;
+
+/// Largest `dt` handed to a script (a stall or a paused window must not
+/// jump a script's simulation forward).
+const MAX_TICK_DT: f32 = 0.1;
 
 impl Default for ScriptHost {
     fn default() -> Self {
@@ -383,6 +393,7 @@ impl ScriptHost {
             worker_tx: None,
             worker_join: None,
             last_emitted: HashMap::new(),
+            last_tick_elapsed: None,
             envelopes: SynAudioEnvelopeBank::new(),
         }
     }
@@ -401,6 +412,7 @@ impl ScriptHost {
             Ok(source) => self.set_inline_script(scene_id, source),
             Err(err) => {
                 self.last_emitted.clear();
+                self.last_tick_elapsed = None;
                 self.state = ScriptHostState::Error {
                     scene_id,
                     message: format!("failed to read {}: {err}", script_path.display()),
@@ -412,6 +424,7 @@ impl ScriptHost {
     /// Arm an in-memory `script.js` source directly (used by tests and live Author).
     pub fn set_inline_script(&mut self, scene_id: String, source: String) {
         self.last_emitted.clear();
+        self.last_tick_elapsed = None;
         // Imported `.synScene` scripts reference reference-format names;
         // translate them to the native API (no-op for native scripts).
         let source = crate::syn_compat::adapt_syn_script(&source);
@@ -471,10 +484,33 @@ impl ScriptHost {
     /// Disarm the script host back to [`ScriptHostState::Idle`].
     pub fn clear_scene(&mut self) {
         self.last_emitted.clear();
+        self.last_tick_elapsed = None;
         if let Some(tx) = self.worker_tx.as_ref() {
             let _ = tx.send(WorkerRequest::Clear);
         }
         self.state = ScriptHostState::Idle;
+    }
+
+    /// [`Self::tick`] with `dt` taken from the clock: the time since the
+    /// previous `tick_at`, clamped to `0..=0.1` s (1/60 s on the first tick
+    /// after a scene loads). The preview and the native stage output each
+    /// request frames, so a fixed `dt` per call would run `update(dt)`
+    /// faster the more consumers are live; with a clock-derived `dt` the
+    /// script's time advances at real speed whatever the call rate.
+    pub fn tick_at(
+        &mut self,
+        elapsed_secs: f32,
+        frame: u64,
+        audio: &AudioUniformSnapshot,
+    ) -> HashMap<String, f32> {
+        let dt = match self.last_tick_elapsed {
+            Some(prev) if elapsed_secs.is_finite() => (elapsed_secs - prev).clamp(0.0, MAX_TICK_DT),
+            _ => FIRST_TICK_DT,
+        };
+        if elapsed_secs.is_finite() {
+            self.last_tick_elapsed = Some(elapsed_secs);
+        }
+        self.tick(elapsed_secs, dt, frame, audio)
     }
 
     /// Execute one frame tick of the active `script.js` (`update(dt)` if defined).
@@ -857,6 +893,42 @@ mod script_host_pins {
         host.set_inline_script("broken".into(), "function (( {".into());
         assert_eq!(host.state_name(), "error");
         assert!(host.status().error.is_some());
+    }
+
+    #[test]
+    fn tick_at_advances_script_time_at_clock_speed_with_two_consumers() {
+        let mut host = ScriptHost::new();
+        host.set_inline_script(
+            "dt-sum".into(),
+            r#"
+            var total = 0;
+            function update(dt) {
+                total += dt;
+                setUniform('total', total);
+            }
+            "#
+            .into(),
+        );
+        assert_eq!(host.state_name(), "active");
+        let audio = AudioUniformSnapshot::default();
+        // One second of clock: a 60 Hz preview and a 120 Hz native output
+        // interleaved (180 calls). The first call contributes 1/60 s.
+        let mut calls: Vec<f32> = (0..60).map(|i| i as f32 / 60.0 + 0.003).collect();
+        calls.extend((0..=120).map(|i| i as f32 / 120.0));
+        calls.sort_by(f32::total_cmp);
+        let mut out = HashMap::new();
+        for (frame, t) in calls.iter().enumerate() {
+            out = host.tick_at(*t, frame as u64, &audio);
+        }
+        let total = out.get("total").copied().unwrap();
+        assert!(
+            (total - (1.0 + 1.0 / 60.0)).abs() < 1e-3,
+            "script time {total} s after 1 s of clock"
+        );
+
+        // A long stall is clamped, and a scene reload restarts the clock.
+        let out = host.tick_at(5.0, 999, &audio);
+        assert!((out.get("total").copied().unwrap() - (total + MAX_TICK_DT)).abs() < 1e-4);
     }
 
     #[test]

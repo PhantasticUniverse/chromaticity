@@ -23,6 +23,7 @@
 // intervening ~16ms.
 
 pub mod commands;
+pub mod frame_stats;
 pub mod live_fx;
 pub mod native_output;
 pub mod render;

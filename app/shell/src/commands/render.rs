@@ -63,6 +63,7 @@ pub fn render_gpu_frame(
     width: u32,
     height: u32,
 ) -> Result<tauri::ipc::Response, String> {
+    let started = std::time::Instant::now();
     let inputs = gather_frame_inputs(&app_state);
     let (bytes, last_frame_ms) = {
         let (media_seq, media_frame) = crate::commands::media::scene_media_snapshot(&app_state);
@@ -86,6 +87,7 @@ pub fn render_gpu_frame(
         (bytes, last_frame_ms)
     };
     app_state.record_gpu_frame_cost(width, height, last_frame_ms);
+    crate::frame_stats::record_preview_frame(started, (width, height));
     Ok(tauri::ipc::Response::new(bytes))
 }
 
@@ -176,7 +178,7 @@ pub(crate) fn gather_frame_inputs(app_state: &AppState) -> FrameInputs {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        script_guard.tick(elapsed_secs, 1.0 / 60.0, frame, &script_audio)
+        script_guard.tick_at(elapsed_secs, frame, &script_audio)
     };
     for (i, slot) in controls.iter_mut().enumerate() {
         let key = format!("ctrl_{i}");

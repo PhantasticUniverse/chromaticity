@@ -1034,7 +1034,10 @@ impl GpuPreviewEngine {
             }
         }
 
-        let dt = (elapsed_secs - self.last_elapsed_secs).clamp(1.0 / 240.0, 0.1);
+        // Clock-derived, floor 0: the preview and the native output both
+        // render through here, so a per-call minimum would run the audio
+        // envelopes faster whenever two requests land close together.
+        let dt = (elapsed_secs - self.last_elapsed_secs).clamp(0.0, 0.1);
         self.last_elapsed_secs = elapsed_secs;
         let resolved_bpm = resolve_bpm_uniforms(elapsed_secs, audio.bpm, bpm_override);
         let envelopes = self.envelopes.advance(audio, dt, resolved_bpm.beat_time);
@@ -2269,6 +2272,59 @@ void main() {
             let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
             ppm.extend(gpu.chunks_exact(4).flat_map(|px| [px[0], px[1], px[2]]));
             std::fs::write(out.join(format!("{name}.ppm")), ppm).unwrap();
+        }
+    }
+
+    /// GPU cost of one scene frame at several sizes: render to texture,
+    /// then wait for the device to go idle, so the time covers GPU
+    /// execution (no readback, no Meta pass). Release build, scene from
+    /// `CHROMA_COST_SCENE` (default: the bundled lotus). Run with
+    /// `cargo test --release -p chromaticity-app --lib scene_gpu_cost --
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore = "manual timing; prints medians"]
+    fn scene_gpu_cost() {
+        let scene_dir = std::env::var("CHROMA_COST_SCENE").map_or_else(
+            |_| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../resources/scenes/library/gm-dyson-prismatic-lotus.chroma")
+            },
+            PathBuf::from,
+        );
+        let mut engine = GpuPreviewEngine::new();
+        engine.set_resource_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources"));
+        engine.set_scene("cost".into(), &scene_dir);
+        let audio = AudioUniformSnapshot::default();
+        let bpm = BpmOverrideState::default();
+        for (w, h) in [(1920u32, 1080u32), (1280, 720), (960, 540), (640, 360)] {
+            let mut samples = Vec::new();
+            for i in 0..80u64 {
+                let start = Instant::now();
+                engine
+                    .render_frame_visit(
+                        w,
+                        h,
+                        i as f32 / 60.0,
+                        i,
+                        &audio,
+                        [0.5; 16],
+                        &bpm,
+                        |r, _| {
+                            let _ = r.device().poll(chromaticity_render::wgpu::PollType::Wait);
+                        },
+                    )
+                    .expect("render");
+                if i >= 20 {
+                    samples.push(start.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            samples.sort_by(f64::total_cmp);
+            eprintln!(
+                "{}: {w}x{h} median {:.2} ms, p90 {:.2} ms",
+                scene_dir.display(),
+                samples[samples.len() / 2],
+                samples[samples.len() * 9 / 10]
+            );
         }
     }
 
