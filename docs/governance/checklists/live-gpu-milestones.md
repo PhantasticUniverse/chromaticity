@@ -514,12 +514,16 @@ Decisions:
   webview layers held; the setting needs a per-layer meaning (decide in
   4c-2).
 
-Parity with the Canvas2D compositor (`compositeStageToCanvas`): transform
-order (translate, scale, rotate), crop inset, mirror, opacity and the
-audio link's opacity / scale, the 10 blend and key modes, colour grade.
-Not in the first slices: stylize blur / bloom / vignette / aberration /
-scanlines, audio-link glow / hue / blur / RGB split, the quad mirror.
-Listed as gaps until done; not claimed as a match.
+Reference per feature: geometry, crop, mirror, opacity, the audio link's
+opacity / scale, keys and the blend modes follow Mix's Canvas2D program
+frame (`drawProgramLayer`); the colour grade follows the Mix stage's CSS
+filter, because WKWebView's Canvas2D has no `ctx.filter` (see 4c-1), so
+the grade (and blur, bloom, audio-link hue / glow / blur) never reached
+the program frame. Drawing the grade in the native program is therefore
+a visible change to output, not parity with today's output. Not in the
+first slices: stylize blur / bloom / vignette / aberration / scanlines,
+audio-link glow / blur / RGB split, the quad mirror, text. Listed as gaps
+until done; not claimed as a match.
 
 ### 4c prior art (2026-11-29 survey; design ideas only, no code copied)
 
@@ -578,17 +582,67 @@ What changes in the design:
   then only matters while a webview bridge layer is in use.
 - **Colour:** 4c-1 matches today's Canvas2D blending (sRGB-encoded,
   8-bit) so nothing shifts; a linear 16-bit float option comes later.
+  The grade is new in the program output (see the reference note above).
 - **HAP** is the recommended codec for many video layers (ffmpeg decodes
   it now; a GPU BC upload path is a later optimisation).
 
 | Slice | Scope | Status |
 | ----- | ----- | ------ |
-| 4c-1 | Engine: cached GPU program compositor (texture layers, transform, crop, mirror, opacity, blends / keys, colour grade), tested against golden Canvas2D frames. | Open |
+| 4c-1 | Engine: cached GPU program compositor (texture layers, transform, crop, mirror, opacity, blends / keys, colour grade), tested against golden Canvas2D frames. | Done — see below |
 | 4c-2 | Shell: program thread and clock; Mix sends its layer spec; library scene layers render in Rust; other kinds bridge as webview layer frames; the native output draws the program texture. | Open |
 | 4c-3 | Recorder and stream take the Rust program; the Mix program monitor shows it. | Open |
 | 4c-4 | Native media: video files and YouTube via ffmpeg rawvideo, images, text (cosmic-text). | Open |
 | 4c-5 | Native live inputs: webcam (nokhwa), screen (ScreenCaptureKit); original scenes replace the five procedural stand-ins. | Open |
 | later | Zero-copy IOSurface import (exemption crate and ADR), HAP GPU upload, linear 16-bit compositing, stylize filters. | Open |
+
+### 4c-1 result
+
+- `engine/render/src/program_compositor.rs` `ProgramCompositor`: one
+  cached WGSL pass per layer over two `Rgba8Unorm` targets (8-bit after
+  each layer, as a canvas stores it), at most 16 layers. Sources are any
+  float-sampleable texture, read with `textureLoad` (scene outputs may be
+  unfilterable `Rgba32Float`): keyed per source texel, premultiplied,
+  bilinear, box-filtered over the pixel footprint when minified. Edges
+  and the crop are anti-aliased by coverage. `MixLayerSpec::params` maps
+  a Mix layer the way `drawProgramLayer` and `buildLayerCssFilter` do
+  (gamma through brightness / contrast, keys only with their blend mode,
+  luma key drawn as `lighten`, audio-link opacity / scale / hue).
+- References: `src/lib/utils/programCanvas.ts` now holds Mix's per-layer
+  drawing (refactor, behaviour unchanged).
+  `scripts/golden/program-compositor/run.sh` runs it in a WKWebView and
+  writes 24 program frames, 5 sources and 13 colour-grade cases (DOM CSS
+  filters on flat patches, sampled from a snapshot and converted to
+  sRGB) to `engine/render/tests/fixtures/program_compositor/` (macOS
+  26.5.2; the capture tool works around the Command Line Tools' duplicate
+  SwiftBridging module map).
+- Evidence (`engine/render/tests/program_compositor.rs`, tolerances fixed
+  before the first run: 99 % of pixels within 3 levels, 99.9 % within 24,
+  mean at most 1.0; grade within 3): all 24 frames pass, most with max
+  differences of 1–4 and edge-band maxima up to 16; the grade is within
+  1 level on all 13 cases; a float source draws within 1 level of its
+  8-bit twin. Reversing the rotation, swapping scale / rotate order, or
+  swapping overlay / hard-light each fails the test; removing the 8-bit
+  filter steps alone does not (1–3 levels, inside the tolerance). Frames
+  checked side by side by eye.
+- Findings:
+  - WKWebView's Canvas2D has no `ctx.filter` (`present: false` in a bare
+    WKWebView on macOS 26.5.2, the same system WebKit the app uses; not
+    re-checked inside the app's own webview). So Mix's program frames,
+    and with them the native output, recordings and streams, have never
+    carried the colour grade, blur, bloom or audio-link hue / glow /
+    blur; only the stage preview showed them.
+  - WebKit's CSS colour filters run in fixed point: matrix coefficients
+    floored to 1/256, brightness / contrast factors rounded to 1/256, the
+    colour truncated to 8 bits after each step. The shader reproduces
+    this (pure-float spec maths was 4–6 levels off on a 7-step chain).
+  - WebKit aliases when it shrinks an image (up to 28 levels from the
+    exact area average in the `minify` case). The compositor box-filters
+    instead; inside that layer the test compares against the exact area
+    average.
+- Deliberate differences: keys run at the source's full resolution (Mix
+  keys video at most 640 wide); the grade is drawn (see above).
+- Not done here: wiring into the shell (4c-2), text, quad mirror, stylize
+  filters. Vulkan / DX12 not run (Metal only).
 
 Deferred, recorded here: simultaneous mic + system capture (one source
 today); a separate Media bus (the macOS tap already captures the app's

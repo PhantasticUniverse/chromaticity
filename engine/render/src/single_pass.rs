@@ -235,6 +235,10 @@ pub enum RenderError {
     /// (milestone 4a); carries the engine's message.
     #[error("scene transition failed: {0}")]
     Transition(String),
+    /// The Mix program compositor was given invalid input (milestone
+    /// 4c), such as too many layers or an empty source.
+    #[error("program compositor: {0}")]
+    Compositor(String),
 }
 
 /// GLSL source for the hardcoded full-screen triangle vertex shader.

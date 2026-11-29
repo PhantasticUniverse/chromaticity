@@ -362,6 +362,7 @@ pub mod multipass;
 pub mod multipass_pingpong;
 pub mod nv12_convert;
 pub mod offline_replay;
+pub mod program_compositor;
 #[cfg(feature = "scene-adapter")]
 pub mod scene_adapter;
 pub mod shader_cache;
@@ -409,6 +410,11 @@ pub use nv12_convert::{ColorRange, Nv12Converter, Nv12Frame};
 pub use offline_replay::{
     OfflineRenderConfig, OfflineRenderReport, OfflineReplayError, RecordedFrame, ShowRecording,
     build_recorded_frame_uniforms, fnv1a_64, render_offline_recording,
+};
+pub use program_compositor::{
+    ChromaKey, ColorGrade, LumaKey, MAX_PROGRAM_LAYERS, MixAudioLink, MixAudioTarget, MixBlendMode,
+    MixColorGrade, MixLayerSpec, MixMirror, ProgramBlend, ProgramCompositor, ProgramLayer,
+    ProgramLayerParams,
 };
 #[cfg(feature = "scene-adapter")]
 pub use scene_adapter::{AdapterError, SceneAdapterOptions};

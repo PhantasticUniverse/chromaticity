@@ -617,6 +617,7 @@ dependencies = [
  "chromaticity-syphon-adapter",
  "criterion",
  "naga",
+ "png",
  "pollster",
  "serde_json",
  "thiserror 2.0.18",

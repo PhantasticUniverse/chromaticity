@@ -216,6 +216,8 @@ camera-binding = ["dep:chromaticity-camera-adapter"]
 # `serde_json::Value` in its public API; the tests mirror that
 # vocabulary. License: Apache-2.0 OR MIT (allow-listed by /deny.toml).
 serde_json = "1"
+# Golden-frame PNG fixtures for the program compositor (already in the lock).
+png = "0.17"
 
 # criterion 0.5 backs the Phase-4d-exit `EV-SHADER-CACHE` cold-vs-warm
 # shader-compile bench harness under `benches/shader_cache.rs`.
