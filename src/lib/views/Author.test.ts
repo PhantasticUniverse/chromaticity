@@ -418,6 +418,8 @@ describe('Author view', () => {
       frames_rendered: 1,
       last_frame_ms: 4.2,
       error: null,
+      preview_fps: 0,
+      output_fps: 0,
     });
 
     const { container, getByRole } = render(Author);
@@ -495,6 +497,8 @@ describe('Author view', () => {
       frames_rendered: 1,
       last_frame_ms: 2.0,
       error: null,
+      preview_fps: 0,
+      output_fps: 0,
     });
 
     const { container, getByRole } = render(Author);

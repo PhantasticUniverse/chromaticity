@@ -68,7 +68,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 
   import { RENDERERS, type SceneKind, type SceneRendererControls } from './scene-renderers';
   import { getRecorderStatus, pushRecorderJpegFrame } from '../ipc/recorder';
-  import { fetchGpuFrame, fetchGpuRenderStatus } from '../ipc/render';
+  import { fetchGpuFrame, fetchGpuRenderStatus, type GpuFrameConsumer } from '../ipc/render';
   import { audioSnapshotStore } from '../stores/audioSnapshot.svelte';
   import { loadedSceneStore } from '../stores/loadedScene.svelte';
 
@@ -112,6 +112,9 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     /** Optional `.chroma` scene path (e.g. `bundled://gm-kerr-hologram-orrery.chroma`) used
      *  to display the scene's Metal thumbnail when live GPU streaming is unavailable. */
     scenePath?: string | undefined;
+    /** Which window this canvas feeds, for the FPS readout (`output` on the
+     *  stage output window). */
+    frameConsumer?: GpuFrameConsumer;
   };
 
   let {
@@ -125,6 +128,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     maxWidth = 480,
     maxHeight = 270,
     scenePath,
+    frameConsumer = 'preview',
   }: Props = $props();
 
   let canvas: HTMLCanvasElement | undefined = $state();
@@ -422,7 +426,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         const targetH = Math.max(16, Math.min(frame.capH, Math.round(c.height)));
         if (!gpuInFlight) {
           gpuInFlight = true;
-          void fetchGpuFrame(targetW, targetH).then((pixels) => {
+          void fetchGpuFrame(targetW, targetH, frameConsumer).then((pixels) => {
             gpuInFlight = false;
             if (pixels) {
               const clamped = new Uint8ClampedArray(pixels.byteLength);

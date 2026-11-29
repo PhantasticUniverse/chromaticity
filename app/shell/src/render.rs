@@ -541,8 +541,15 @@ pub struct GpuRenderStatus {
     pub state: &'static str,
     pub scene_id: Option<String>,
     pub frames_rendered: u64,
+    /// Render time of the last frame that waited for the GPU (readback
+    /// paths only), in ms.
     pub last_frame_ms: f32,
     pub error: Option<String>,
+    /// Frames the webview preview received in the last second.
+    pub preview_fps: f32,
+    /// Frames the stage output showed in the last second (native present
+    /// or canvas-path requests from the output window); 0 when closed.
+    pub output_fps: f32,
 }
 
 /// Preprocessed multi-pass shader sources cached across frames so `#include`
@@ -826,6 +833,8 @@ impl GpuPreviewEngine {
                 frames_rendered: 0,
                 last_frame_ms: 0.0,
                 error: None,
+                preview_fps: 0.0,
+                output_fps: 0.0,
             },
             GpuRenderState::Active {
                 scene_id,
@@ -838,6 +847,8 @@ impl GpuPreviewEngine {
                 frames_rendered: *frames_rendered,
                 last_frame_ms: *last_frame_ms,
                 error: None,
+                preview_fps: 0.0,
+                output_fps: 0.0,
             },
             GpuRenderState::Error { scene_id, message } => GpuRenderStatus {
                 state: "error",
@@ -845,6 +856,8 @@ impl GpuPreviewEngine {
                 frames_rendered: 0,
                 last_frame_ms: 0.0,
                 error: Some(message.clone()),
+                preview_fps: 0.0,
+                output_fps: 0.0,
             },
         }
     }
@@ -942,6 +955,7 @@ impl GpuPreviewEngine {
             audio,
             controls,
             bpm_override,
+            true,
             |target, renderer, meta_pass| {
                 if meta.is_identity() {
                     target.bytes(renderer)
@@ -976,6 +990,7 @@ impl GpuPreviewEngine {
             audio,
             controls,
             bpm_override,
+            false,
             |target, renderer, _| {
                 let tex = target.texture(renderer)?;
                 Ok(visit(renderer, tex))
@@ -986,6 +1001,10 @@ impl GpuPreviewEngine {
     /// Shared body of every render entry point: resolves the scene, keeps
     /// the cached pipelines, and lets `finish` choose what happens to the
     /// rendered frame (readback, Meta pass, or a texture visit).
+    /// `records_frame_time` is set only when `finish` waits for the GPU
+    /// (a readback): a texture visit returns after encoding, so its
+    /// elapsed time is CPU-only and would make `last_frame_ms` (and every
+    /// GPU-load readout built on it) far too small.
     #[allow(clippy::too_many_arguments)]
     fn render_inner<R>(
         &mut self,
@@ -996,6 +1015,7 @@ impl GpuPreviewEngine {
         audio: &AudioUniformSnapshot,
         controls: [f32; 16],
         bpm_override: &BpmOverrideState,
+        records_frame_time: bool,
         finish: impl FnOnce(
             RenderTarget<'_>,
             &MultipassRenderer,
@@ -1174,7 +1194,9 @@ impl GpuPreviewEngine {
                     } = &mut self.state
                     {
                         *frames_rendered = frames_rendered.saturating_add(1);
-                        *last_frame_ms = elapsed_ms;
+                        if records_frame_time {
+                            *last_frame_ms = elapsed_ms;
+                        }
                     }
                     return Ok(bytes);
                 }
@@ -1246,7 +1268,9 @@ impl GpuPreviewEngine {
                 } = &mut self.state
                 {
                     *frames_rendered = frames_rendered.saturating_add(1);
-                    *last_frame_ms = elapsed_ms;
+                    if records_frame_time {
+                        *last_frame_ms = elapsed_ms;
+                    }
                 }
                 Ok(bytes)
             }

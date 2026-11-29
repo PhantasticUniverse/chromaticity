@@ -145,6 +145,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           gpuLive={true}
           maxWidth={1280}
           maxHeight={720}
+          frameConsumer="output"
         />
       {/if}
     {/if}

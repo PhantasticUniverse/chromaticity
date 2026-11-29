@@ -244,7 +244,12 @@ fn run(
         let size = frame.size();
         pipeline.push(acquired.elapsed());
         frame.present();
-        pacing.mark(Instant::now());
+        let presented_at = Instant::now();
+        pacing.mark(presented_at);
+        match state.output_rate.lock() {
+            Ok(mut m) => m.record(presented_at),
+            Err(p) => p.into_inner().record(presented_at),
+        }
 
         let elapsed = window_start.elapsed();
         if elapsed >= REPORT_EVERY {

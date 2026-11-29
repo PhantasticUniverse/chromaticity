@@ -10,9 +10,17 @@ export interface GpuRenderStatusPayload {
   readonly state: 'idle' | 'active' | 'error';
   readonly scene_id: string | null;
   readonly frames_rendered: number;
+  /** Render time of the last frame that waited for the GPU (readback paths), ms. */
   readonly last_frame_ms: number;
   readonly error: string | null;
+  /** Frames the in-app preview received in the last second. */
+  readonly preview_fps: number;
+  /** Frames the stage output showed in the last second; 0 when it is closed. */
+  readonly output_fps: number;
 }
+
+/** Which window a frame request comes from (counted separately for FPS). */
+export type GpuFrameConsumer = 'preview' | 'output';
 
 /** Query the current GPU preview engine status. Returns `null` outside Tauri. */
 export async function fetchGpuRenderStatus(): Promise<GpuRenderStatusPayload | null> {
@@ -47,12 +55,14 @@ export async function compileAndPreviewShader(
 export async function fetchGpuFrame(
   width: number,
   height: number,
+  consumer: GpuFrameConsumer = 'preview',
 ): Promise<Uint8ClampedArray | null> {
   try {
     const { invoke } = await import('@tauri-apps/api/core');
     const raw = await invoke<ArrayBuffer | Uint8Array | number[]>('render_gpu_frame', {
       width,
       height,
+      consumer,
     });
     const expectedLen = width * height * 4;
     if (raw instanceof ArrayBuffer) {

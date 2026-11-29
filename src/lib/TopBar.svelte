@@ -484,7 +484,10 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     }
   }
 
-  /** Live GPU FPS & frame-budget utilization polled from `gpu_render_status`. */
+  /** Delivered frames per second (the stage output's while it is live,
+   *  otherwise the preview's) and GPU frame-budget use, polled from
+   *  `gpu_render_status`. FPS used to be `1000 / render ms`, a theoretical
+   *  ceiling that read 240 (its cap) with native output on. */
   let liveFps = $state<number | null>(null);
   let liveGpuPct = $state<number | null>(null);
 
@@ -492,12 +495,12 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     let active = true;
     const pollGpu = async (): Promise<void> => {
       const status = await fetchGpuRenderStatus();
-      if (!active || !status || status.state !== 'active' || status.last_frame_ms <= 0) {
+      if (!active || !status || status.state !== 'active') {
         return;
       }
+      liveFps = status.output_fps > 0 ? status.output_fps : status.preview_fps;
       const ms = status.last_frame_ms;
-      liveFps = Math.min(240, 1000 / ms);
-      liveGpuPct = Math.min(100, Math.max(1, Math.round((ms / 16.6667) * 100)));
+      liveGpuPct = ms > 0 ? Math.min(100, Math.max(1, Math.round((ms / 16.6667) * 100))) : null;
     };
     void pollGpu();
     const timer = window.setInterval(() => void pollGpu(), 1000);
@@ -507,7 +510,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     };
   });
 
-  const fpsDisplay = $derived(liveFps !== null ? liveFps.toFixed(1) : '—');
+  const fpsDisplay = $derived(liveFps !== null ? liveFps.toFixed(0) : '—');
   const gpuDisplay = $derived(liveGpuPct !== null ? `${liveGpuPct}%` : '—');
   const isWelcomeRoute = $derived(routeStore.current === 'welcome');
   const canToggleStageDock = $derived(stageDockStore.isEligibleRoute(routeStore.current));
@@ -838,11 +841,11 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       <span
         class="top-bar__metric"
         title={liveFps !== null
-          ? 'Live GPU frames per second (from cached wgpu pipeline)'
+          ? 'Frames delivered per second: the stage output while it is live, otherwise the preview'
           : 'Frames per second (no live render loop)'}
       >
         <span class="top-bar__metric-unit">fps</span>
-        <span class="top-bar__metric-value">{fpsDisplay}</span>
+        <span class="top-bar__metric-value" data-testid="top-bar-fps-value">{fpsDisplay}</span>
       </span>
       <span
         class="top-bar__metric"

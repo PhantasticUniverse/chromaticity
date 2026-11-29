@@ -97,6 +97,45 @@ impl FramePacing {
     }
 }
 
+/// Frames delivered per second: the number of [`RateMeter::record`] calls
+/// in the last second. Feeds the top bar's FPS readout, which used to
+/// show `1000 / render ms` (a theoretical ceiling, capped at 240).
+#[derive(Debug, Default)]
+pub struct RateMeter {
+    times: std::collections::VecDeque<Instant>,
+}
+
+impl RateMeter {
+    const WINDOW: Duration = Duration::from_secs(1);
+    /// More than any real display rate; bounds memory.
+    const MAX_EVENTS: usize = 1000;
+
+    /// Count one delivered frame at `now`.
+    pub fn record(&mut self, now: Instant) {
+        self.times.push_back(now);
+        if self.times.len() > Self::MAX_EVENTS {
+            self.times.pop_front();
+        }
+        self.expire(now);
+    }
+
+    /// Frames in the second up to `now` (0 once frames stop arriving).
+    pub fn per_second(&mut self, now: Instant) -> f32 {
+        self.expire(now);
+        self.times.len() as f32
+    }
+
+    fn expire(&mut self, now: Instant) {
+        while self
+            .times
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) > Self::WINDOW)
+        {
+            self.times.pop_front();
+        }
+    }
+}
+
 /// How often the summaries are logged.
 pub const REPORT_EVERY: Duration = Duration::from_secs(5);
 
@@ -159,6 +198,24 @@ pub fn record_preview_frame(started: Instant, size: (u32, u32)) {
 #[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_meter_counts_the_last_second_and_falls_to_zero() {
+        let t0 = Instant::now();
+        let mut m = RateMeter::default();
+        for i in 0..120u64 {
+            m.record(t0 + Duration::from_micros(i * 8_333));
+        }
+        let at = t0 + Duration::from_micros(119 * 8_333);
+        assert!((m.per_second(at) - 120.0).abs() < 1.5);
+        // 60 more at half the rate: the window now holds only those.
+        for i in 1..=60u64 {
+            m.record(at + Duration::from_micros(i * 16_667));
+        }
+        let later = at + Duration::from_micros(60 * 16_667);
+        assert!((m.per_second(later) - 60.0).abs() < 1.5);
+        assert_eq!(m.per_second(later + Duration::from_secs(2)), 0.0);
+    }
 
     #[test]
     fn percentiles_use_nearest_rank() {

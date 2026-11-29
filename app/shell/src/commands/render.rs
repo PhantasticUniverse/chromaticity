@@ -62,6 +62,7 @@ pub fn render_gpu_frame(
     app_state: State<'_, AppState>,
     width: u32,
     height: u32,
+    consumer: Option<String>,
 ) -> Result<tauri::ipc::Response, String> {
     let started = std::time::Instant::now();
     let inputs = gather_frame_inputs(&app_state);
@@ -88,6 +89,17 @@ pub fn render_gpu_frame(
     };
     app_state.record_gpu_frame_cost(width, height, last_frame_ms);
     crate::frame_stats::record_preview_frame(started, (width, height));
+    // The canvas-path stage output window identifies itself; everything
+    // else is the in-app preview.
+    let meter = if consumer.as_deref() == Some("output") {
+        &app_state.output_rate
+    } else {
+        &app_state.preview_rate
+    };
+    match meter.lock() {
+        Ok(mut m) => m.record(std::time::Instant::now()),
+        Err(p) => p.into_inner().record(std::time::Instant::now()),
+    }
     Ok(tauri::ipc::Response::new(bytes))
 }
 
@@ -341,11 +353,21 @@ pub fn get_bpm_override(app_state: State<'_, AppState>) -> Result<BpmOverrideSta
 /// frames rendered, last frame time in ms, and error if any).
 #[tauri::command]
 pub fn gpu_render_status(app_state: State<'_, AppState>) -> Result<GpuRenderStatus, String> {
-    let gpu = match app_state.gpu_renderer.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
+    let mut status = {
+        let gpu = match app_state.gpu_renderer.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        gpu.status()
     };
-    Ok(gpu.status())
+    let now = std::time::Instant::now();
+    let rate = |m: &std::sync::Mutex<crate::frame_stats::RateMeter>| match m.lock() {
+        Ok(mut g) => g.per_second(now),
+        Err(p) => p.into_inner().per_second(now),
+    };
+    status.preview_fps = rate(&app_state.preview_rate);
+    status.output_fps = rate(&app_state.output_rate);
+    Ok(status)
 }
 
 /// Compile and arm an in-memory GLSL 4.50 fragment shader from the Author

@@ -224,6 +224,49 @@ describe('TopBar shell component', () => {
     }
   });
 
+  it('shows delivered frames per second, the stage output while it is live', async () => {
+    const status = {
+      state: 'active',
+      scene_id: 'x',
+      frames_rendered: 10,
+      last_frame_ms: 0,
+      error: null,
+      preview_fps: 60,
+      output_fps: 120,
+    };
+    invokeMock.mockImplementation((cmd: string) =>
+      cmd === 'gpu_render_status'
+        ? Promise.resolve(status)
+        : Promise.reject(new Error('no Tauri context in test')),
+    );
+    const { container } = render(TopBar);
+    const fps = () => container.querySelector('[data-testid="top-bar-fps-value"]')?.textContent;
+    await vi.waitFor(() => expect(fps()).toBe('120'));
+    // No GPU-waited frame time (native output only): GPU load is unknown.
+    expect(container.querySelector('[data-testid="top-bar-gpu-value"]')?.textContent).toBe('—');
+  });
+
+  it('falls back to the preview rate when no stage output is live', async () => {
+    invokeMock.mockImplementation((cmd: string) =>
+      cmd === 'gpu_render_status'
+        ? Promise.resolve({
+            state: 'active',
+            scene_id: 'x',
+            frames_rendered: 10,
+            last_frame_ms: 8.3,
+            error: null,
+            preview_fps: 59.6,
+            output_fps: 0,
+          })
+        : Promise.reject(new Error('no Tauri context in test')),
+    );
+    const { container } = render(TopBar);
+    await vi.waitFor(() =>
+      expect(container.querySelector('[data-testid="top-bar-fps-value"]')?.textContent).toBe('60'),
+    );
+    expect(container.querySelector('[data-testid="top-bar-gpu-value"]')?.textContent).toBe('50%');
+  });
+
   // Wave 2.1 Lane B.1 — STANDARD / CONSOLE variant toggle. Renders only
   // on the Perform route; the active button reflects
   // `performVariantStore.current`.
