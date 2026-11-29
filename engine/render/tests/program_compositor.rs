@@ -456,3 +456,43 @@ fn float_sources_draw_like_8_bit_sources() {
     let d = diff(&frames[0], &frames[1]);
     assert!(d.max <= 1, "float vs 8-bit max difference {}", d.max);
 }
+
+/// A layer with zero scale or zero opacity draws nothing (Canvas2D treats
+/// a zero scale as a degenerate transform), leaving the frame untouched.
+#[test]
+fn zero_scale_and_zero_opacity_layers_draw_nothing() {
+    let Ok(renderer) = MultipassRenderer::new() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let (size, rgba) = read_png(&fixtures().join("sources/grad.png"));
+    let tex = upload(&renderer, size, &rgba);
+    let mut compositor = ProgramCompositor::new(&renderer);
+    let empty = read_texture_rgba8(
+        &renderer,
+        compositor.composite(&renderer, (64, 36), &[]).unwrap(),
+    )
+    .unwrap();
+    for spec in [
+        MixLayerSpec {
+            scale: [0.0, 1.0],
+            ..MixLayerSpec::default()
+        },
+        MixLayerSpec {
+            scale: [1.0, 0.0],
+            ..MixLayerSpec::default()
+        },
+        MixLayerSpec {
+            opacity: 0.0,
+            ..MixLayerSpec::default()
+        },
+    ] {
+        let layer = ProgramLayer {
+            source: &tex,
+            params: spec.params(0.0),
+        };
+        let out = compositor.composite(&renderer, (64, 36), &[layer]).unwrap();
+        let frame = read_texture_rgba8(&renderer, out).unwrap();
+        assert_eq!(frame, empty, "{spec:?} drew something");
+    }
+}

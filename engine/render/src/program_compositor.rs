@@ -176,6 +176,15 @@ pub struct ProgramLayerParams {
     pub grade: Option<ColorGrade>,
 }
 
+impl ProgramLayerParams {
+    /// Whether the layer can put anything on screen: Canvas2D draws
+    /// nothing for a zero scale (a degenerate transform) or zero opacity.
+    #[must_use]
+    pub fn draws(&self) -> bool {
+        self.opacity > 0.0 && self.scale[0].abs() > 1e-6 && self.scale[1].abs() > 1e-6
+    }
+}
+
 impl Default for ProgramLayerParams {
     fn default() -> Self {
         Self {
@@ -647,6 +656,9 @@ impl ProgramCompositor {
         }));
         let mut current = 0_usize;
         for (i, layer) in layers.iter().enumerate() {
+            if !layer.params.draws() {
+                continue;
+            }
             let source_view = layer
                 .source
                 .create_view(&wgpu::TextureViewDescriptor::default());

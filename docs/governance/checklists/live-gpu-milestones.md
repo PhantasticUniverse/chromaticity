@@ -623,7 +623,11 @@ What changes in the design:
   8-bit twin. Reversing the rotation, swapping scale / rotate order, or
   swapping overlay / hard-light each fails the test; removing the 8-bit
   filter steps alone does not (1–3 levels, inside the tolerance). Frames
-  checked side by side by eye.
+  checked side by side by eye. Layers with zero scale or zero opacity
+  draw nothing (a test that failed before the fix). `run.sh` regenerates
+  every fixture byte for byte. After the `programCanvas.ts` refactor, Mix
+  in the release app still composites (native output 104 new Mix frames
+  in 5 s; a 6 s smoke recording has 179 frames showing the Mix layer).
 - Findings:
   - WKWebView's Canvas2D has no `ctx.filter` (`present: false` in a bare
     WKWebView on macOS 26.5.2, the same system WebKit the app uses; not
@@ -643,6 +647,13 @@ What changes in the design:
   keys video at most 640 wide); the grade is drawn (see above).
 - Not done here: wiring into the shell (4c-2), text, quad mirror, stylize
   filters. Vulkan / DX12 not run (Metal only).
+- Before 4c-2: what library scenes write to alpha (the compositor treats
+  sources as straight alpha, so a scene leaving alpha at 0 would vanish;
+  scene layers probably need an opaque flag); the source-format contract
+  (an sRGB-format texture would be linearised by `textureLoad`); an
+  ignored cost test at 1280x720 with a keyed 1080p layer and a heavily
+  minified 4K layer (up to 16x16 bilinear taps); audio-link hue has no
+  golden and keying was not mutation-checked.
 
 Deferred, recorded here: simultaneous mic + system capture (one source
 today); a separate Media bus (the macOS tap already captures the app's
