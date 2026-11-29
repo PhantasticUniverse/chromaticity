@@ -521,12 +521,74 @@ Not in the first slices: stylize blur / bloom / vignette / aberration /
 scanlines, audio-link glow / hue / blur / RGB split, the quad mirror.
 Listed as gaps until done; not claimed as a match.
 
+### 4c prior art (2026-11-29 survey; design ideas only, no code copied)
+
+- **OBS Studio** (GPL-2.0; read for ideas only): one native graphics
+  thread (`obs_graphics_thread` in `libobs/obs-video.c`) ticks sources,
+  composites the program and feeds outputs on an absolute-deadline
+  clock; the preview window only redraws the finished program texture,
+  so hiding the UI cannot stop output. Sources write GPU textures: camera
+  (AVFoundation) and screen (ScreenCaptureKit) rebind an IOSurface each
+  tick, media decodes with FFmpeg (VideoToolbox, then a CPU copy), text
+  rasterises with FreeType. Async sources hold their last frame when
+  nothing new arrives and go blank only on an explicit stop. Web content
+  is CEF off-screen rendering, which has no OS window to throttle.
+  Compositing is in linear light by default (blend modes Normal,
+  Additive, Subtract, Screen, Multiply, Lighten, Darken).
+- **VJ apps** (Resolume, VDMX, TouchDesigner, MadMapper, Millumin,
+  Synesthesia): a GPU render engine at a fixed composition size and rate,
+  separate from the UI. HAP / DXV (GPU-decoded BC textures) recommended
+  for many layers and instant triggering; H.264 is CPU-heavy to decode
+  and seek. Live inputs are the newest frame each tick (60–120 ms capture
+  latency documented by Resolume). 8 / 16-bit compositing options are
+  common, with the 16-bit cost stated. Resolume ships no web source;
+  TouchDesigner and vMix render web pages in separate CEF processes. No
+  vendor documents stall behaviour or output while the UI is hidden; old
+  Resolume forum threads report background stalls on macOS (App Nap).
+- **Rust building blocks** (licences checked on crates.io): webcam via
+  `nokhwa` 0.10 (already in `integrations/camera-adapter`; CPU frames, no
+  unsafe in our code); screen via `screencapturekit` 12 (MIT / Apache,
+  IOSurface frames); video files via the ffmpeg subprocess to a rawvideo
+  pipe (`-hwaccel videotoolbox`; ffmpeg also decodes HAP), with
+  `ffmpeg-next` rejected (WTFPL, links libav in-process); text via
+  `cosmic-text` (glyphon needs wgpu 28+, we pin 26). Zero-copy IOSurface
+  import (`create_texture_from_hal`, `texture_from_raw`) is `unsafe` in
+  our code, so it belongs in a crate with a module-level exemption like
+  the Syphon adapter, under its own ADR. A hidden WKWebView cannot be
+  kept rendering by supported means (tauri-apps/tauri issue 5250 is
+  still open; the private occlusion switch is not App-Store-safe).
+
+What changes in the design:
+
+- **Everything Mix shows gets a native source,** so 4c can end the pause
+  for every layer kind, not just scenes: webcam (nokhwa), screen
+  (ScreenCaptureKit), video files and YouTube streams (ffmpeg rawvideo),
+  images, text (cosmic-text). The five procedural shader stand-ins are
+  replaced by original `.chroma` library scenes. Webview-sourced layer
+  frames remain only as a bridge while a kind's native source is missing.
+- **One program thread with its own clock** (absolute deadlines, missed
+  ticks counted), ticking sources, compositing, and handing the texture
+  to the native output, recorder, stream and the Mix monitor. The app
+  takes a macOS activity assertion while output is live so App Nap does
+  not slow it (to check: whether objc2-foundation's `beginActivity` is
+  safe to call).
+- **Each source is a latest-frame mailbox.** The compositor samples the
+  newest frame per tick; a stalled source holds its last frame and
+  reports a status; a stopped one goes transparent. "When Mix pauses"
+  then only matters while a webview bridge layer is in use.
+- **Colour:** 4c-1 matches today's Canvas2D blending (sRGB-encoded,
+  8-bit) so nothing shifts; a linear 16-bit float option comes later.
+- **HAP** is the recommended codec for many video layers (ffmpeg decodes
+  it now; a GPU BC upload path is a later optimisation).
+
 | Slice | Scope | Status |
 | ----- | ----- | ------ |
 | 4c-1 | Engine: cached GPU program compositor (texture layers, transform, crop, mirror, opacity, blends / keys, colour grade), tested against golden Canvas2D frames. | Open |
-| 4c-2 | Shell: Mix sends its layer spec and per-layer frames; library scene layers render in Rust; the native output draws the program texture. | Open |
+| 4c-2 | Shell: program thread and clock; Mix sends its layer spec; library scene layers render in Rust; other kinds bridge as webview layer frames; the native output draws the program texture. | Open |
 | 4c-3 | Recorder and stream take the Rust program; the Mix program monitor shows it. | Open |
-| 4c-4 | Text and images rendered natively; native video decode; stylize filters. | Open |
+| 4c-4 | Native media: video files and YouTube via ffmpeg rawvideo, images, text (cosmic-text). | Open |
+| 4c-5 | Native live inputs: webcam (nokhwa), screen (ScreenCaptureKit); original scenes replace the five procedural stand-ins. | Open |
+| later | Zero-copy IOSurface import (exemption crate and ADR), HAP GPU upload, linear 16-bit compositing, stylize filters. | Open |
 
 Deferred, recorded here: simultaneous mic + system capture (one source
 today); a separate Media bus (the macOS tap already captures the app's
