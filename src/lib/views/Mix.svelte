@@ -73,8 +73,16 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   };
 
   const TWITCH_BITRATE_OPTIONS: ReadonlyArray<number> = [3500, 4500, 6000];
+  /** Streams the BroadcastMixer output (the live input with the Mix faders),
+   *  fed in sync with the video; value matches `PROGRAM_MIX_AUDIO` in
+   *  `app/shell/src/commands/stream.rs`. */
+  const PROGRAM_MIX_AUDIO_OPTION: StreamAudioDeviceDto = {
+    value: 'program-mix',
+    label: 'Program Mix (Chromaticity audio)',
+  };
   const FALLBACK_TWITCH_AUDIO_DEVICE_OPTIONS: ReadonlyArray<StreamAudioDeviceDto> = [
     { value: '', label: 'Silent (Visuals Only)' },
+    PROGRAM_MIX_AUDIO_OPTION,
     { value: ':0', label: 'Live System / Mic (:0)' },
     { value: ':1', label: 'Live Audio (:1)' },
   ];
@@ -777,7 +785,11 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     void (async () => {
       const devices = await listStreamAudioDevices();
       if (!disposed && devices.length > 0) {
-        twitchAudioDeviceOptions = [{ value: '', label: 'Silent (Visuals Only)' }, ...devices];
+        twitchAudioDeviceOptions = [
+          { value: '', label: 'Silent (Visuals Only)' },
+          PROGRAM_MIX_AUDIO_OPTION,
+          ...devices,
+        ];
         if (twitchAudioDevice === null && devices[0]) {
           twitchAudioDevice = devices[0].value;
         }

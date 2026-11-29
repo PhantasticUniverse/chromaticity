@@ -412,7 +412,7 @@ fn pipeline_offsets() -> Vec<f64> {
         std::thread::sleep(Duration::from_millis(1));
     }
     eprintln!("   sink: {:?}", encoder.audio_stats());
-    encoder.finish(&audio, Duration::from_secs(10)).unwrap();
+    encoder.finish(Duration::from_secs(10)).unwrap();
 
     let video = detect(
         &ffmpeg,
@@ -546,7 +546,7 @@ fn av_sync_harness_continuous_tone_has_no_gaps() {
         std::thread::sleep(Duration::from_millis(1));
     }
     eprintln!("   sink: {:?}", encoder.audio_stats());
-    encoder.finish(&audio, Duration::from_secs(10)).unwrap();
+    encoder.finish(Duration::from_secs(10)).unwrap();
     let runs = silent_runs(&ffmpeg, &out);
     eprintln!("   near-zero runs: {runs:?}");
     // The start (priming, AAC priming) and the last few ms (end-of-stream
@@ -659,4 +659,83 @@ fn av_sync_harness_replay_save() {
     for ms in offsets {
         assert!(ms.abs() <= 1000.0 / f64::from(FPS) + 0.5, "{ms:.1} ms");
     }
+}
+
+/// The program-mix stream's exact ffmpeg arguments, written to a local FLV
+/// file instead of an ingest: continuous tone and black frames through the
+/// broadcast clock and `PacedEncoder`. Checks the codecs, the 44.1 kHz
+/// AAC, matching durations and no gaps. Never touches a live ingest.
+#[test]
+#[ignore = "manual check of the program-mix stream output; needs ffmpeg; real time"]
+fn av_sync_harness_stream_program_mix_to_file() {
+    use crate::broadcast_audio::{BLOCK_FRAMES, BroadcastAudio};
+    use crate::commands::stream::program_mix_output_args;
+    use crate::paced_encoder::PacedEncoder;
+    use chromaticity_audio::mixer::BroadcastMixer;
+    use std::sync::Mutex;
+
+    let ffmpeg = resolve_ffmpeg_binary().expect("ffmpeg");
+    let black = still_jpeg(&ffmpeg, "black");
+    let out = out_dir().join("stream.flv");
+    let _ = std::fs::remove_file(&out);
+    let audio = BroadcastAudio::new();
+    let mixer = Mutex::new(BroadcastMixer::new(48_000));
+    let encoder = PacedEncoder::start(
+        &ffmpeg,
+        30,
+        &["-hide_banner".into(), "-loglevel".into(), "error".into()],
+        &program_mix_output_args(&out.display().to_string(), 3000, 640, 360, 30),
+        &audio,
+        black,
+    )
+    .unwrap();
+    let start = Instant::now();
+    let mut input = vec![0.0_f32; BLOCK_FRAMES * 2];
+    let mut output = vec![0.0_f32; BLOCK_FRAMES * 2];
+    let mut block: u64 = 0;
+    while start.elapsed() < Duration::from_secs(5) {
+        if start.elapsed() >= Duration::from_millis(10 * block) {
+            let n0 = block * BLOCK_FRAMES as u64;
+            let samples: Vec<f32> = (0..BLOCK_FRAMES as u64)
+                .flat_map(|i| {
+                    let t = (n0 + i) as f64 / 48_000.0;
+                    let v = (0.3 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()) as f32;
+                    [v, v]
+                })
+                .collect();
+            audio.tap.push(RATE, 2, &samples);
+            audio.step(&mixer, &mut input, &mut output);
+            block += 1;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    encoder.finish(Duration::from_secs(10)).unwrap();
+    let streams = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_name,sample_rate,width,height,duration",
+            "-of",
+            "compact",
+        ])
+        .arg(&out)
+        .output()
+        .unwrap();
+    let streams = String::from_utf8_lossy(&streams.stdout).into_owned();
+    eprintln!(
+        "== stream: {}\n   {}",
+        out.display(),
+        streams.trim().replace('\n', " ; ")
+    );
+    assert!(streams.contains("codec_name=h264") && streams.contains("width=640"));
+    assert!(streams.contains("codec_name=aac") && streams.contains("sample_rate=44100"));
+    let runs = silent_runs(&ffmpeg, &out);
+    eprintln!("   near-zero runs: {runs:?}");
+    let end = probe_duration(&out);
+    let gaps: Vec<_> = runs
+        .iter()
+        .filter(|(t, n)| *t > 0.1 && t + *n as f64 / 48_000.0 < end - 0.005)
+        .collect();
+    assert!(gaps.is_empty(), "gaps after the start: {gaps:?}");
 }

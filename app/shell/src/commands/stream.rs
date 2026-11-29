@@ -266,6 +266,95 @@ pub fn validate_audio_device(raw: &str) -> Result<Option<String>, String> {
     }
 }
 
+/// `audio_device` value that streams the program mix (the BroadcastMixer
+/// output: the live input on its bus, with the Mix faders) instead of an
+/// `avfoundation` device or silence (milestone 3e). Video and audio are
+/// then fed by [`crate::paced_encoder::PacedEncoder`] from one clock.
+pub const PROGRAM_MIX_AUDIO: &str = "program-mix";
+
+/// Whether `audio_device` selects [`PROGRAM_MIX_AUDIO`].
+#[must_use]
+pub fn is_program_mix_audio(audio_device: Option<&str>) -> bool {
+    audio_device.map(str::trim) == Some(PROGRAM_MIX_AUDIO)
+}
+
+/// H.264 encoder arguments shared by every stream path: VideoToolbox on
+/// macOS, libx264 (veryfast, zerolatency) elsewhere, CBR-ish at
+/// `bitrate_kbps` with a two-second GOP.
+fn video_codec_args(bitrate_kbps: u32, fps: u32) -> Vec<String> {
+    let bitrate = format!("{bitrate_kbps}k");
+    let bufsize = format!("{}k", bitrate_kbps.saturating_mul(2));
+    let gop = fps.saturating_mul(2).to_string();
+    let mut args: Vec<String> = Vec::new();
+    if cfg!(target_os = "macos") {
+        args.extend(["-c:v".into(), "h264_videotoolbox".into()]);
+    } else {
+        args.extend([
+            "-c:v".into(),
+            "libx264".into(),
+            "-preset".into(),
+            "veryfast".into(),
+            "-tune".into(),
+            "zerolatency".into(),
+        ]);
+    }
+    args.extend([
+        "-b:v".into(),
+        bitrate.clone(),
+        "-maxrate".into(),
+        bitrate,
+        "-bufsize".into(),
+        bufsize,
+        "-g".into(),
+        gop,
+        "-pix_fmt".into(),
+        "yuv420p".into(),
+    ]);
+    if cfg!(target_os = "macos") {
+        args.extend(["-realtime".into(), "true".into()]);
+    }
+    args
+}
+
+/// Codec and output arguments for a program-mix stream to `destination`
+/// (FLV): scale / pad to `width`×`height`, the shared H.264 settings, AAC
+/// 160k at 44.1 kHz stereo (resampled by ffmpeg from the 48 kHz mix). The
+/// inputs come from [`crate::paced_encoder::input_args`].
+#[must_use]
+pub fn program_mix_output_args(
+    destination: &str,
+    bitrate_kbps: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> Vec<String> {
+    let mut args = vec![
+        "-vf".to_owned(),
+        format!(
+            "scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
+        ),
+    ];
+    args.extend(video_codec_args(bitrate_kbps, fps));
+    args.extend(
+        [
+            "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2", "-f", "flv",
+        ]
+        .iter()
+        .map(|a| (*a).to_owned()),
+    );
+    args.push(destination.to_owned());
+    args
+}
+
+/// What a program-mix stream needs to start its encoder on the first frame
+/// (the paced feed needs a picture from tick 0). Holds the destination,
+/// stream key included, so it is never printed.
+struct PendingProgramMix {
+    ffmpeg: std::path::PathBuf,
+    output_args: Vec<String>,
+    fps: u32,
+}
+
 /// Builds the `ffmpeg` argument list for live Twitch RTMPS/RTMP FLV publishing.
 ///
 /// Configures MJPEG `image2pipe` video on `pipe:0`, either a validated macOS
@@ -294,9 +383,6 @@ pub fn build_twitch_ffmpeg_args(
         "scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
     );
     let fps_str = fps.to_string();
-    let gop_str = fps.saturating_mul(2).to_string();
-    let bitrate_str = format!("{bitrate_kbps}k");
-    let bufsize_str = format!("{}k", bitrate_kbps.saturating_mul(2));
 
     let mut args = vec![
         "-hide_banner".to_owned(),
@@ -357,47 +443,7 @@ pub fn build_twitch_ffmpeg_args(
         scale_filter,
     ]);
 
-    #[cfg(target_os = "macos")]
-    {
-        args.extend([
-            "-c:v".to_owned(),
-            "h264_videotoolbox".to_owned(),
-            "-b:v".to_owned(),
-            bitrate_str.clone(),
-            "-maxrate".to_owned(),
-            bitrate_str,
-            "-bufsize".to_owned(),
-            bufsize_str,
-            "-g".to_owned(),
-            gop_str,
-            "-pix_fmt".to_owned(),
-            "yuv420p".to_owned(),
-            "-realtime".to_owned(),
-            "true".to_owned(),
-        ]);
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        args.extend([
-            "-c:v".to_owned(),
-            "libx264".to_owned(),
-            "-preset".to_owned(),
-            "veryfast".to_owned(),
-            "-tune".to_owned(),
-            "zerolatency".to_owned(),
-            "-b:v".to_owned(),
-            bitrate_str.clone(),
-            "-maxrate".to_owned(),
-            bitrate_str,
-            "-bufsize".to_owned(),
-            bufsize_str,
-            "-g".to_owned(),
-            gop_str,
-            "-pix_fmt".to_owned(),
-            "yuv420p".to_owned(),
-        ]);
-    }
+    args.extend(video_codec_args(bitrate_kbps, fps));
 
     args.extend([
         "-c:a".to_owned(),
@@ -430,6 +476,8 @@ pub struct TwitchStreamProcess {
     streamer: Option<BroadcastStreamer>,
     child: Option<Child>,
     frame_tx: Option<SyncSender<Vec<u8>>>,
+    paced: Option<crate::paced_encoder::PacedEncoder>,
+    paced_pending: Option<PendingProgramMix>,
     writer_error: Arc<Mutex<Option<String>>>,
     stderr_tail: Arc<Mutex<String>>,
     protocol: StreamProtocol,
@@ -456,6 +504,10 @@ impl core::fmt::Debug for TwitchStreamProcess {
             .field("frames_pushed", &self.frames_pushed)
             .field("encoder", &self.encoder)
             .field("child_active", &self.child.is_some())
+            .field(
+                "program_mix",
+                &(self.paced.is_some() || self.paced_pending.is_some()),
+            )
             .field("last_error", &self.last_error)
             .finish()
     }
@@ -475,6 +527,8 @@ impl TwitchStreamProcess {
             streamer: None,
             child: None,
             frame_tx: None,
+            paced: None,
+            paced_pending: None,
             writer_error: Arc::new(Mutex::new(None)),
             stderr_tail: Arc::new(Mutex::new(String::new())),
             protocol: StreamProtocol::Rtmps,
@@ -504,6 +558,11 @@ impl TwitchStreamProcess {
     pub fn terminate_child(&mut self) {
         // Drop the frame channel first so the writer thread closes stdin cleanly.
         drop(self.frame_tx.take());
+        self.paced_pending = None;
+        if let Some(paced) = self.paced.take() {
+            // Closes both inputs (RTMP FCUnpublish), waits briefly, kills.
+            let _ = paced.finish(Duration::from_secs(2));
+        }
         if let Some(mut child) = self.child.take() {
             let mut exited = false;
             for _ in 0..5 {
@@ -531,6 +590,25 @@ impl TwitchStreamProcess {
 
     /// Polls the running child process (if any) and transitions state if it exited unexpectedly.
     pub fn poll_child_health(&mut self) {
+        let paced_exit = self.paced.as_mut().and_then(|p| {
+            p.exit_status()
+                .map(|status| (status, p.stderr_tail(), p.error()))
+        });
+        if let Some((status, tail, feeder_error)) = paced_exit {
+            self.paced = None;
+            let detail = feeder_error.unwrap_or(tail);
+            let raw_msg = if detail.is_empty() {
+                format!("ffmpeg exited unexpectedly with status {status}")
+            } else {
+                format!("ffmpeg exited with status {status}: {detail}")
+            };
+            let redacted = self.redact_message(&raw_msg);
+            self.last_error = Some(redacted.clone());
+            if let Some(streamer) = self.streamer.as_mut() {
+                let _ = streamer.on_transport_error(current_unix_ms(), &redacted);
+            }
+            return;
+        }
         let exited_status = match self.child.as_mut() {
             Some(child) => match child.try_wait() {
                 Ok(Some(status)) => Some(Ok(status)),
@@ -568,11 +646,12 @@ impl TwitchStreamProcess {
     #[must_use]
     pub fn status_dto(&self) -> StreamStatusDto {
         let state = self.state_name();
-        let is_live = self.child.is_some()
-            && self
-                .streamer
-                .as_ref()
-                .is_some_and(|s| matches!(s.state(), StreamState::Live { .. }));
+        let is_live =
+            (self.child.is_some() || self.paced.is_some() || self.paced_pending.is_some())
+                && self
+                    .streamer
+                    .as_ref()
+                    .is_some_and(|s| matches!(s.state(), StreamState::Live { .. }));
         StreamStatusDto {
             state: state.to_owned(),
             is_live,
@@ -696,6 +775,17 @@ pub fn start_twitch_stream_impl(
         .map_err(|err| secret.redact_in_text(&err))?;
 
     let config = build_validated_endpoint_config(&ingest_url, secret.clone(), target_bitrate)?;
+    if is_program_mix_audio(audio_device.as_deref()) {
+        return start_program_mix_stream(
+            app,
+            config,
+            &secret,
+            target_bitrate,
+            target_width,
+            target_height,
+            target_fps,
+        );
+    }
     let args = build_twitch_ffmpeg_args(
         &config.ingest_url,
         &config.stream_key,
@@ -857,6 +947,115 @@ pub fn start_twitch_stream_impl(
     Ok(proc_guard.status_dto())
 }
 
+/// [`start_twitch_stream_impl`] with the program mix as audio: the stream
+/// goes live now, and the paced encoder starts on the first pushed frame
+/// (it needs a picture for tick 0).
+fn start_program_mix_stream(
+    app: &AppState,
+    config: StreamEndpointConfig,
+    secret: &StreamSecretKey,
+    bitrate_kbps: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> Result<StreamStatusDto, String> {
+    let destination = format!(
+        "{}/{}",
+        config.ingest_url.trim().trim_end_matches('/'),
+        config.stream_key.expose_secret()
+    );
+    let output_args = program_mix_output_args(&destination, bitrate_kbps, width, height, fps);
+    let mut streamer = BroadcastStreamer::new(config.clone())
+        .map_err(|err| secret.redact_in_text(&err.to_string()))?;
+    streamer
+        .start()
+        .map_err(|err| secret.redact_in_text(&err.to_string()))?;
+    let ffmpeg = resolve_ffmpeg_binary().ok_or_else(|| {
+        "ffmpeg binary not found (checked /opt/homebrew/bin/ffmpeg, /usr/local/bin/ffmpeg, and PATH)"
+            .to_owned()
+    })?;
+    let mut proc_guard = match app.twitch_stream.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    proc_guard.stop();
+    streamer
+        .on_connected(current_unix_ms())
+        .map_err(|err| secret.redact_in_text(&err.to_string()))?;
+    proc_guard.protocol = config.protocol;
+    proc_guard.ingest_url = config.ingest_url;
+    proc_guard.bitrate_kbps = bitrate_kbps;
+    proc_guard.width = width;
+    proc_guard.height = height;
+    proc_guard.fps = fps;
+    proc_guard.frames_pushed = 0;
+    proc_guard.encoder = selected_video_encoder().to_owned();
+    proc_guard.last_error = None;
+    proc_guard.paced_pending = Some(PendingProgramMix {
+        ffmpeg,
+        output_args,
+        fps,
+    });
+    proc_guard.streamer = Some(streamer);
+    Ok(proc_guard.status_dto())
+}
+
+/// Frame push for a program-mix stream: start the paced encoder on the
+/// first frame, then only swap frames in. Every error is redacted.
+fn push_program_mix_frame(
+    app: &AppState,
+    proc_guard: &mut TwitchStreamProcess,
+    frame_bytes: &[u8],
+) -> Result<u64, String> {
+    let failure = if let Some(encoder) = proc_guard.paced.as_ref() {
+        match encoder.error() {
+            Some(err) => Some(err),
+            None => {
+                encoder.push_frame(frame_bytes.to_vec());
+                None
+            }
+        }
+    } else if let Some(pending) = proc_guard.paced_pending.take() {
+        match crate::paced_encoder::PacedEncoder::start(
+            &pending.ffmpeg,
+            pending.fps,
+            &["-hide_banner".into(), "-loglevel".into(), "error".into()],
+            &pending.output_args,
+            &app.broadcast_audio,
+            frame_bytes.to_vec(),
+        ) {
+            Ok(encoder) => {
+                proc_guard.paced = Some(encoder);
+                None
+            }
+            Err(err) => Some(err),
+        }
+    } else {
+        return Err("cannot push stream frame while stream is not live".to_owned());
+    };
+    if let Some(err) = failure {
+        let tail = proc_guard
+            .paced
+            .as_ref()
+            .map(crate::paced_encoder::PacedEncoder::stderr_tail)
+            .unwrap_or_default();
+        proc_guard.terminate_child();
+        let raw_msg = if tail.is_empty() {
+            format!("program-mix stream stopped: {err}")
+        } else {
+            format!("program-mix stream stopped: {err} ({tail})")
+        };
+        let redacted = proc_guard.redact_message(&raw_msg);
+        proc_guard.last_error = Some(redacted.clone());
+        if let Some(streamer) = proc_guard.streamer.as_mut() {
+            let _ = streamer.on_transport_error(current_unix_ms(), &redacted);
+        }
+        return Err(redacted);
+    }
+    proc_guard.frames_pushed = proc_guard.frames_pushed.saturating_add(1);
+    Ok(proc_guard.frames_pushed)
+}
+
 /// Inner implementation for [`stop_twitch_stream`].
 pub fn stop_twitch_stream_impl(app: &AppState) -> Result<StreamStatusDto, String> {
     let mut proc_guard = match app.twitch_stream.lock() {
@@ -897,6 +1096,10 @@ pub fn push_stream_frame_impl(app: &AppState, frame_bytes: &[u8]) -> Result<u64,
             "JPEG frame exceeds maximum size of {MAX_JPEG_FRAME_BYTES} bytes (got {})",
             frame_bytes.len()
         ));
+    }
+
+    if proc_guard.paced.is_some() || proc_guard.paced_pending.is_some() {
+        return push_program_mix_frame(app, &mut proc_guard, frame_bytes);
     }
 
     let send_result = match proc_guard.frame_tx.as_ref() {
@@ -1145,6 +1348,28 @@ mod tests {
         let frame_bytes = vec![0xFF_u8, 0xD8, 0xFF, 0xD9];
         let push_err = push_stream_frame_impl(&app, &frame_bytes).unwrap_err();
         assert!(push_err.contains("not live"));
+    }
+
+    #[test]
+    fn program_mix_is_its_own_choice_and_builds_flv_output_args() {
+        assert!(is_program_mix_audio(Some(" program-mix ")));
+        assert!(!is_program_mix_audio(Some(":0")));
+        assert!(!is_program_mix_audio(None));
+        let args = program_mix_output_args("rtmp://x/app/KEY", 6000, 1280, 720, 30);
+        assert_eq!(args.last().map(String::as_str), Some("rtmp://x/app/KEY"));
+        let has = |pair: [&str; 2]| args.windows(2).any(|w| w == pair);
+        assert!(has(["-f", "flv"]));
+        assert!(has(["-c:a", "aac"]));
+        assert!(has(["-ar", "44100"]));
+        assert!(has(["-g", "60"]));
+        assert!(has(["-bufsize", "12000k"]));
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains("anullsrc") || a.contains("avfoundation"))
+        );
+        // Inputs (and their -map) come from the paced encoder, not here.
+        assert!(!args.iter().any(|a| a == "-i" || a == "-map"));
     }
 
     #[test]

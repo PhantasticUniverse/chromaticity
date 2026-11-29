@@ -215,8 +215,14 @@ impl BroadcastAudio {
             };
             mixer.mix_stereo_block(&[(self.source_bus(), &*input)], output);
         }
-        for (_, sink) in self.lock_sinks().iter() {
-            sink.push(BROADCAST_RATE_HZ, 2, output);
+        {
+            let mut sinks = self.lock_sinks();
+            // A sink whose consumer is gone (dropped without
+            // `remove_sink`) is held only here: stop feeding it.
+            sinks.retain(|(_, sink)| sink.is_shared());
+            for (_, sink) in sinks.iter() {
+                sink.push(BROADCAST_RATE_HZ, 2, output);
+            }
         }
         {
             let mut replay = match self.replay.lock() {
@@ -388,6 +394,10 @@ mod tests {
         audio.step(&mixer, &mut input, &mut output);
         assert_eq!(ring_a.stats().buffered_frames, BLOCK_FRAMES);
         assert_eq!(ring_b.stats().buffered_frames, BLOCK_FRAMES * 2);
+        // Dropping the consumer's handle removes the sink on the next block.
+        drop(ring_b);
+        audio.step(&mixer, &mut input, &mut output);
+        assert!(audio.lock_sinks().is_empty());
     }
 
     #[test]

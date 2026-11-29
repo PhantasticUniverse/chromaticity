@@ -256,6 +256,22 @@ impl PacedEncoder {
         })
     }
 
+    /// ffmpeg's exit status if it has already exited (it should only exit
+    /// after [`Self::finish`]; an early exit is a failure, see
+    /// [`Self::stderr_tail`]).
+    pub fn exit_status(&mut self) -> Option<std::process::ExitStatus> {
+        self.child.try_wait().ok().flatten()
+    }
+
+    /// The last few KiB of ffmpeg's stderr. May contain the output
+    /// destination verbatim; callers holding secrets must redact it.
+    #[must_use]
+    pub fn stderr_tail(&self) -> String {
+        String::from_utf8_lossy(&lock(&self.stderr_tail))
+            .trim()
+            .to_owned()
+    }
+
     /// Replace the picture written from the next tick on.
     pub fn push_frame(&self, jpeg: Vec<u8>) {
         *lock(&self.latest) = Arc::new(jpeg);
@@ -288,14 +304,13 @@ impl PacedEncoder {
     ///
     /// Returns ffmpeg's stderr tail (or the feeder's error) when ffmpeg
     /// exits unsuccessfully or has to be killed.
-    pub fn finish(mut self, audio: &BroadcastAudio, timeout: Duration) -> Result<u64, String> {
+    pub fn finish(mut self, timeout: Duration) -> Result<u64, String> {
         // The feeder ends its loop, which closes stdin and the audio queue;
         // the audio writer drains what is queued and closes the socket;
         // ffmpeg then finalises the file and exits. If it has not by the
         // deadline it is killed first, which also unblocks any thread
         // stuck in a write, and only then are the threads joined.
         self.stop.store(true, Ordering::Release);
-        audio.remove_sink(self.sink_id);
         let deadline = Instant::now() + timeout;
         let status = loop {
             match self.child.try_wait() {
@@ -340,6 +355,19 @@ impl PacedEncoder {
                 "ffmpeg did not finish within {timeout:?} and was stopped: {}",
                 feeder.unwrap_or(tail)
             )),
+        }
+    }
+}
+
+impl Drop for PacedEncoder {
+    /// An encoder dropped without [`PacedEncoder::finish`] (an app exit, a
+    /// replaced stream) must not leave ffmpeg running: stop the feeder and
+    /// kill the child. Its threads end once their pipes break.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
     }
 }

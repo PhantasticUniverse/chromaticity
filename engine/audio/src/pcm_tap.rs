@@ -178,6 +178,13 @@ impl PcmTap {
         drop_frames
     }
 
+    /// Whether another handle to this tap exists besides `self` (a sink
+    /// whose consumer has gone is held only by its producer).
+    #[must_use]
+    pub fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.inner) > 1
+    }
+
     /// Drop everything buffered (counters are kept).
     pub fn clear(&self) {
         let mut inner = self.lock();

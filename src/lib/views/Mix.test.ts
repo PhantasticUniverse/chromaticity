@@ -118,6 +118,15 @@ describe('Mix view', () => {
     expect(within(audioMixer).getByText('Alerts')).toBeInTheDocument();
   });
 
+  it('offers the program mix as a stream audio source without selecting it by default', async () => {
+    const { getByTestId } = render(Mix);
+    await fireEvent.click(getByTestId('mix-twitch-toggle'));
+    const select = getByTestId('mix-twitch-audio') as HTMLSelectElement;
+    const values = Array.from(select.options).map((o) => o.value);
+    expect(values).toContain('program-mix');
+    expect(select.value).not.toBe('program-mix');
+  });
+
   it('adds a Syphon / Synesthesia layer from the + Add Source menu and selects it', async () => {
     const { getByLabelText, getByRole } = render(Mix);
 

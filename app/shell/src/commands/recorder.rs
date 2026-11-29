@@ -517,14 +517,12 @@ pub fn stop_recording_impl(app: &AppState) -> Result<RecorderStatusDto, String> 
     if let Some(mut active_file) = file_guard.take() {
         if let Some(encoder) = active_file.encoder.take() {
             // Closing both inputs lets ffmpeg flush its final fragment.
-            encoder
-                .finish(&app.broadcast_audio, RECORDING_FINISH_TIMEOUT)
-                .map_err(|err| {
-                    format!(
-                        "recording {} may be incomplete: {err}",
-                        active_file.path.display()
-                    )
-                })?;
+            encoder.finish(RECORDING_FINISH_TIMEOUT).map_err(|err| {
+                format!(
+                    "recording {} may be incomplete: {err}",
+                    active_file.path.display()
+                )
+            })?;
         } else if let Some(mut file) = active_file.file.take() {
             let has_final = final_fragment
                 .as_ref()
