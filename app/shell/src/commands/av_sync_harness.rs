@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: LicenseRef-Chromaticity-Proprietary
+// SPDX-FileCopyrightText: 2026 Chromaticity
+
+//! A/V sync harness for milestone 3 (slice 3a). Test-only.
+//!
+//! Feeds a synthetic source through ffmpeg the way the recorder would:
+//! MJPEG frames on stdin and raw `f32le` 48 kHz stereo on a localhost TCP
+//! socket (std-only, works on every platform). Every second a white frame
+//! and a 1 kHz tone burst start at the same source instant; the output
+//! file is then analysed with `blackdetect` / `silencedetect` and the
+//! audio-minus-video onset offset is reported per event.
+//!
+//! Two timestamp designs are measured:
+//! - **paced**: one feeder writes exactly one frame and 1600 samples per
+//!   1/30 s tick; video is `-framerate 30`, audio sample-counted. Written
+//!   as fast as ffmpeg accepts (the design is clock-independent).
+//! - **wallclock**: today's recorder video input
+//!   (`-use_wallclock_as_timestamps 1`, `-fps_mode vfr`) with
+//!   sample-counted audio, fed in real time.
+//!
+//! Run with `cargo test -p chromaticity-app --lib av_sync_harness --
+//! --ignored --nocapture` (needs ffmpeg on the usual paths). Outputs go
+//! to `.local/av-sync/`.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use super::stream::resolve_ffmpeg_binary;
+
+const FPS: u32 = 30;
+const RATE: u32 = 48_000;
+const SAMPLES_PER_FRAME: usize = (RATE / FPS) as usize;
+const EVENTS: u32 = 6;
+/// Flash / burst length in frames (100 ms).
+const FLASH_FRAMES: u32 = 3;
+
+fn out_dir() -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/av-sync");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn still_jpeg(ffmpeg: &Path, colour: &str) -> Vec<u8> {
+    let out = Command::new(ffmpeg)
+        .args([
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color={colour}:s=320x180"),
+            "-frames:v",
+            "1",
+            "-f",
+            "mjpeg",
+            "pipe:1",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success() && out.stdout.starts_with(&[0xFF, 0xD8]));
+    out.stdout
+}
+
+fn video_encoder() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "h264_videotoolbox"
+    } else {
+        "libx264"
+    }
+}
+
+/// Audio for frame tick `k`: a 1 kHz burst during each flash, else silence.
+fn audio_tick(k: u32) -> Vec<u8> {
+    let flash = k % FPS < FLASH_FRAMES && k / FPS >= 1 && k / FPS <= EVENTS;
+    let mut bytes = Vec::with_capacity(SAMPLES_PER_FRAME * 8);
+    for i in 0..SAMPLES_PER_FRAME {
+        let n = u64::from(k) * SAMPLES_PER_FRAME as u64 + i as u64;
+        let v = if flash {
+            0.5 * (2.0 * std::f64::consts::PI * 1000.0 * n as f64 / f64::from(RATE)).sin()
+        } else {
+            0.0
+        } as f32;
+        bytes.extend_from_slice(&v.to_le_bytes());
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    bytes
+}
+
+fn is_flash(k: u32) -> bool {
+    k % FPS < FLASH_FRAMES && k / FPS >= 1 && k / FPS <= EVENTS
+}
+
+/// Run one design and return the output path.
+fn run(design: &str) -> PathBuf {
+    let ffmpeg = resolve_ffmpeg_binary().expect("ffmpeg");
+    let black = still_jpeg(&ffmpeg, "black");
+    let white = still_jpeg(&ffmpeg, "white");
+    let out = out_dir().join(format!("{design}.mp4"));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let mut args: Vec<String> = vec!["-y".into(), "-loglevel".into(), "error".into()];
+    match design {
+        "paced" => args.extend(
+            ["-f", "mjpeg", "-framerate", "30", "-i", "pipe:0"]
+                .iter()
+                .map(|s| (*s).to_owned()),
+        ),
+        "wallclock" => args.extend(
+            [
+                "-use_wallclock_as_timestamps",
+                "1",
+                "-f",
+                "mjpeg",
+                "-i",
+                "pipe:0",
+            ]
+            .iter()
+            .map(|s| (*s).to_owned()),
+        ),
+        _ => unreachable!(),
+    }
+    args.extend(
+        [
+            "-f",
+            "f32le",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-i",
+            &format!("tcp://127.0.0.1:{port}"),
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned()),
+    );
+    if design == "wallclock" {
+        args.extend(["-fps_mode".into(), "vfr".into()]);
+    }
+    args.extend(
+        [
+            "-c:v",
+            video_encoder(),
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "160k",
+            "-movflags",
+            "+frag_keyframe+empty_moov+default_base_moof",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned()),
+    );
+    args.push(out.display().to_string());
+
+    let mut child = Command::new(&ffmpeg)
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let err_thread = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s);
+        s
+    });
+    // ffmpeg opens (and probes) the video input before it connects for
+    // audio, so accept on another thread while video is already flowing.
+    let accept = std::thread::spawn(move || listener.accept().map(|(s, _)| s));
+
+    let total = FPS * (EVENTS + 2);
+    let start = Instant::now();
+    let mut pending_audio: Vec<u8> = Vec::new();
+    let mut audio = None;
+    let mut accept = Some(accept);
+    for k in 0..total {
+        if design == "wallclock" {
+            let due = start + Duration::from_secs_f64(f64::from(k) / f64::from(FPS));
+            if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                std::thread::sleep(wait);
+            }
+        }
+        stdin
+            .write_all(if is_flash(k) { &white } else { &black })
+            .unwrap();
+        pending_audio.extend(audio_tick(k));
+        if audio.is_none()
+            && accept
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished)
+        {
+            audio = Some(accept.take().unwrap().join().unwrap().unwrap());
+        }
+        if let Some(sock) = audio.as_mut() {
+            Write::write_all(sock, &pending_audio).unwrap();
+            pending_audio.clear();
+        }
+    }
+    let mut sock = match audio {
+        Some(s) => s,
+        None => accept.take().unwrap().join().unwrap().unwrap(),
+    };
+    Write::write_all(&mut sock, &pending_audio).unwrap();
+    drop(sock);
+    drop(stdin);
+    let status = child.wait().unwrap();
+    let err = err_thread.join().unwrap();
+    assert!(status.success(), "ffmpeg failed: {err}");
+    out
+}
+
+fn detect(ffmpeg: &Path, file: &Path, filter_flag: &str, filter: &str, key: &str) -> Vec<f64> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-nostats", "-i"]).arg(file);
+    if filter_flag == "-vf" {
+        cmd.args(["-an", "-vf", filter]);
+    } else {
+        cmd.args(["-vn", "-af", filter]);
+    }
+    let out = cmd.args(["-f", "null", "-"]).output().unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    log.split(key)
+        .skip(1)
+        .filter_map(|rest| {
+            rest.trim_start()
+                .split(|c: char| c.is_whitespace() || c == '|')
+                .next()
+                .and_then(|v| v.parse::<f64>().ok())
+        })
+        .collect()
+}
+
+fn probe_start_times(file: &Path) -> String {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,start_time,duration",
+            "-of",
+            "compact",
+        ])
+        .arg(file)
+        .output();
+    out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+/// Per-event audio-minus-video onset offsets in ms (the trailing black /
+/// silence run that ends at end of file is not an event).
+fn report(design: &str) -> Vec<f64> {
+    let ffmpeg = resolve_ffmpeg_binary().expect("ffmpeg");
+    let file = run(design);
+    // White starts where black ends; tone starts where silence ends.
+    let video = detect(
+        &ffmpeg,
+        &file,
+        "-vf",
+        "blackdetect=d=0.03:pix_th=0.10",
+        "black_end:",
+    );
+    let audio = detect(
+        &ffmpeg,
+        &file,
+        "-af",
+        "silencedetect=n=-40dB:d=0.03",
+        "silence_end:",
+    );
+    eprintln!("== {design}: {}", file.display());
+    eprintln!(
+        "   streams: {}",
+        probe_start_times(&file).trim().replace('\n', " ; ")
+    );
+    eprintln!("   video onsets {video:?}");
+    eprintln!("   audio onsets {audio:?}");
+    let offsets: Vec<f64> = video
+        .iter()
+        .zip(audio.iter())
+        .take(EVENTS as usize)
+        .map(|(v, a)| (a - v) * 1000.0)
+        .collect();
+    eprintln!("   audio - video (ms) {offsets:.1?}");
+    assert_eq!(offsets.len(), EVENTS as usize, "every event detected");
+    offsets
+}
+
+#[test]
+#[ignore = "manual A/V sync measurement; needs ffmpeg"]
+fn av_sync_harness_paced() {
+    // Measured 2026-11-29 (ffmpeg 9.0.2, VideoToolbox, AAC, fMP4): 0.0 ms
+    // on all six events. Detection resolution is one frame for video.
+    for ms in report("paced") {
+        assert!(ms.abs() < 1.0, "paced design out of sync by {ms:.1} ms");
+    }
+}
+
+#[test]
+#[ignore = "manual A/V sync measurement; needs ffmpeg; runs in real time"]
+fn av_sync_harness_wallclock() {
+    // Measured 2026-11-29 with a steady synthetic feed: run 1 a constant
+    // -33.3 ms; run 2 drifting -34.3 → -38.3 ms then -6.0 ms. Not stable
+    // run to run; kept for comparison only.
+    let _ = report("wallclock");
+}

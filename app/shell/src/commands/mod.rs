@@ -11,6 +11,8 @@
 
 pub mod audio;
 pub mod author;
+#[cfg(test)]
+mod av_sync_harness;
 pub mod camera;
 pub mod control;
 pub mod feedback;

@@ -185,11 +185,35 @@ audio) with A/V sync proven before stream or replay.
 
 | Slice | Scope | Status |
 | ----- | ----- | ------ |
-| 3a | Sync harness: a synthetic source (click + white frame at the same instant) through the real ffmpeg pipeline, offset measured with `silencedetect` / `blackdetect`; decides the timestamp design (ffmpeg wall-clock stamping vs app-side pacing with sample-counted audio). Also checks resampler pitch (1 kHz in / out) and gaps (`astats`). Ignored manual tests. | Open |
+| 3a | Sync harness: a synthetic source (click + white frame at the same instant) through the real ffmpeg pipeline, offset measured with `silencedetect` / `blackdetect`; decides the timestamp design (ffmpeg wall-clock stamping vs app-side pacing with sample-counted audio). Ignored manual tests. | Done — paced design chosen, see below |
 | 3b | PCM tap on the consumer side of the capture channel (pre analysis gain / gate), surviving `hot_swap_audio_input` and rate changes; 48 kHz resampler (crate licence + `cargo deny` checked); a clock-driven broadcast audio thread that pads silence on underrun, drops oldest on overrun and counts both, feeding the live source's bus; the fake 60 Hz feed removed in the same change. | Open |
 | 3c | REC with audio: mixer output into the recorder's ffmpeg; stderr captured; stop closes the audio sink and waits with a timeout then kills. | Open |
 | 3d | Replay with audio: a 15 s PCM ring aligned to the JPEG ring, muxed on save. | Open |
 | 3e | Stream: the program mix as an explicit audio choice beside the existing device / silent options (avfoundation kept until the new path is verified); video paced against the same clock. Tested against a local file output, never a live ingest. | Open |
+
+### 3a result
+
+`app/shell/src/commands/av_sync_harness.rs` (ignored tests): MJPEG on
+stdin plus raw `f32le` 48 kHz stereo on a localhost TCP socket (std-only
+on every platform), a white frame and a 1 kHz burst starting together
+once a second for six seconds, onsets found with `blackdetect` /
+`silencedetect`. ffmpeg 9.0.2, VideoToolbox, AAC, fragmented MP4:
+
+| Design | Audio − video, six events |
+| ------ | ------------------------- |
+| Paced: one JPEG + 1600 samples per 1/30 s tick, video `-framerate 30`, audio sample-counted | 0.0 ms on every event, both runs |
+| Wall clock: today's recorder video input (`-use_wallclock_as_timestamps 1`, `-fps_mode vfr`), real-time feed | run 1: −33.3 ms constant; run 2: −34.3 → −38.3 ms, then −6.0 ms |
+
+Decision: the paced design. One feeder thread owns both ffmpeg inputs and
+ticks at the output frame rate from one clock, writing the latest frame
+(sample-and-hold, as `replay_schedule` already does) and exactly one
+frame's worth of mixed audio, padding silence on underrun. The IPC
+handler only stores the latest JPEG, so it can no longer block on
+ffmpeg. Video resolution of the measurement is one frame (33 ms); both
+streams start at 0 and AAC priming shows as the same 21.35 ms on both.
+What this does not cover: capture-path latency (audio device buffer vs
+render → JPEG → IPC), which needs a real-pipeline measurement in 3c.
+Resampler pitch and gap checks move to 3b, where the resampler lands.
 
 Deferred, recorded here: simultaneous mic + system capture (one source
 today); a separate Media bus (the macOS tap already captures the app's
