@@ -1,0 +1,1436 @@
+{
+  "background": "#06070d",
+  "canvasFilter": {
+    "applied": false,
+    "present": false
+  },
+  "cases": [
+    {
+      "layers": [
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "base",
+            "kind": "media",
+            "locked": false,
+            "name": "base",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 0,
+              "scaleX": 1,
+              "scaleY": 1,
+              "x": 0,
+              "y": 0
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "grad"
+        }
+      ],
+      "name": "normal_full",
+      "png": "normal_full.png"
+    },
+    {
+      "layers": [
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "t",
+            "kind": "media",
+            "locked": false,
+            "name": "t",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 30,
+              "scaleX": 0.59999999999999998,
+              "scaleY": 0.40000000000000002,
+              "x": 10,
+              "y": -15
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "grad"
+        }
+      ],
+      "name": "transform",
+      "png": "transform.png"
+    },
+    {
+      "layers": [
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 5,
+              "left": 15,
+              "right": 20,
+              "top": 10
+            },
+            "filters": [],
+            "id": "c",
+            "kind": "media",
+            "locked": false,
+            "name": "c",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": -20,
+              "scaleX": 0.80000000000000004,
+              "scaleY": 0.80000000000000004,
+              "x": 0,
+              "y": 0
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "grad"
+        }
+      ],
+      "name": "crop_after_transform",
+      "png": "crop_after_transform.png"
+    },
+    {
+      "layers": [
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [
+              {
+                "bloom": 0,
+                "blur": 0,
+                "chromaticAberration": 0,
+                "enabled": true,
+                "kind": "stylize",
+                "mirror": "horizontal",
+                "scanlines": 0,
+                "vignette": 0
+              }
+            ],
+            "id": "m",
+            "kind": "media",
+            "locked": false,
+            "name": "m",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 0,
+              "scaleX": 1,
+              "scaleY": 1,
+              "x": 0,
+              "y": 0
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "grad"
+        }
+      ],
+      "name": "mirror_horizontal",
+      "png": "mirror_horizontal.png"
+    },
+    {
+      "layers": [
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [
+              {
+                "bloom": 0,
+                "blur": 0,
+                "chromaticAberration": 0,
+                "enabled": true,
+                "kind": "stylize",
+                "mirror": "vertical",
+                "scanlines": 0,
+                "vignette": 0
+              }
+            ],
+            "id": "m",
+            "kind": "media",
+            "locked": false,
+            "name": "m",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 0,
+              "scaleX": 1,
+              "scaleY": 1,
+              "x": 0,
+              "y": 0
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "grad"
+        }
+      ],
+      "name": "mirror_vertical",
+      "png": "mirror_vertical.png"
+    },
+    {
+      "layers": [
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "base",
+            "kind": "media",
+            "locked": false,
+            "name": "base",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 0,
+              "scaleX": 1,
+              "scaleY": 1,
+              "x": 0,
+              "y": 0
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "grad"
+        },
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "top",
+            "kind": "media",
+            "locked": false,
+            "name": "top",
+            "opacity": 0.59999999999999998,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 90,
+              "scaleX": 0.69999999999999996,
+              "scaleY": 0.80000000000000004,
+              "x": 8,
+              "y": -6
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "alpha"
+        }
+      ],
+      "name": "opacity_alpha_source",
+      "png": "opacity_alpha_source.png"
+    },
+    {
+      "layers": [
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "base",
+            "kind": "media",
+            "locked": false,
+            "name": "base",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 0,
+              "scaleX": 1,
+              "scaleY": 1,
+              "x": 0,
+              "y": 0
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "grad"
+        },
+        {
+          "layer": {
+            "blendMode": "add",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "top",
+            "kind": "media",
+            "locked": false,
+            "name": "top",
+            "opacity": 0.5,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 90,
+              "scaleX": 0.69999999999999996,
+              "scaleY": 0.80000000000000004,
+              "x": 8,
+              "y": -6
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "alpha"
+        }
+      ],
+      "name": "add_alpha",
+      "png": "add_alpha.png"
+    },
+    {
+      "layers": [
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "base",
+            "kind": "media",
+            "locked": false,
+            "name": "base",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 0,
+              "scaleX": 1,
+              "scaleY": 1,
+              "x": 0,
+              "y": 0
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "grad"
+        },
+        {
+          "layer": {
+            "blendMode": "multiply",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "top",
+            "kind": "media",
+            "locked": false,
+            "name": "top",
+            "opacity": 0.69999999999999996,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 90,
+              "scaleX": 0.69999999999999996,
+              "scaleY": 0.80000000000000004,
+              "x": 8,
+              "y": -6
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "alpha"
+        }
+      ],
+      "name": "multiply_alpha",
+      "png": "multiply_alpha.png"
+    },
+    {
+      "layers": [
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "base",
+            "kind": "media",
+            "locked": false,
+            "name": "base",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 0,
+              "scaleX": 1,
+              "scaleY": 1,
+              "x": 0,
+              "y": 0
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "grad"
+        },
+        {
+          "layer": {
+            "blendMode": "overlay",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "top",
+            "kind": "media",
+            "locked": false,
+            "name": "top",
+            "opacity": 0.5,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 90,
+              "scaleX": 0.69999999999999996,
+              "scaleY": 0.80000000000000004,
+              "x": 8,
+              "y": -6
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "luma"
+        }
+      ],
+      "name": "overlay_half",
+      "png": "overlay_half.png"
+    },
+    {
+      "layers": [
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [
+              {
+                "bloom": 0,
+                "blur": 0,
+                "chromaticAberration": 0,
+                "enabled": true,
+                "kind": "stylize",
+                "mirror": "horizontal",
+                "scanlines": 0,
+                "vignette": 0
+              }
+            ],
+            "id": "mr",
+            "kind": "media",
+            "locked": false,
+            "name": "mr",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 30,
+              "scaleX": 0.69999999999999996,
+              "scaleY": 0.5,
+              "x": -5,
+              "y": 5
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "grad"
+        }
+      ],
+      "name": "mirror_rotated",
+      "png": "mirror_rotated.png"
+    },
+    {
+      "layers": [
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "base",
+            "kind": "media",
+            "locked": false,
+            "name": "base",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 0,
+              "scaleX": 1,
+              "scaleY": 1,
+              "x": 0,
+              "y": 0
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "grad"
+        },
+        {
+          "layer": {
+            "blendMode": "screen",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "l2",
+            "kind": "media",
+            "locked": false,
+            "name": "l2",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 90,
+              "scaleX": 0.69999999999999996,
+              "scaleY": 0.80000000000000004,
+              "x": 8,
+              "y": -6
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "luma"
+        },
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "l3",
+            "kind": "media",
+            "locked": false,
+            "name": "l3",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": -15,
+              "scaleX": 0.5,
+              "scaleY": 0.59999999999999998,
+              "x": 20,
+              "y": 10
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "alpha"
+        }
+      ],
+      "name": "three_layers",
+      "png": "three_layers.png"
+    },
+    {
+      "layers": [
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "base",
+            "kind": "media",
+            "locked": false,
+            "name": "base",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 0,
+              "scaleX": 1,
+              "scaleY": 1,
+              "x": 0,
+              "y": 0
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "grad"
+        },
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "mf",
+            "kind": "media",
+            "locked": false,
+            "name": "mf",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 0,
+              "scaleX": 0.25,
+              "scaleY": 0.25,
+              "x": -25,
+              "y": 20
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "fine"
+        }
+      ],
+      "name": "minify",
+      "png": "minify.png"
+    },
+    {
+      "layers": [
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "base",
+            "kind": "media",
+            "locked": false,
+            "name": "base",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 0,
+              "scaleX": 1,
+              "scaleY": 1,
+              "x": 0,
+              "y": 0
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "grad"
+        },
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "top",
+            "kind": "media",
+            "locked": false,
+            "name": "top",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 90,
+              "scaleX": 0.69999999999999996,
+              "scaleY": 0.80000000000000004,
+              "x": 8,
+              "y": -6
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "luma"
+        }
+      ],
+      "name": "normal_over",
+      "png": "normal_over.png"
+    },
+    {
+      "layers": [
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "base",
+            "kind": "media",
+            "locked": false,
+            "name": "base",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 0,
+              "scaleX": 1,
+              "scaleY": 1,
+              "x": 0,
+              "y": 0
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "grad"
+        },
+        {
+          "layer": {
+            "blendMode": "screen",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "top",
+            "kind": "media",
+            "locked": false,
+            "name": "top",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 90,
+              "scaleX": 0.69999999999999996,
+              "scaleY": 0.80000000000000004,
+              "x": 8,
+              "y": -6
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "luma"
+        }
+      ],
+      "name": "blend_screen",
+      "png": "blend_screen.png"
+    },
+    {
+      "layers": [
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "base",
+            "kind": "media",
+            "locked": false,
+            "name": "base",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 0,
+              "scaleX": 1,
+              "scaleY": 1,
+              "x": 0,
+              "y": 0
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "grad"
+        },
+        {
+          "layer": {
+            "blendMode": "add",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "top",
+            "kind": "media",
+            "locked": false,
+            "name": "top",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 90,
+              "scaleX": 0.69999999999999996,
+              "scaleY": 0.80000000000000004,
+              "x": 8,
+              "y": -6
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "luma"
+        }
+      ],
+      "name": "blend_add",
+      "png": "blend_add.png"
+    },
+    {
+      "layers": [
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "base",
+            "kind": "media",
+            "locked": false,
+            "name": "base",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 0,
+              "scaleX": 1,
+              "scaleY": 1,
+              "x": 0,
+              "y": 0
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "grad"
+        },
+        {
+          "layer": {
+            "blendMode": "multiply",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "top",
+            "kind": "media",
+            "locked": false,
+            "name": "top",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 90,
+              "scaleX": 0.69999999999999996,
+              "scaleY": 0.80000000000000004,
+              "x": 8,
+              "y": -6
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "luma"
+        }
+      ],
+      "name": "blend_multiply",
+      "png": "blend_multiply.png"
+    },
+    {
+      "layers": [
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "base",
+            "kind": "media",
+            "locked": false,
+            "name": "base",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 0,
+              "scaleX": 1,
+              "scaleY": 1,
+              "x": 0,
+              "y": 0
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "grad"
+        },
+        {
+          "layer": {
+            "blendMode": "overlay",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "top",
+            "kind": "media",
+            "locked": false,
+            "name": "top",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 90,
+              "scaleX": 0.69999999999999996,
+              "scaleY": 0.80000000000000004,
+              "x": 8,
+              "y": -6
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "luma"
+        }
+      ],
+      "name": "blend_overlay",
+      "png": "blend_overlay.png"
+    },
+    {
+      "layers": [
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "base",
+            "kind": "media",
+            "locked": false,
+            "name": "base",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 0,
+              "scaleX": 1,
+              "scaleY": 1,
+              "x": 0,
+              "y": 0
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "grad"
+        },
+        {
+          "layer": {
+            "blendMode": "hard-light",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "top",
+            "kind": "media",
+            "locked": false,
+            "name": "top",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 90,
+              "scaleX": 0.69999999999999996,
+              "scaleY": 0.80000000000000004,
+              "x": 8,
+              "y": -6
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "luma"
+        }
+      ],
+      "name": "blend_hard-light",
+      "png": "blend_hard-light.png"
+    },
+    {
+      "layers": [
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "base",
+            "kind": "media",
+            "locked": false,
+            "name": "base",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 0,
+              "scaleX": 1,
+              "scaleY": 1,
+              "x": 0,
+              "y": 0
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "grad"
+        },
+        {
+          "layer": {
+            "blendMode": "difference",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "top",
+            "kind": "media",
+            "locked": false,
+            "name": "top",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 90,
+              "scaleX": 0.69999999999999996,
+              "scaleY": 0.80000000000000004,
+              "x": 8,
+              "y": -6
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "luma"
+        }
+      ],
+      "name": "blend_difference",
+      "png": "blend_difference.png"
+    },
+    {
+      "layers": [
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "base",
+            "kind": "media",
+            "locked": false,
+            "name": "base",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 0,
+              "scaleX": 1,
+              "scaleY": 1,
+              "x": 0,
+              "y": 0
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "grad"
+        },
+        {
+          "layer": {
+            "blendMode": "exclusion",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "top",
+            "kind": "media",
+            "locked": false,
+            "name": "top",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 90,
+              "scaleX": 0.69999999999999996,
+              "scaleY": 0.80000000000000004,
+              "x": 8,
+              "y": -6
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "luma"
+        }
+      ],
+      "name": "blend_exclusion",
+      "png": "blend_exclusion.png"
+    },
+    {
+      "layers": [
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "base",
+            "kind": "media",
+            "locked": false,
+            "name": "base",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 0,
+              "scaleX": 1,
+              "scaleY": 1,
+              "x": 0,
+              "y": 0
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "grad"
+        },
+        {
+          "layer": {
+            "blendMode": "chroma-key",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [
+              {
+                "enabled": true,
+                "keyColor": "#14c83c",
+                "kind": "chromaKey",
+                "similarity": 0.40000000000000002,
+                "smoothness": 0.29999999999999999,
+                "spill": 0.5
+              }
+            ],
+            "id": "top",
+            "kind": "media",
+            "locked": false,
+            "name": "top",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 0,
+              "scaleX": 0.90000000000000002,
+              "scaleY": 0.90000000000000002,
+              "x": 5,
+              "y": 0
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "green"
+        }
+      ],
+      "name": "chroma_key",
+      "png": "chroma_key.png"
+    },
+    {
+      "layers": [
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "base",
+            "kind": "media",
+            "locked": false,
+            "name": "base",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 0,
+              "scaleX": 1,
+              "scaleY": 1,
+              "x": 0,
+              "y": 0
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "grad"
+        },
+        {
+          "layer": {
+            "blendMode": "luma-key",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [
+              {
+                "enabled": true,
+                "feather": 0.20000000000000001,
+                "invert": false,
+                "kind": "lumaKey",
+                "threshold": 0.29999999999999999
+              }
+            ],
+            "id": "top",
+            "kind": "media",
+            "locked": false,
+            "name": "top",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 90,
+              "scaleX": 0.69999999999999996,
+              "scaleY": 0.80000000000000004,
+              "x": 8,
+              "y": -6
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "luma"
+        }
+      ],
+      "name": "luma_key",
+      "png": "luma_key.png"
+    },
+    {
+      "layers": [
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "base",
+            "kind": "media",
+            "locked": false,
+            "name": "base",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 0,
+              "scaleX": 1,
+              "scaleY": 1,
+              "x": 0,
+              "y": 0
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "grad"
+        },
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [
+              {
+                "amount": 0.80000000000000004,
+                "enabled": true,
+                "kind": "audioLink",
+                "source": "bass",
+                "target": "opacity"
+              }
+            ],
+            "id": "top",
+            "kind": "media",
+            "locked": false,
+            "name": "top",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 90,
+              "scaleX": 0.69999999999999996,
+              "scaleY": 0.80000000000000004,
+              "x": 8,
+              "y": -6
+            },
+            "visible": true
+          },
+          "pulse": 0.5,
+          "source": "luma"
+        }
+      ],
+      "name": "audio_opacity",
+      "png": "audio_opacity.png"
+    },
+    {
+      "layers": [
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [],
+            "id": "base",
+            "kind": "media",
+            "locked": false,
+            "name": "base",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 0,
+              "scaleX": 1,
+              "scaleY": 1,
+              "x": 0,
+              "y": 0
+            },
+            "visible": true
+          },
+          "pulse": 0,
+          "source": "grad"
+        },
+        {
+          "layer": {
+            "blendMode": "normal",
+            "crop": {
+              "bottom": 0,
+              "left": 0,
+              "right": 0,
+              "top": 0
+            },
+            "filters": [
+              {
+                "amount": 1,
+                "enabled": true,
+                "kind": "audioLink",
+                "source": "bass",
+                "target": "scale"
+              }
+            ],
+            "id": "top",
+            "kind": "media",
+            "locked": false,
+            "name": "top",
+            "opacity": 1,
+            "solo": false,
+            "transform": {
+              "rotationDeg": 90,
+              "scaleX": 0.69999999999999996,
+              "scaleY": 0.80000000000000004,
+              "x": 8,
+              "y": -6
+            },
+            "visible": true
+          },
+          "pulse": 1,
+          "source": "luma"
+        }
+      ],
+      "name": "audio_scale",
+      "png": "audio_scale.png"
+    }
+  ],
+  "os": "Version 26.5.2 (Build 25F84)",
+  "program": {
+    "height": 180,
+    "width": 320
+  },
+  "sources": [
+    "sources\/alpha.png",
+    "sources\/fine.png",
+    "sources\/grad.png",
+    "sources\/green.png",
+    "sources\/luma.png"
+  ],
+  "userAgent": "Mozilla\/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit\/605.1.15 (KHTML, like Gecko)"
+}
