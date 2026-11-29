@@ -458,6 +458,76 @@ Starting point (survey 2026-11-29):
   longer blocked by the Mix feed; it still needs the AO's go-ahead and a
   Windows check.
 
+### 4c design (2026-11-29, before building)
+
+Why 4c: Mix composites in the webview, and macOS stops the webview when
+its window is minimised or covered. Measured with the `CHROMA_SMOKE_VIEW`
+/ `CHROMA_SMOKE_MINIMISE_MAIN_AFTER_SECS` smoke aid and the native log's
+"from N new" count: about 20 new Mix frames a second while visible, 0
+within 1 s of minimising. Tauri's `backgroundThrottling: "disabled"`
+(WKWebView `inactiveSchedulingPolicy`, macOS 14+) does not help when the
+window is minimised: with it on and a timer-driven loop, timers fall to
+about 1 Hz and every layer's content freezes (0 changed frames). Only
+minimising was tested; a covered or fullscreen-occluded window with the
+setting on was not. In that run the visible phase also fell to 9 new
+frames in 5 s, unexplained (most likely something covered the window on
+the live desktop), so the 4c acceptance test needs a deterministic
+covered state. Conclusion: the program has to be composited outside the
+webview.
+
+Decisions:
+
+- **Every layer composites in Rust, so z-order holds.** Each layer becomes
+  a texture in one Rust program compositor, whatever its source; layers
+  are never split across two compositors.
+- **Sources.** Rust-rendered (keep moving while the webview sleeps):
+  shader layers whose scene is a library `.chroma` scene (4 of the 9 Mix
+  shader choices today; the other 5 are procedural webview stand-ins),
+  still images, text (rasterised by the webview once per change, with
+  alpha). Webview-sourced, sent per layer (opaque JPEG, keys applied in
+  Rust): webcam, screen, local video, YouTube, the procedural stand-ins.
+  These hold their last frame while the webview sleeps instead of the
+  whole program freezing. Later: native video decode (ffmpeg rawvideo)
+  for local video and YouTube streams, native camera / screen capture.
+- **All three consumers.** One program texture per tick: the native
+  output draws it directly (no JPEG); the recorder and stream take its
+  readback; the Mix program monitor shows it through a GPU frame
+  consumer. The webview JPEG program path stays only as the fallback
+  when the Rust compositor is unavailable.
+- **Capacity.** The program renders at 1280x720 (as today) once per
+  tick; scene layers render at that size (about 0.44 of the 1080p cost);
+  at most 4 scene layers, and the per-layer GPU cost is logged.
+- **GPU rewrite.** `compositor.rs` `render_layer_stack` rebuilds its
+  pipelines and uploads CPU bytes on every call and reads back. 4c adds a
+  cached, texture-in / texture-out compositor. Its parity target is the
+  Canvas2D path that ships, not `render_layer_stack` (never rendered in
+  the app): golden frames captured from `compositeStageToCanvas`. Check
+  first: blending in encoded sRGB (a `Unorm` target), rotation direction
+  and offset units, crop clipped in program space before the transform,
+  luma key drawn as `lighten`.
+- **Before 4c-2, measure:** what limits Mix to about 20 fps today (so
+  per-layer frames have a budget); chroma-key edges after JPEG 4:2:0
+  (key in the webview and send alpha, or send raw RGBA); and write down
+  which thread renders the program, how the texture reaches the native
+  loop, and that Mix scene layers get slots apart from the active scene.
+- **"When Mix pauses" under 4c:** the program keeps going with stale
+  webview layers held; the setting needs a per-layer meaning (decide in
+  4c-2).
+
+Parity with the Canvas2D compositor (`compositeStageToCanvas`): transform
+order (translate, scale, rotate), crop inset, mirror, opacity and the
+audio link's opacity / scale, the 10 blend and key modes, colour grade.
+Not in the first slices: stylize blur / bloom / vignette / aberration /
+scanlines, audio-link glow / hue / blur / RGB split, the quad mirror.
+Listed as gaps until done; not claimed as a match.
+
+| Slice | Scope | Status |
+| ----- | ----- | ------ |
+| 4c-1 | Engine: cached GPU program compositor (texture layers, transform, crop, mirror, opacity, blends / keys, colour grade), tested against golden Canvas2D frames. | Open |
+| 4c-2 | Shell: Mix sends its layer spec and per-layer frames; library scene layers render in Rust; the native output draws the program texture. | Open |
+| 4c-3 | Recorder and stream take the Rust program; the Mix program monitor shows it. | Open |
+| 4c-4 | Text and images rendered natively; native video decode; stylize filters. | Open |
+
 Deferred, recorded here: simultaneous mic + system capture (one source
 today); a separate Media bus (the macOS tap already captures the app's
 own webview audio, so it would double); Mix meters from the backend
