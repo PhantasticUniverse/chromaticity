@@ -37,6 +37,7 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -181,12 +182,7 @@ impl PacedEncoder {
                         if n == 0 {
                             break;
                         }
-                        let mut t = lock(&tail);
-                        t.extend_from_slice(&buf[..n]);
-                        let len = t.len();
-                        if len > STDERR_TAIL {
-                            t.drain(..len - STDERR_TAIL);
-                        }
+                        append_stderr(&mut lock(&tail), &buf[..n]);
                     }
                 });
         }
@@ -344,17 +340,37 @@ impl PacedEncoder {
         let tail = String::from_utf8_lossy(&lock(&self.stderr_tail))
             .trim()
             .to_owned();
-        let feeder = self.error();
+        // ffmpeg's own message is the cause; the feeder's is context.
+        let detail = match (tail.is_empty(), self.error()) {
+            (false, Some(feeder)) => format!("{tail} (feed: {feeder})"),
+            (false, None) => tail,
+            (true, Some(feeder)) => feeder,
+            (true, None) => String::new(),
+        };
         match status {
             Some(s) if s.success() => Ok(frames),
-            Some(s) => Err(format!(
-                "ffmpeg exited with {s}: {}",
-                feeder.unwrap_or(tail)
-            )),
+            Some(s) => Err(format!("ffmpeg exited with {s}: {detail}")),
             None => Err(format!(
-                "ffmpeg did not finish within {timeout:?} and was stopped: {}",
-                feeder.unwrap_or(tail)
+                "ffmpeg did not finish within {timeout:?} and was stopped: {detail}"
             )),
+        }
+    }
+}
+
+/// Append `bytes` to the stderr tail, keeping at most [`STDERR_TAIL`]
+/// bytes and never a partial first line: a cut inside a secret (a stream
+/// key in an ffmpeg error) would leave a fragment that exact-match
+/// redaction cannot find.
+fn append_stderr(tail: &mut Vec<u8>, bytes: &[u8]) {
+    tail.extend_from_slice(bytes);
+    let len = tail.len();
+    if len > STDERR_TAIL {
+        tail.drain(..len - STDERR_TAIL);
+        match tail.iter().position(|&b| b == b'\n') {
+            Some(pos) => {
+                tail.drain(..=pos);
+            }
+            None => tail.clear(),
         }
     }
 }
@@ -396,6 +412,7 @@ enum AudioListener {
 }
 
 /// Distinguishes socket directories created by one process.
+#[cfg(unix)]
 static SOCKET_DIRS: AtomicU64 = AtomicU64::new(0);
 
 impl AudioListener {
@@ -695,6 +712,29 @@ mod tests {
             "no second connection"
         );
         assert!(listener.try_accept().unwrap().is_none());
+    }
+
+    #[test]
+    fn stderr_tail_never_keeps_a_cut_line() {
+        let key = "live_SECRETKEY";
+        let mut tail = Vec::new();
+        // A line holding the key, then enough filler that the cut lands
+        // inside that line.
+        let line = format!("error opening rtmp://x/app/{key}\n");
+        append_stderr(&mut tail, line.as_bytes());
+        // 42 + 4084 bytes: the trim removes the first 30, cutting the key
+        // after "liv" and leaving "e_SECRETKEY" unless the line is dropped.
+        let filler = vec![b'.'; STDERR_TAIL - 12];
+        append_stderr(&mut tail, &filler);
+        let text = String::from_utf8(tail.clone()).unwrap();
+        assert!(
+            !text.contains("SECRET"),
+            "key fragment kept: {:?}",
+            &text[..20]
+        );
+        assert!(text.len() <= STDERR_TAIL);
+        append_stderr(&mut tail, b"\nlast line\n");
+        assert!(String::from_utf8(tail).unwrap().ends_with("last line\n"));
     }
 
     #[test]

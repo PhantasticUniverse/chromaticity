@@ -19,12 +19,16 @@
 //! is what an operator wants while dragging a rehearsal window anyway.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::Ordering;
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
 use tauri::{AppHandle, WebviewWindow};
 
 /// How often the pointer position is checked.
+#[cfg(target_os = "macos")]
 const POLL: Duration = Duration::from_millis(100);
 
 /// Whether a pointer at `cursor` (screen pixels) is inside a content area

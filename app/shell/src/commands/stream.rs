@@ -596,7 +596,14 @@ impl TwitchStreamProcess {
         });
         if let Some((status, tail, feeder_error)) = paced_exit {
             self.paced = None;
-            let detail = feeder_error.unwrap_or(tail);
+            // ffmpeg's own message is the cause; the feeder's (a broken
+            // pipe once ffmpeg has gone) is only context.
+            let detail = match (tail.is_empty(), feeder_error) {
+                (false, Some(feeder)) => format!("{tail} (feed: {feeder})"),
+                (false, None) => tail,
+                (true, Some(feeder)) => feeder,
+                (true, None) => String::new(),
+            };
             let raw_msg = if detail.is_empty() {
                 format!("ffmpeg exited unexpectedly with status {status}")
             } else {

@@ -739,3 +739,87 @@ fn av_sync_harness_stream_program_mix_to_file() {
         .collect();
     assert!(gaps.is_empty(), "gaps after the start: {gaps:?}");
 }
+
+/// The program-mix stream's control flow end to end against a closed
+/// loopback RTMP port (nothing is published anywhere): start goes live,
+/// the first frame starts the encoder, ffmpeg fails to connect and exits,
+/// health polling surfaces the error with the stream key redacted, and
+/// stop is prompt.
+#[test]
+#[ignore = "manual program-mix stream flow check; needs ffmpeg"]
+fn stream_program_mix_flow_redacts_and_stops() {
+    use crate::commands::stream::{
+        get_stream_status_impl, push_stream_frame_impl, start_twitch_stream_impl,
+        stop_twitch_stream_impl,
+    };
+    use crate::state::AppState;
+
+    const KEY: &str = "live_test_key_DO_NOT_LEAK_9f3a";
+    let ffmpeg = resolve_ffmpeg_binary().expect("ffmpeg");
+    // A full-size test card so ffmpeg's 1 MB probe completes in a few frames.
+    let card = Command::new(&ffmpeg)
+        .args([
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=1280x720",
+            "-frames:v",
+            "1",
+            "-q:v",
+            "2",
+            "-f",
+            "mjpeg",
+            "pipe:1",
+        ])
+        .output()
+        .unwrap()
+        .stdout;
+    assert!(card.len() > 50_000, "test card is {} bytes", card.len());
+
+    let app = AppState::new();
+    let status = start_twitch_stream_impl(
+        &app,
+        "rtmp://127.0.0.1:9/live".into(),
+        KEY.into(),
+        Some(3000),
+        Some(640),
+        Some(360),
+        Some(30),
+        Some("program-mix".into()),
+    )
+    .unwrap();
+    assert!(status.is_live, "live before the first frame");
+    assert_eq!(push_stream_frame_impl(&app, &card).unwrap(), 1);
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut last_error = None;
+    while Instant::now() < deadline {
+        let _ = push_stream_frame_impl(&app, &card);
+        let status = get_stream_status_impl(&app).unwrap();
+        if status.last_error.is_some() {
+            last_error = status.last_error;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let err = last_error.expect("ffmpeg should fail to reach the closed port");
+    eprintln!("   surfaced error: {err}");
+    assert!(!err.contains(KEY), "stream key leaked: {err}");
+    assert!(!err.contains("DO_NOT_LEAK"), "key fragment leaked: {err}");
+    let push_err = push_stream_frame_impl(&app, &card).unwrap_err();
+    assert!(
+        !push_err.contains("DO_NOT_LEAK"),
+        "key leaked via push: {push_err}"
+    );
+
+    let stop_start = Instant::now();
+    let stopped = stop_twitch_stream_impl(&app).unwrap();
+    assert!(!stopped.is_live);
+    assert!(
+        stop_start.elapsed() < Duration::from_secs(3),
+        "stop took {:?}",
+        stop_start.elapsed()
+    );
+}
