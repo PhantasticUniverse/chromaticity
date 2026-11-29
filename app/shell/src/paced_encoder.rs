@@ -7,7 +7,7 @@
 //! clock: every 1/fps it writes the latest JPEG frame (sample-and-hold, so
 //! a late or missing frame repeats the previous one) to stdin, and every
 //! 10 ms exactly one mixer block of program audio (480 stereo frames of
-//! `f32le`) to a localhost TCP socket. Video is read with `-framerate fps`
+//! `f32le`) to a private local socket ([`AudioListener`]). Video is read with `-framerate fps`
 //! and audio is sample-counted, both from zero, so the two streams line up
 //! by construction: the 3a harness measured 0.0 ms on
 //! every event for this design, against −33 to −38 ms and run-to-run
@@ -24,14 +24,20 @@
 //! (last 4 KiB) for error reports, and [`PacedEncoder::finish`] closes
 //! both inputs, then waits for ffmpeg with a timeout before killing it.
 //!
-//! The audio socket listens on 127.0.0.1 only and accepts one connection,
-//! the first to arrive; a local process that connected first could feed
-//! the recording's audio. That is the trade for a std-only transport that
-//! works the same on every platform.
+//! The audio socket carries the program mix (microphone included), so
+//! nobody but the spawned ffmpeg may read it. On Unix it is a Unix-domain
+//! socket inside a fresh directory created with mode 0700 (only this user
+//! can reach it); the socket file and directory are removed as soon as
+//! ffmpeg connects, and the listener is closed, so no second connection
+//! is possible. ffmpeg has no Unix-socket input on Windows, so there it is
+//! a loopback TCP port that is likewise closed after the first
+//! connection; another local process that connected first would receive
+//! the audio (and the recording would fail), which is the remaining risk
+//! on Windows.
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -54,6 +60,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// not notice.
 pub const AUDIO_CUSHION_FRAMES: usize = BLOCK_FRAMES;
 
+/// Audio blocks the writer may hold while ffmpeg is not reading yet: ten
+/// seconds. Beyond that the recording fails rather than grow without
+/// bound.
+const AUDIO_QUEUE_BLOCKS: usize = 1000;
+
 /// stderr bytes kept for error reports.
 const STDERR_TAIL: usize = 4096;
 
@@ -69,6 +80,7 @@ pub struct PacedEncoder {
     counters: Arc<FeedCounters>,
     stderr_tail: Arc<Mutex<Vec<u8>>>,
     thread: Option<JoinHandle<()>>,
+    writer: Option<JoinHandle<()>>,
     child: Child,
     sink_id: u64,
     sink: PcmTap,
@@ -84,10 +96,10 @@ impl std::fmt::Debug for PacedEncoder {
 }
 
 /// ffmpeg input arguments for the paced feed: MJPEG at `fps` on stdin,
-/// then `f32le` 48 kHz stereo from `tcp://127.0.0.1:{port}`, with stream
+/// then `f32le` 48 kHz stereo from `audio_url`, with stream
 /// mapping. The caller appends codec and output arguments.
 #[must_use]
-pub fn input_args(fps: u32, port: u16) -> Vec<String> {
+pub fn input_args(fps: u32, audio_url: &str) -> Vec<String> {
     [
         // A small probe lets ffmpeg open the audio input after the first
         // frames instead of after ~5 MB of MJPEG (about 50 real frames);
@@ -111,7 +123,7 @@ pub fn input_args(fps: u32, port: u16) -> Vec<String> {
         "-ac",
         "2",
         "-i",
-        &format!("tcp://127.0.0.1:{port}"),
+        audio_url,
         "-map",
         "0:v:0",
         "-map",
@@ -142,18 +154,12 @@ impl PacedEncoder {
         if !(1..=120).contains(&fps) {
             return Err(format!("frame rate {fps} must be 1 to 120"));
         }
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .map_err(|e| format!("audio socket for ffmpeg: {e}"))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("audio socket for ffmpeg: {e}"))?;
-        let port = listener
-            .local_addr()
-            .map_err(|e| format!("audio socket for ffmpeg: {e}"))?
-            .port();
+        let listener =
+            AudioListener::bind().map_err(|e| format!("audio socket for ffmpeg: {e}"))?;
+        let audio_url = listener.url();
         let mut child = Command::new(ffmpeg)
             .args(pre_input_args)
-            .args(input_args(fps, port))
+            .args(input_args(fps, &audio_url))
             .args(output_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -191,7 +197,29 @@ impl PacedEncoder {
         let frames = Arc::new(AtomicU64::new(0));
         let feeder_error = Arc::new(Mutex::new(None));
         let counters = Arc::new(FeedCounters::default());
+        // Audio is written by its own thread: ffmpeg reads the audio input
+        // only once it has probed the video, and a Unix socket buffers just
+        // a few KB, so a blocking audio write must never hold up video.
+        let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(AUDIO_QUEUE_BLOCKS);
+        let writer = {
+            let error = Arc::clone(&feeder_error);
+            let counters = Arc::clone(&counters);
+            let frames = Arc::clone(&frames);
+            std::thread::Builder::new()
+                .name("chromaticity-encoder-audio".into())
+                .spawn(move || write_audio(listener, &audio_rx, &error, &counters, &frames))
+        };
+        let writer = match writer {
+            Ok(t) => t,
+            Err(e) => {
+                audio.remove_sink(sink_id);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("encoder audio thread: {e}"));
+            }
+        };
         let feeder = Feeder {
+            audio_tx,
             counters: Arc::clone(&counters),
             fps,
             latest: Arc::clone(&latest),
@@ -202,13 +230,14 @@ impl PacedEncoder {
         };
         let thread = std::thread::Builder::new()
             .name("chromaticity-encoder-feed".into())
-            .spawn(move || feeder.run(stdin, &listener));
+            .spawn(move || feeder.run(stdin));
         let thread = match thread {
             Ok(t) => t,
             Err(e) => {
                 audio.remove_sink(sink_id);
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = writer.join();
                 return Err(format!("encoder feed thread: {e}"));
             }
         };
@@ -220,6 +249,7 @@ impl PacedEncoder {
             counters,
             stderr_tail,
             thread: Some(thread),
+            writer: Some(writer),
             child,
             sink_id,
             sink,
@@ -259,10 +289,12 @@ impl PacedEncoder {
     /// Returns ffmpeg's stderr tail (or the feeder's error) when ffmpeg
     /// exits unsuccessfully or has to be killed.
     pub fn finish(mut self, audio: &BroadcastAudio, timeout: Duration) -> Result<u64, String> {
+        // The feeder ends its loop, which closes stdin and the audio queue;
+        // the audio writer drains what is queued and closes the socket;
+        // ffmpeg then finalises the file and exits. If it has not by the
+        // deadline it is killed first, which also unblocks any thread
+        // stuck in a write, and only then are the threads joined.
         self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
         audio.remove_sink(self.sink_id);
         let deadline = Instant::now() + timeout;
         let status = loop {
@@ -278,6 +310,12 @@ impl PacedEncoder {
                 }
             }
         };
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
         let frames = self.frames();
         let audio_stats = self.sink.stats();
         eprintln!(
@@ -313,6 +351,132 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     }
 }
 
+/// The private socket ffmpeg reads the program audio from (see the module
+/// docs). Accepts exactly one connection, then closes and cleans up.
+enum AudioListener {
+    #[cfg(unix)]
+    Unix {
+        listener: Option<std::os::unix::net::UnixListener>,
+        dir: PathBuf,
+        path: PathBuf,
+    },
+    #[cfg(not(unix))]
+    Tcp {
+        listener: Option<std::net::TcpListener>,
+        port: u16,
+    },
+}
+
+/// Distinguishes socket directories created by one process.
+static SOCKET_DIRS: AtomicU64 = AtomicU64::new(0);
+
+impl AudioListener {
+    #[cfg(unix)]
+    fn bind() -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!(
+            "chromaticity-audio-{}-{}",
+            std::process::id(),
+            SOCKET_DIRS.fetch_add(1, Ordering::Relaxed)
+        ));
+        // `create` fails if anything (a file, a planted symlink) already
+        // has this name, so the directory is always ours, mode 0700.
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let path = dir.join("a.sock");
+        let listener = match std::os::unix::net::UnixListener::bind(&path) {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = std::fs::remove_dir(&dir);
+                return Err(e);
+            }
+        };
+        listener.set_nonblocking(true)?;
+        Ok(Self::Unix {
+            listener: Some(listener),
+            dir,
+            path,
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn bind() -> std::io::Result<Self> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port();
+        Ok(Self::Tcp {
+            listener: Some(listener),
+            port,
+        })
+    }
+
+    /// The ffmpeg input URL.
+    fn url(&self) -> String {
+        match self {
+            #[cfg(unix)]
+            Self::Unix { path, .. } => format!("unix:{}", path.display()),
+            #[cfg(not(unix))]
+            Self::Tcp { port, .. } => format!("tcp://127.0.0.1:{port}"),
+        }
+    }
+
+    /// The connection, once ffmpeg has made it (`None` while waiting).
+    /// The listener is closed and its socket file removed on the first
+    /// connection.
+    fn try_accept(&mut self) -> std::io::Result<Option<Box<dyn Write + Send>>> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix { listener, .. } => {
+                let Some(l) = listener.as_ref() else {
+                    return Ok(None);
+                };
+                match l.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false)?;
+                        *listener = None;
+                        self.cleanup();
+                        Ok(Some(Box::new(stream)))
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(None),
+                    Err(e) => Err(e),
+                }
+            }
+            #[cfg(not(unix))]
+            Self::Tcp { listener, .. } => {
+                let Some(l) = listener.as_ref() else {
+                    return Ok(None);
+                };
+                match l.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false)?;
+                        *listener = None;
+                        Ok(Some(Box::new(stream)))
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(None),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    }
+
+    fn cleanup(&self) {
+        match self {
+            #[cfg(unix)]
+            Self::Unix { dir, path, .. } => {
+                let _ = std::fs::remove_file(path);
+                let _ = std::fs::remove_dir(dir);
+            }
+            #[cfg(not(unix))]
+            Self::Tcp { .. } => {}
+        }
+    }
+}
+
+impl Drop for AudioListener {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
 /// Feeder bookkeeping, logged when the encoder finishes.
 #[derive(Debug, Default)]
 struct FeedCounters {
@@ -327,6 +491,7 @@ struct FeedCounters {
 }
 
 struct Feeder {
+    audio_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
     fps: u32,
     latest: FrameSlot,
     stop: Arc<AtomicBool>,
@@ -336,15 +501,54 @@ struct Feeder {
     sink: PcmTap,
 }
 
+/// Accept ffmpeg's audio connection, then write every queued block in
+/// order until the feeder closes the queue.
+fn write_audio(
+    mut listener: AudioListener,
+    blocks: &std::sync::mpsc::Receiver<Vec<u8>>,
+    error: &Mutex<Option<String>>,
+    counters: &FeedCounters,
+    frames: &AtomicU64,
+) {
+    let started = Instant::now();
+    let mut socket = loop {
+        match listener.try_accept() {
+            Ok(Some(s)) => break s,
+            Ok(None) if started.elapsed() <= CONNECT_TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(None) => {
+                *lock(error) = Some("ffmpeg never connected for audio".into());
+                return;
+            }
+            Err(e) => {
+                *lock(error) = Some(format!("audio socket: {e}"));
+                return;
+            }
+        }
+    };
+    counters
+        .connected_at_tick
+        .store(frames.load(Ordering::Relaxed), Ordering::Relaxed);
+    drop(listener);
+    while let Ok(block) = blocks.recv() {
+        let write_start = Instant::now();
+        if let Err(e) = socket.write_all(&block) {
+            *lock(error) = Some(format!("writing audio to ffmpeg: {e}"));
+            return;
+        }
+        let us = u64::try_from(write_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+        counters.max_write_us.fetch_max(us, Ordering::Relaxed);
+    }
+}
+
 impl Feeder {
-    fn run(self, mut stdin: std::process::ChildStdin, listener: &TcpListener) {
+    fn run(self, mut stdin: std::process::ChildStdin) {
         let video_period = Duration::from_secs_f64(1.0 / f64::from(self.fps));
         let audio_period = Duration::from_millis(10);
         let start = Instant::now();
         let mut audio = vec![0.0_f32; BLOCK_FRAMES * 2];
-        let mut bytes: Vec<u8> = Vec::with_capacity(BLOCK_FRAMES * 8);
-        let mut pending: Vec<u8> = Vec::new();
-        let mut socket: Option<TcpStream> = None;
+
         // The sink fills in the mixer's 10 ms blocks; the feeder drains it
         // one block per 10 ms. A few blocks of slack absorbs jitter;
         // beyond that the backlog is latency and is trimmed.
@@ -397,52 +601,23 @@ impl Feeder {
             } else {
                 audio.fill(0.0);
             }
-            bytes.clear();
+            let mut bytes = Vec::with_capacity(BLOCK_FRAMES * 8);
             for v in &audio {
                 bytes.extend_from_slice(&v.to_le_bytes());
             }
-            if socket.is_none() {
-                match listener.accept() {
-                    Ok((s, _)) => {
-                        if let Err(e) = s.set_nonblocking(false) {
-                            self.fail(format!("audio socket: {e}"));
-                            return;
-                        }
-                        socket = Some(s);
-                        self.counters
-                            .connected_at_tick
-                            .store(u64::from(video_tick), Ordering::Relaxed);
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        if start.elapsed() > CONNECT_TIMEOUT {
-                            self.fail("ffmpeg never connected for audio".into());
-                            return;
-                        }
-                    }
-                    Err(e) => {
-                        self.fail(format!("audio socket: {e}"));
-                        return;
-                    }
+            match self.audio_tx.try_send(bytes) {
+                Ok(()) => {}
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    self.fail("ffmpeg stopped reading audio".into());
+                    return;
                 }
+                // The writer stopped on an error it has already recorded.
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
             }
-            let write_start = Instant::now();
-            match socket.as_mut() {
-                Some(s) => {
-                    pending.extend_from_slice(&bytes);
-                    let write = s.write_all(&pending);
-                    pending.clear();
-                    if let Err(e) = write {
-                        self.fail(format!("writing audio to ffmpeg: {e}"));
-                        return;
-                    }
-                }
-                None => pending.extend_from_slice(&bytes),
-            }
-            self.note_write(write_start);
             audio_block = audio_block.saturating_add(1);
         }
-        // Dropping stdin and the socket ends both inputs; ffmpeg then
-        // finalises the file.
+        // Dropping stdin (and, with `self`, the audio queue) ends both
+        // inputs; ffmpeg then finalises the file.
     }
 
     fn note_write(&self, started: Instant) {
@@ -460,13 +635,47 @@ impl Feeder {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn the_audio_socket_is_private_and_single_use() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut listener = AudioListener::bind().unwrap();
+        let AudioListener::Unix { dir, path, .. } = &listener;
+        let (dir, path) = (dir.clone(), path.clone());
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "socket directory mode");
+        assert!(
+            listener.try_accept().unwrap().is_none(),
+            "nobody connected yet"
+        );
+        let _client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        let mut accepted = None;
+        for _ in 0..100 {
+            accepted = listener.try_accept().unwrap();
+            if accepted.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(accepted.is_some());
+        assert!(
+            !path.exists() && !dir.exists(),
+            "cleaned up on first connect"
+        );
+        assert!(
+            std::os::unix::net::UnixStream::connect(&path).is_err(),
+            "no second connection"
+        );
+        assert!(listener.try_accept().unwrap().is_none());
+    }
+
     #[test]
     fn input_args_put_video_on_stdin_and_audio_on_the_socket() {
-        let args = input_args(30, 41_234);
+        let args = input_args(30, "unix:/tmp/x/a.sock");
         let pos = |a: &str| args.iter().position(|x| x == a).unwrap();
         assert_eq!(args[pos("-framerate") + 1], "30");
         assert_eq!(args[pos("f32le") + 2], "48000");
-        assert!(args.contains(&"tcp://127.0.0.1:41234".to_owned()));
+        assert!(args.contains(&"unix:/tmp/x/a.sock".to_owned()));
         assert_eq!(&args[args.len() - 4..], ["-map", "0:v:0", "-map", "1:a:0"]);
     }
 }
