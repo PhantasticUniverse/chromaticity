@@ -52,6 +52,10 @@ development. Highlights since initial scaffolding:
   no controls of its own in this mode: a fullscreen toggle next to LIVE OUT
   in the top bar (or Ctrl-Cmd-F on the focused output) handles fullscreen.
   The pointer is hidden over the output while it is fullscreen.
+- Local recordings (REC) carry audio: the program mix from the broadcast
+  mixer, recorded with the video on one clock (H.264 + AAC in fragmented
+  MP4). The mixer is now fed the live input's real audio, resampled to
+  48 kHz, instead of a level value; its meters show real signal.
 - Frame-pacing logs: the native output logs present-interval, vsync-wait,
   lock-wait and inputs-to-present percentiles every 5 s; the webview preview
   does the same with `CHROMA_FRAME_STATS=1`.
@@ -66,6 +70,9 @@ development. Highlights since initial scaffolding:
   recent rejections. A malformed allowlist entry is refused at save.
 
 ### Changed
+- The top bar's FPS shows frames actually delivered per second (the stage
+  output's while it is live, otherwise the preview's). It used to show
+  1000 ÷ render time, capped at 240, which read 240 with native output on.
 - Blackout and Strobe now reach the stage output window; before, they only
   changed the main window's monitor.
 - `script.js` `update(dt)` and script audio envelopes run at clock speed

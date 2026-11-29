@@ -187,7 +187,7 @@ audio) with A/V sync proven before stream or replay.
 | ----- | ----- | ------ |
 | 3a | Sync harness: a synthetic source (click + white frame at the same instant) through the real ffmpeg pipeline, offset measured with `silencedetect` / `blackdetect`; decides the timestamp design (ffmpeg wall-clock stamping vs app-side pacing with sample-counted audio). Ignored manual tests. | Done — paced design chosen, see below |
 | 3b | PCM tap on the consumer side of the capture channel (pre analysis gain / gate), surviving `hot_swap_audio_input` and rate changes; 48 kHz resampler (crate licence + `cargo deny` checked); a clock-driven broadcast audio thread that pads silence on underrun, drops oldest on overrun and counts both, feeding the live source's bus; the fake 60 Hz feed removed in the same change. | Done — see below |
-| 3c | REC with audio: mixer output into the recorder's ffmpeg; stderr captured; stop closes the audio sink and waits with a timeout then kills. | Open |
+| 3c | REC with audio: mixer output into the recorder's ffmpeg; stderr captured; stop closes the audio sink and waits with a timeout then kills. | Done — see below |
 | 3d | Replay with audio: a 15 s PCM ring aligned to the JPEG ring, muxed on save. | Open |
 | 3e | Stream: the program mix as an explicit audio choice beside the existing device / silent options (avfoundation kept until the new path is verified); video paced against the same clock. Tested against a local file output, never a live ingest. | Open |
 
@@ -241,6 +241,41 @@ Resampler pitch and gap checks move to 3b, where the resampler lands.
   `windows` dependency from 0.61.3 to 0.62.2 (inside cpal's declared
   `>=0.59, <=0.62`); no Windows toolchain here, so Windows CI is the
   first compile of that combination.
+
+### 3c result
+
+- `app/shell/src/paced_encoder.rs` `PacedEncoder`: one clock for both
+  ffmpeg inputs. Video: latest JPEG every 1/30 s on stdin
+  (sample-and-hold, `-framerate 30`). Audio: one 480-frame block of the
+  program mix every 10 ms as `f32le` 48 kHz stereo, sample-counted, from
+  its own `BroadcastAudio` sink, written by a separate thread behind a
+  10 s queue. Jitter cushion: silence until the sink holds two blocks;
+  no trimming while catching up after a stall. ffmpeg gets
+  `-probesize 1M` and deep `-thread_queue_size`s. stderr tail kept;
+  `finish` closes both inputs, waits up to 10 s, kills, then joins.
+- Audio transport: Unix-domain socket in a fresh mode-0700 directory,
+  removed with the listener on the first connection (security review
+  finding: the first TCP version sent the mix to whoever connected
+  first). Windows keeps loopback TCP, closed after one connection;
+  residual risk documented in the module.
+- Recorder: the IPC handler only swaps the latest frame in; output is
+  H.264 + AAC 192k in fragmented MP4.
+- Evidence (ignored harnesses, real ffmpeg): continuous tone through the
+  broadcast clock and encoder, no gaps and no underruns; flash + burst
+  within one frame, measured −23.3 and −13.3 ms in two runs (audio early;
+  audio trails its source by the ~10 ms cushion, video by the 0–33 ms
+  tick phase; capture-side video latency is not in the harness). Real
+  app, MacBook mic, 20 s (`CHROMA_SMOKE_RECORD_SECS`): 600 frames, no
+  underruns or trims, no gaps beyond the start and the stream end,
+  frames checked by eye.
+- Found on the way: with ffmpeg's default 5 MB probe the audio input
+  opened only after about 50 real frames and the burst that followed
+  left a 100 ms hole; and one thread writing both inputs deadlocked once
+  the socket buffer was small. Both fixed above.
+- Not verified: system-audio source (signed app + consent), long runs
+  (device-clock drift is not steered), Windows / Linux, real-pipeline
+  A/V offset including render → JPEG → IPC latency (the mixer's per-bus
+  sync offset can compensate but is not exposed in the UI yet).
 
 Deferred, recorded here: simultaneous mic + system capture (one source
 today); a separate Media bus (the macOS tap already captures the app's
