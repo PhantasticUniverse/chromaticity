@@ -1158,6 +1158,13 @@ display:</p>
   exposes a 10-bit HDR swap chain.</li>
 <li>Display assignment — selects which physical display the output
   window paints to in multi-display setups.</li>
+<li>Native output (experimental, off by default) — the output window is
+  drawn straight from the GPU instead of through the webview canvas: no
+  frame copy back to the CPU, full display refresh rate, and Retina
+  resolution (scenes render at up to 1920 × 1080 and are scaled to fit,
+  letterboxed if the window's shape differs). Blackout and strobe still
+  apply. The Mix program feed is not shown in this mode yet. Close and
+  reopen the output window (GO LIVE) after changing it.</li>
 </ul>
 <p>!!! note "Preference persistence vs. live runtime enforcement"</p>
 <pre><code>All Graphics preferences above persist cleanly to `settings.toml`

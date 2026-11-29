@@ -45,6 +45,10 @@ development. Highlights since initial scaffolding:
   the current level), Settings lists real output monitors and each input's real
   channel pairs, and the Sources camera list shows the cameras live capture uses.
 
+- Experimental native output (Settings → Graphics → Native output, off by
+  default): the stage output window is drawn straight from the GPU, with no
+  frame readback or IPC copy, at the display's refresh rate and Retina size.
+  The Mix program feed is not shown in this mode yet.
 - Meta Controls run on the GPU: the colour / mirror post-pass is a WGSL pass
   before the single frame readback instead of a CPU loop after it (13.5 ms →
   under 0.1 ms extra at 1280×720 on the dev Mac). Output matches the previous
@@ -56,6 +60,8 @@ development. Highlights since initial scaffolding:
   recent rejections. A malformed allowlist entry is refused at save.
 
 ### Changed
+- Blackout and Strobe now reach the stage output window; before, they only
+  changed the main window's monitor.
 - Fixed after the 2026-11-28 parity-matrix audit: inbound OSC drains every
   queued packet per tick (no ~60 packets/s cap); Save Replay keeps a true 15 s
   window and plays back in real time; the shell metrics buffer is bounded; the

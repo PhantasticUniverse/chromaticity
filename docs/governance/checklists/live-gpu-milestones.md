@@ -23,7 +23,7 @@ pick up the next item.
 | Slice | Scope | Status |
 | ----- | ----- | ------ |
 | 1a | Render-to-texture accessors on `CachedSinglePass` / `CachedMultipass` (readback becomes a wrapper); GPU meta colour/mirror post-pass in `engine/render` with the CPU pass kept as the test oracle; shell renders scene → meta pass → one readback. | Done — see below |
-| 1b | Native surface for the stage output window: `wgpu::Surface` from the Tauri window, present loop on the shell side, meta pass encoding straight into the swapchain view; webview canvas path kept for the in-app preview. | Open |
+| 1b | Native surface for the stage output window: `wgpu::Surface` from the Tauri window, present loop on the shell side, meta pass encoding straight into the swapchain view; webview canvas path kept for the in-app preview. | Built, opt-in; awaiting on-screen check — see below |
 | 1c | Retire the IPC Canvas2D blit for the output window; latency + frame-pacing measurement against the canvas path. | Open |
 
 ### 1a result
@@ -49,7 +49,52 @@ pick up the next item.
 - Not verified: the packaged app (vite dev cannot reach this path); GPUs
   other than this Mac's Metal adapter.
 
-Open question for 1b (not decided): the swapchain format. Today the
+### 1b result
+
+- Opt-in setting `graphics.native_output` (Settings → Graphics, default
+  off; `CHROMA_NATIVE_OUTPUT=1` forces it for smoke tests). The output
+  window keeps its webview for keys, double-click fullscreen and the
+  hidden cursor; a `wgpu` surface on the same window draws the picture
+  (wgpu-hal adds its `CAMetalLayer` above the webview's layer). No
+  `unsafe`, no private macOS API, no Tauri `unstable` feature.
+- `engine/render/src/surface.rs`: `SurfacePresenter` (created on the main
+  thread, then owned by a render thread with its own device / queue
+  handles); `acquire` (vsync wait, no shared lock), `draw_scene` (Meta
+  pass, scale-to-fit letterbox), `draw_solid`, `PresentFrame::present`.
+  Reconfigures on resize and Outdated / Lost.
+- `app/shell/src/native_output.rs`: one thread per output window; stops
+  on window close / destroy. Scenes render at the window's aspect, capped
+  at 1920×1080. Frame inputs come from the same `gather_frame_inputs` as
+  `render_gpu_frame`. Logs fps, scene frames, lock wait and render time
+  every 5 s.
+- Blackout / strobe were never reaching the output window (separate
+  JavaScript state per window). Fixed for both paths: `app/shell/src/live_fx.rs`
+  reads meta controls 1070 / 1071.
+- Colour: the surface offers `Bgra8Unorm`, so frames are written without
+  a second sRGB encode, matching the canvas path's byte values. The
+  layer's colour space is left at wgpu's default; whether that looks the
+  same as the webview canvas on this P3 display is the open visual check.
+
+Evidence (release build, this MacBook, built-in display, output window
+1280×720 points = 2560×1440 surface, render 1920×1080):
+
+| Scene | Presented | Scene frames | Lock wait | Render (CPU) |
+| ----- | --------- | ------------ | --------- | ------------ |
+| `demo-kaleido` | 119.6 fps | all | 0.7 ms | 0.3 ms |
+| `gm-dyson-prismatic-lotus` | 44–48 fps | all | 8.8–9.4 ms | 0.4 ms |
+
+The lotus figure is the GPU shared with the main window's preview, which
+holds the engine lock through its own render and blocking readback; the
+native path itself spends under 0.5 ms per frame. Headless tests cover
+format choice, letterbox geometry, the scaled Meta pass into a BGRA
+target against the CPU oracle, and solid clears.
+
+Not verified: how it looks on screen (this shell cannot capture the
+screen); placement / fullscreen on a second display; Linux and Windows
+(compile untested); the Mix program feed (not shown in native mode until
+milestone 4).
+
+Open question for 1b, now narrowed: the swapchain format. Today the
 pipeline writes `Rgba8Unorm` bytes that the webview canvas treats as sRGB
 display values. A `*Srgb` swapchain format would encode them a second
 time (washed-out output); presenting through a non-sRGB format, or
