@@ -186,7 +186,7 @@ audio) with A/V sync proven before stream or replay.
 | Slice | Scope | Status |
 | ----- | ----- | ------ |
 | 3a | Sync harness: a synthetic source (click + white frame at the same instant) through the real ffmpeg pipeline, offset measured with `silencedetect` / `blackdetect`; decides the timestamp design (ffmpeg wall-clock stamping vs app-side pacing with sample-counted audio). Ignored manual tests. | Done — paced design chosen, see below |
-| 3b | PCM tap on the consumer side of the capture channel (pre analysis gain / gate), surviving `hot_swap_audio_input` and rate changes; 48 kHz resampler (crate licence + `cargo deny` checked); a clock-driven broadcast audio thread that pads silence on underrun, drops oldest on overrun and counts both, feeding the live source's bus; the fake 60 Hz feed removed in the same change. | Open |
+| 3b | PCM tap on the consumer side of the capture channel (pre analysis gain / gate), surviving `hot_swap_audio_input` and rate changes; 48 kHz resampler (crate licence + `cargo deny` checked); a clock-driven broadcast audio thread that pads silence on underrun, drops oldest on overrun and counts both, feeding the live source's bus; the fake 60 Hz feed removed in the same change. | Done — see below |
 | 3c | REC with audio: mixer output into the recorder's ffmpeg; stderr captured; stop closes the audio sink and waits with a timeout then kills. | Open |
 | 3d | Replay with audio: a 15 s PCM ring aligned to the JPEG ring, muxed on save. | Open |
 | 3e | Stream: the program mix as an explicit audio choice beside the existing device / silent options (avfoundation kept until the new path is verified); video paced against the same clock. Tested against a local file output, never a live ingest. | Open |
@@ -214,6 +214,33 @@ streams start at 0 and AAC priming shows as the same 21.35 ms on both.
 What this does not cover: capture-path latency (audio device buffer vs
 render → JPEG → IPC), which needs a real-pipeline measurement in 3c.
 Resampler pitch and gap checks move to 3b, where the resampler lands.
+
+### 3b result
+
+- `engine/audio/src/pcm_tap.rs` `PcmTap`: fed by `AudioRuntime` after the
+  channel-pair choice, before input gain and noise gate; stereo, 48 kHz
+  via rubato 4 async sinc (MIT OR Apache-2.0, sinc length 128,
+  Blackman-Harris²), bounded ring with counted overflow / underrun /
+  trim. Same tap across startup and `hot_swap_audio_input`.
+- `app/shell/src/broadcast_audio.rs`: 10 ms clock thread, 480-frame
+  blocks into the `BroadcastMixer` on the live source's bus (system audio
+  → `master`, other inputs → `mic`), output into a 1 s program ring for
+  3c. Backlog over 50 ms trimmed to 20 ms. The scheduler's RMS feed is
+  gone. `CHROMA_AUDIO_STATS=1` logs counters and meters every 5 s.
+- Evidence: tap tests (pass-through, mono, NaN, 44.1 → 48 kHz pitch
+  within 0.5 Hz and duration, overflow, underrun, trim, rate change);
+  runtime hands the tap pre-gain audio; routing and mute tests. Live,
+  MacBook mic at 44.1 kHz, about 155 s release run: 100 blocks/s, meters
+  −29 to −46 dBFS peak (room), 13–30 ms buffered, no trims, underruns
+  only during start-up; a 45 s run's frame counts reconcile exactly
+  (input 1 984 512 vs 1 984 059 expected at 44.1 kHz, within log-timing
+  jitter; ring in − buffered = blocks × 480 − underrun).
+- Not verified: system-audio tap source (needs the signed app and the
+  AO's consent), device-clock drift over long runs (no steering yet),
+  Windows / Linux. Resolving rubato also moved the vendored cpal's
+  `windows` dependency from 0.61.3 to 0.62.2 (inside cpal's declared
+  `>=0.59, <=0.62`); no Windows toolchain here, so Windows CI is the
+  first compile of that combination.
 
 Deferred, recorded here: simultaneous mic + system capture (one source
 today); a separate Media bus (the macOS tap already captures the app's
