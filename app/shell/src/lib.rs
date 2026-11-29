@@ -464,6 +464,37 @@ pub fn run() -> Result<(), tauri::Error> {
                         }
                     });
             }
+            // Smoke aid: open a view by its sidebar label (for example
+            // `Mix`) a few seconds after launch, and optionally minimise the
+            // main window N seconds after launch (background-pause checks).
+            if let Ok(label) = std::env::var("CHROMA_SMOKE_VIEW") {
+                let handle = app.handle().clone();
+                let minimise_after = std::env::var("CHROMA_SMOKE_MINIMISE_MAIN_AFTER_SECS")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok());
+                let _ = std::thread::Builder::new()
+                    .name("chromaticity-smoke-view".into())
+                    .spawn(move || {
+                        std::thread::sleep(Duration::from_secs(3));
+                        let Some(main) = handle.get_webview_window("main") else {
+                            return;
+                        };
+                        let label = serde_json::to_string(&label).unwrap_or_default();
+                        let js = format!(
+                            "document.querySelector('.sidebar-rail__btn[title=' + JSON.stringify({label}) + ']')?.click()"
+                        );
+                        if let Err(err) = main.eval(js) {
+                            eprintln!("chromaticity-app: smoke view failed: {err}");
+                        }
+                        if let Some(secs) = minimise_after {
+                            std::thread::sleep(Duration::from_secs(secs.saturating_sub(3)));
+                            match main.minimize() {
+                                Ok(()) => eprintln!("chromaticity-app: smoke minimised the main window"),
+                                Err(err) => eprintln!("chromaticity-app: smoke minimise failed: {err}"),
+                            }
+                        }
+                    });
+            }
             if std::env::var("CHROMA_OPEN_OUTPUT_ON_START").as_deref() == Ok("1") {
                 if let Err(err) =
                     commands::output::open_output_window(app.handle().clone(), Some(false), None)

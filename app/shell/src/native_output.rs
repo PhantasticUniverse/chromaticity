@@ -195,6 +195,8 @@ fn run(
     // Last decoded Mix program frame: (seq, size, rgba).
     let mut program: Option<(u64, (u32, u32), Vec<u8>)> = None;
     let mut program_frames = 0u32;
+    // New Mix program frames decoded (how fast Mix is actually sending).
+    let mut program_new = 0u32;
     let mut program_errors = 0u32;
     // Time blocked waiting for a swapchain image (vsync back-pressure).
     let mut acquire_wait = Durations::default();
@@ -240,7 +242,10 @@ fn run(
             // output's mirror, the Meta controls are not applied to it.
             if program.as_ref().map(|p| p.0) != Some(seq) {
                 match crate::program_feed::decode_rgba(&jpeg) {
-                    Ok((size, rgba)) => program = Some((seq, size, rgba)),
+                    Ok((size, rgba)) => {
+                        program = Some((seq, size, rgba));
+                        program_new += 1;
+                    }
                     Err(err) => {
                         if program_errors == 0 {
                             eprintln!("[chromaticity-shell] native output: {err}");
@@ -311,6 +316,7 @@ fn run(
                 size,
                 scene_frames,
                 program_frames,
+                program_new,
                 skipped,
                 &mut pacing,
                 &mut acquire_wait,
@@ -321,6 +327,7 @@ fn run(
             skipped = 0;
             scene_frames = 0;
             program_frames = 0;
+            program_new = 0;
         }
     }
 }
@@ -331,6 +338,7 @@ fn report(
     size: (u32, u32),
     scene_frames: u32,
     program_frames: u32,
+    program_new: u32,
     skipped: u32,
     pacing: &mut FramePacing,
     acquire_wait: &mut Durations,
@@ -344,7 +352,7 @@ fn report(
     let presented = interval.map_or(0, |s| s.count);
     let (rw, rh) = render_size(size);
     eprintln!(
-        "[chromaticity-shell] native output: {:.1} fps presented ({scene_frames} with a scene, {program_frames} with the Mix program, {skipped} skipped), surface {}x{}, render {rw}x{rh}\n  present interval {}\n  acquire wait {}\n  lock wait {}\n  inputs to present {}",
+        "[chromaticity-shell] native output: {:.1} fps presented ({scene_frames} with a scene, {program_frames} with the Mix program from {program_new} new, {skipped} skipped), surface {}x{}, render {rw}x{rh}\n  present interval {}\n  acquire wait {}\n  lock wait {}\n  inputs to present {}",
         presented as f64 / elapsed.as_secs_f64(),
         size.0,
         size.1,
