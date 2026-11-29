@@ -23,7 +23,7 @@ pick up the next item.
 | Slice | Scope | Status |
 | ----- | ----- | ------ |
 | 1a | Render-to-texture accessors on `CachedSinglePass` / `CachedMultipass` (readback becomes a wrapper); GPU meta colour/mirror post-pass in `engine/render` with the CPU pass kept as the test oracle; shell renders scene → meta pass → one readback. | Done — see below |
-| 1b | Native surface for the stage output window: `wgpu::Surface` from the Tauri window, present loop on the shell side, meta pass encoding straight into the swapchain view; webview canvas path kept for the in-app preview. | Done, opt-in; AO-verified on screen 2026-11-29 except the cursor — see below |
+| 1b | Native surface for the stage output window: `wgpu::Surface` from the Tauri window, present loop on the shell side, meta pass encoding straight into the swapchain view; webview canvas path kept for the in-app preview. | Done, opt-in; AO-verified on screen 2026-11-29 — see below |
 | 1c | Retire the IPC Canvas2D blit for the output window; latency + frame-pacing measurement against the canvas path. | Pacing instrumented (see below); retiring the canvas path open |
 
 ### 1a result
@@ -104,13 +104,16 @@ preview, and fullscreen works from the new top-bar toggle next to LIVE
 OUT and from Ctrl-Cmd-F (View → Enter Full Screen) on the focused output.
 The output window's own F / Esc / double-click go with the webview.
 
-Not working: the cursor stays visible over the native output.
-`set_cursor_visible(false)` is called and returns OK, but tao's
-cursor-rect mechanism does not take effect here. Options, none taken
-yet: an `NSCursor` hide or a layer reorder (both need Objective-C calls,
-which `forbid(unsafe_code)` rules out unless an exception is agreed); a
-transparent webview kept on top with CSS `cursor: none` (needs Tauri's
-`macos-private-api`, which the Mac App Store rejects).
+Cursor: Tauri's `set_cursor_visible` has no effect here, because wry
+replaces the window's content view, so tao's cursor rects are on a view
+that is no longer in the window. `app/shell/src/output_cursor.rs` instead
+polls (100 ms) whether the output is fullscreen with the pointer on it
+and calls `NSCursor` hide / unhide through the safe `objc2-app-kit`
+bindings (public API, no `unsafe` in the workspace). Fullscreen only:
+windowed, tao reports equal outer and inner rects with the title bar
+inside them (logged: frame top 78 px, pointer resting on the title bar
+at 105 px read as inside) and Tauri has no title-bar height. AO-verified:
+visible windowed, hidden fullscreen, back after leaving fullscreen.
 
 Not verified: placement / fullscreen on a second display; Linux and Windows
 (compile untested); the Mix program feed (not shown in native mode until

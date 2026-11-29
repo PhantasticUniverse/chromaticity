@@ -64,7 +64,8 @@ display:
   in dedicated live-visuals apps: use the fullscreen button next to LIVE
   OUT in the top bar, or View → Enter Full Screen (Ctrl-Cmd-F) with the
   output window focused; F, Esc and double-click inside the output window
-  do nothing. The cursor is hidden over it. The Mix program feed is not
+  do nothing. The pointer is hidden over the output while it is
+  fullscreen. The Mix program feed is not
   shown in this mode yet. Close and reopen the output window (GO LIVE)
   after changing it.
 

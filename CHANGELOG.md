@@ -51,7 +51,7 @@ development. Highlights since initial scaffolding:
   The Mix program feed is not shown in this mode yet. The output window has
   no controls of its own in this mode: a fullscreen toggle next to LIVE OUT
   in the top bar (or Ctrl-Cmd-F on the focused output) handles fullscreen.
-  Known gap: the cursor is not hidden over the native output.
+  The pointer is hidden over the output while it is fullscreen.
 - Frame-pacing logs: the native output logs present-interval, vsync-wait,
   lock-wait and inputs-to-present percentiles every 5 s; the webview preview
   does the same with `CHROMA_FRAME_STATS=1`.
