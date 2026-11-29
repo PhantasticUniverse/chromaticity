@@ -478,6 +478,7 @@ dependencies = [
  "chromaticity-script",
  "chromaticity-syphon-adapter",
  "chromaticity-ui-bridge",
+ "objc2-app-kit 0.3.2",
  "rosc",
  "serde",
  "serde_json",

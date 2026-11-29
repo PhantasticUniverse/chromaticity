@@ -146,15 +146,12 @@ pub fn open_output_window(
 /// no UI inside it, driven from the main window (the top bar's fullscreen
 /// toggle) or the system's own fullscreen command (View → Enter Full
 /// Screen, Ctrl-Cmd-F, which acts on whichever window is focused). The
-/// webview's own F / Esc / double-click handling goes with it, so the
-/// cursor is hidden from here instead.
+/// webview's own F / Esc / double-click handling goes with it; the
+/// pointer is hidden by [`crate::output_cursor`], started with the loop.
 fn native_output_chrome(window: &tauri::WebviewWindow) {
     let webview: &tauri::Webview = window.as_ref();
     if let Err(err) = webview.hide() {
         eprintln!("[chromaticity-shell] could not hide the output webview: {err}");
-    }
-    if let Err(err) = window.set_cursor_visible(false) {
-        eprintln!("[chromaticity-shell] could not hide the cursor on the output: {err}");
     }
 }
 

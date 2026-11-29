@@ -62,6 +62,10 @@ workspace-hack = { version = "0.0.0", path = "../../workspace-hack" }
 # arm that returns the platform-unavailable error.
 [target.'cfg(target_os = "macos")'.dependencies]
 chromaticity-syphon-adapter = { version = "0.0.0", path = "../../integrations/syphon-adapter" }
+# Safe `NSCursor::hide` / `unhide` for the native stage output: wry
+# replaces the window's content view, so tao's cursor rects (Tauri's
+# `set_cursor_visible`) never apply there. Already in the tree via tao.
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSCursor"] }
 
 [dev-dependencies]
 ts-rs = "10"

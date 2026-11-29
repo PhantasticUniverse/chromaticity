@@ -26,6 +26,7 @@ pub mod commands;
 pub mod frame_stats;
 pub mod live_fx;
 pub mod native_output;
+pub mod output_cursor;
 pub mod render;
 pub mod script_host;
 pub mod state;

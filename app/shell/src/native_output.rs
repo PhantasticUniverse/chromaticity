@@ -137,6 +137,9 @@ pub fn start(app: &AppHandle, window: &WebviewWindow) -> Result<(), String> {
         });
     }
 
+    // The webview (and its CSS `cursor: none`) is hidden in native mode.
+    crate::output_cursor::start(app, window, Arc::clone(&stop));
+
     let thread = {
         let app = app.clone();
         let stop = Arc::clone(&stop);
