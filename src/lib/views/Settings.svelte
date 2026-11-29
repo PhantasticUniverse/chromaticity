@@ -1120,6 +1120,30 @@ SPDX-FileCopyrightText: 2026 Chromaticity
             </span>
           </div>
         </div>
+        <div class="settings__field">
+          <span class="settings__label">Native output</span>
+          <div class="settings__field-row">
+            <button
+              type="button"
+              class="settings__pill-toggle"
+              class:on={graphicsSnapshot.native_output}
+              aria-pressed={graphicsSnapshot.native_output}
+              aria-label="Native output surface"
+              onclick={() =>
+                settingsStore.update({
+                  graphics: {
+                    native_output: !graphicsSnapshot.native_output,
+                  },
+                })}
+            >
+              <span class="settings__pill-thumb"></span>
+            </button>
+            <span class="settings__hint settings__hint--inline">
+              experimental: draw the output window straight from the GPU (reopen the window to
+              apply; the Mix program feed is not shown)
+            </span>
+          </div>
+        </div>
       </div>
       <p class="settings__hint">
         Custom resolution and HDR output require a supported display and license tier.

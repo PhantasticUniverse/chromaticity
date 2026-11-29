@@ -24,6 +24,7 @@
 
 pub mod commands;
 pub mod live_fx;
+pub mod native_output;
 pub mod render;
 pub mod script_host;
 pub mod state;
@@ -391,6 +392,21 @@ pub fn run() -> Result<(), tauri::Error> {
             let scheduler_thread = crate::state::SchedulerThreadHandle::new(join, shutdown);
             let app_state = app.state::<AppState>();
             app_state.install_audio_and_scheduler(audio_handle, scheduler_thread);
+
+            // Smoke-test aids (unset in normal use): arm a scene directly on
+            // the GPU engine, and open the stage output window at launch.
+            if let Ok(dir) = std::env::var("CHROMA_SMOKE_SCENE") {
+                if let Ok(mut gpu) = app_state.gpu_renderer.lock() {
+                    gpu.set_scene("smoke".into(), std::path::Path::new(&dir));
+                }
+            }
+            if std::env::var("CHROMA_OPEN_OUTPUT_ON_START").as_deref() == Ok("1") {
+                if let Err(err) =
+                    commands::output::open_output_window(app.handle().clone(), Some(false), None)
+                {
+                    eprintln!("chromaticity-app: CHROMA_OPEN_OUTPUT_ON_START failed: {err}");
+                }
+            }
 
             Ok(())
         })

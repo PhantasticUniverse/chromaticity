@@ -663,6 +663,22 @@ impl GpuPreviewEngine {
         }
     }
 
+    /// The shared renderer, created on first use. Surfaces must be made
+    /// from its instance so they share its device.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when `wgpu` cannot initialise.
+    pub fn renderer(&mut self) -> Result<&MultipassRenderer, String> {
+        if self.renderer.is_none() {
+            self.renderer =
+                Some(MultipassRenderer::new().map_err(|err| format!("wgpu init failed: {err}"))?);
+        }
+        self.renderer
+            .as_ref()
+            .ok_or_else(|| "wgpu renderer unavailable".to_string())
+    }
+
     /// Install the packaged Tauri `resource_dir` for resolving bundled shader includes.
     pub fn set_resource_dir(&mut self, dir: PathBuf) {
         self.resource_dir = Some(dir);
@@ -918,7 +934,74 @@ impl GpuPreviewEngine {
         bpm_override: &BpmOverrideState,
         meta: &MetaColorConfig,
     ) -> Result<Vec<u8>, String> {
-        let apply_meta = !meta.is_identity();
+        self.render_inner(
+            width,
+            height,
+            elapsed_secs,
+            frame,
+            audio,
+            controls,
+            bpm_override,
+            |target, renderer, meta_pass| {
+                if meta.is_identity() {
+                    target.bytes(renderer)
+                } else {
+                    let tex = target.texture(renderer)?;
+                    MetaPostPass::read_through(meta_pass, renderer, tex, meta)
+                }
+            },
+        )
+    }
+
+    /// Render one frame and hand the finished scene texture (no readback,
+    /// no Meta pass) to `visit` together with the renderer, e.g. to present
+    /// it to a window surface. The texture is only valid inside `visit`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_frame_visit<R>(
+        &mut self,
+        width: u32,
+        height: u32,
+        elapsed_secs: f32,
+        frame: u64,
+        audio: &AudioUniformSnapshot,
+        controls: [f32; 16],
+        bpm_override: &BpmOverrideState,
+        visit: impl FnOnce(&MultipassRenderer, &chromaticity_render::wgpu::Texture) -> R,
+    ) -> Result<R, String> {
+        self.render_inner(
+            width,
+            height,
+            elapsed_secs,
+            frame,
+            audio,
+            controls,
+            bpm_override,
+            |target, renderer, _| {
+                let tex = target.texture(renderer)?;
+                Ok(visit(renderer, tex))
+            },
+        )
+    }
+
+    /// Shared body of every render entry point: resolves the scene, keeps
+    /// the cached pipelines, and lets `finish` choose what happens to the
+    /// rendered frame (readback, Meta pass, or a texture visit).
+    #[allow(clippy::too_many_arguments)]
+    fn render_inner<R>(
+        &mut self,
+        width: u32,
+        height: u32,
+        elapsed_secs: f32,
+        frame: u64,
+        audio: &AudioUniformSnapshot,
+        controls: [f32; 16],
+        bpm_override: &BpmOverrideState,
+        finish: impl FnOnce(
+            RenderTarget<'_>,
+            &MultipassRenderer,
+            &mut Option<MetaPostPass>,
+        ) -> Result<R, chromaticity_render::RenderError>,
+    ) -> Result<R, String> {
         let (scene_id, fragment_source, extra_passes) = match &self.state {
             GpuRenderState::Idle => return Err("gpu renderer is idle (no active main.glsl)".into()),
             GpuRenderState::Error { message, .. } => return Err(message.clone()),
@@ -1061,15 +1144,15 @@ impl GpuPreviewEngine {
             } else {
                 1
             };
-            let result = if apply_meta {
-                cache
-                    .render_frames_to_texture(renderer, &uniforms, frames)
-                    .and_then(|tex| {
-                        MetaPostPass::read_through(&mut self.meta_pass, renderer, tex, meta)
-                    })
-            } else {
-                cache.render_frames(renderer, &uniforms, frames)
-            }
+            let result = finish(
+                RenderTarget::Multi {
+                    cache: &mut cache,
+                    uniforms: &uniforms,
+                    frames,
+                },
+                renderer,
+                &mut self.meta_pass,
+            )
             .map_err(|err| format!("multipass render failed: {err}"));
             if result.is_ok() {
                 if self.cached_multipass.len() >= MAX_CACHED_MULTIPASS_SIZES {
@@ -1141,15 +1224,15 @@ impl GpuPreviewEngine {
             return Err("cached GPU pipeline unavailable".into());
         };
 
-        let rendered = if apply_meta {
-            cached
-                .render_to_texture(renderer, (w, h), &uniforms)
-                .and_then(|tex| {
-                    MetaPostPass::read_through(&mut self.meta_pass, renderer, tex, meta)
-                })
-        } else {
-            cached.render(renderer, (w, h), &uniforms)
-        };
+        let rendered = finish(
+            RenderTarget::Single {
+                pass: cached,
+                size: (w, h),
+                uniforms: &uniforms,
+            },
+            renderer,
+            &mut self.meta_pass,
+        );
         match rendered {
             Ok(bytes) => {
                 let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
@@ -1173,6 +1256,61 @@ impl GpuPreviewEngine {
                 };
                 Err(msg)
             }
+        }
+    }
+}
+
+/// A compiled scene pipeline ready to render one frame, handed to the
+/// `finish` step of [`GpuPreviewEngine::render_inner`].
+enum RenderTarget<'a> {
+    Single {
+        pass: &'a mut CachedSinglePass,
+        size: (u32, u32),
+        uniforms: &'a [UniformInput],
+    },
+    Multi {
+        cache: &'a mut CachedMultipass,
+        uniforms: &'a [UniformInput],
+        frames: u32,
+    },
+}
+
+impl<'a> RenderTarget<'a> {
+    /// Render and read back tightly packed RGBA8 bytes (the pre-1a path).
+    fn bytes(
+        self,
+        renderer: &MultipassRenderer,
+    ) -> Result<Vec<u8>, chromaticity_render::RenderError> {
+        match self {
+            Self::Single {
+                pass,
+                size,
+                uniforms,
+            } => pass.render(renderer, size, uniforms),
+            Self::Multi {
+                cache,
+                uniforms,
+                frames,
+            } => cache.render_frames(renderer, uniforms, frames),
+        }
+    }
+
+    /// Render and leave the frame on the GPU.
+    fn texture(
+        self,
+        renderer: &MultipassRenderer,
+    ) -> Result<&'a chromaticity_render::wgpu::Texture, chromaticity_render::RenderError> {
+        match self {
+            Self::Single {
+                pass,
+                size,
+                uniforms,
+            } => pass.render_to_texture(renderer, size, uniforms),
+            Self::Multi {
+                cache,
+                uniforms,
+                frames,
+            } => cache.render_frames_to_texture(renderer, uniforms, frames),
         }
     }
 }

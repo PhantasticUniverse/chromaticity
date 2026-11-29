@@ -241,6 +241,31 @@ pub fn apply_meta_color_pass(pixels: &mut [u8], width: u32, height: u32, meta: &
     }
 }
 
+/// Largest rectangle with `src`'s aspect ratio that fits in `dst`,
+/// centred, as `[x, y, width, height]` in destination pixels. Equal sizes
+/// give the whole destination.
+#[must_use]
+pub fn fit_rect(src: (u32, u32), dst: (u32, u32)) -> [u32; 4] {
+    if src.0 == 0 || src.1 == 0 || dst.0 == 0 || dst.1 == 0 {
+        return [0, 0, dst.0, dst.1];
+    }
+    // Compare src.w / src.h with dst.w / dst.h without floats.
+    let (sw, sh, dw, dh) = (
+        u64::from(src.0),
+        u64::from(src.1),
+        u64::from(dst.0),
+        u64::from(dst.1),
+    );
+    let (w, h) = if sw * dh >= dw * sh {
+        (dw, (dw * sh / sw).max(1))
+    } else {
+        ((dh * sw / sh).max(1), dh)
+    };
+    let x = (dw - w) / 2;
+    let y = (dh - h) / 2;
+    [x as u32, y as u32, w as u32, h as u32]
+}
+
 /// Uniform block for [`META_PASS_WGSL`]; field order matches the shader.
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 #[repr(C)]
@@ -253,10 +278,13 @@ struct MetaParams {
     flags: [u32; 4],
     /// invert, hor_mirror, vert_mirror, 0
     flags2: [u32; 4],
+    /// Destination rectangle the source fills: x, y, width, height in
+    /// destination pixels. Outside it the pass writes opaque black.
+    dst_rect: [u32; 4],
 }
 
 impl MetaParams {
-    fn from_resolved(m: &ResolvedMeta) -> Self {
+    fn from_resolved(m: &ResolvedMeta, dst_rect: [u32; 4]) -> Self {
         Self {
             tone: [m.contrast, m.brightness, m.inv_gamma, m.saturation],
             hue: [m.cos_h, m.sin_h, 0.0, 0.0],
@@ -272,6 +300,7 @@ impl MetaParams {
                 u32::from(m.vert_mirror),
                 0,
             ],
+            dst_rect,
         }
     }
 }
@@ -284,6 +313,7 @@ struct MetaParams {
     hue: vec4<f32>,
     flags: vec4<u32>,
     flags2: vec4<u32>,
+    dst_rect: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> params: MetaParams;
@@ -306,8 +336,19 @@ fn mirror_index(x: u32, len: u32, enabled: bool) -> u32 {
 @fragment
 fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let size = textureDimensions(src);
-    let x = mirror_index(u32(pos.x), size.x, params.flags2.y != 0u);
-    let y = mirror_index(u32(pos.y), size.y, params.flags2.z != 0u);
+    // Map the destination pixel into the source (nearest; exact 1:1 when
+    // the rectangle is the source size at the origin), then mirror in
+    // source pixels.
+    let rect = params.dst_rect;
+    let rel = pos.xy - vec2<f32>(f32(rect.x), f32(rect.y));
+    if (rel.x < 0.0 || rel.y < 0.0 || rel.x >= f32(rect.z) || rel.y >= f32(rect.w)) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    let scaled = rel * vec2<f32>(f32(size.x), f32(size.y)) / vec2<f32>(f32(rect.z), f32(rect.w));
+    let sx = min(u32(scaled.x), size.x - 1u);
+    let sy = min(u32(scaled.y), size.y - 1u);
+    let x = mirror_index(sx, size.x, params.flags2.y != 0u);
+    let y = mirror_index(sy, size.y, params.flags2.z != 0u);
     let texel = textureLoad(src, vec2<u32>(x, y), 0);
 
     let contrast = params.tone.x;
@@ -450,18 +491,24 @@ impl MetaPostPass {
         self.target_format
     }
 
-    /// Record the pass into `encoder`: read `src`, write `dst` (which must
-    /// have this pass's target format and `src`'s size).
+    /// Record the pass into `encoder`: read `src` (`src_size` pixels) and
+    /// write `dst` (`dst_size` pixels, this pass's target format). The
+    /// source is scaled to fit inside the destination, keeping its aspect
+    /// ratio and centring it; the bars are opaque black. Equal sizes give
+    /// an exact 1:1 copy through the colour maths.
+    #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         src: &wgpu::TextureView,
+        src_size: (u32, u32),
         dst: &wgpu::TextureView,
+        dst_size: (u32, u32),
         meta: &MetaColorConfig,
     ) {
-        let params = MetaParams::from_resolved(&meta.resolve());
+        let params = MetaParams::from_resolved(&meta.resolve(), fit_rect(src_size, dst_size));
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&params));
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("chromaticity-render meta_pass bind group"),
@@ -563,7 +610,16 @@ impl MetaPostPass {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("chromaticity-render meta_pass encoder"),
         });
-        self.encode(device, queue, &mut encoder, &src_view, &dst_view, meta);
+        self.encode(
+            device,
+            queue,
+            &mut encoder,
+            &src_view,
+            size,
+            &dst_view,
+            size,
+            meta,
+        );
         queue.submit(Some(encoder.finish()));
         readback_texture_to_bytes(device, queue, dst)
     }

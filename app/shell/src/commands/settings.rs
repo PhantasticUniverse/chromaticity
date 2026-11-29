@@ -217,6 +217,7 @@ mod tests {
                 render_scale: 0.75,
                 screen_fitting: "stretch".to_string(),
                 fps_slider_enabled: true,
+                native_output: true,
             },
             storage: StorageSettingsPayload {
                 media_folders: vec!["/tmp/media".to_string()],

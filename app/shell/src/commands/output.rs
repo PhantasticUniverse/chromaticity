@@ -85,15 +85,29 @@ pub fn open_output_window(
         .or_else(|| monitors.get(1))
         .or_else(|| monitors.first());
 
-    let mut builder = WebviewWindowBuilder::new(
-        &app,
-        OUTPUT_WINDOW_LABEL,
-        WebviewUrl::App("index.html?mode=output".into()),
-    )
-    .title("Chromaticity Output")
-    .decorations(!want_fullscreen)
-    .fullscreen(want_fullscreen)
-    .inner_size(1280.0, 720.0);
+    // Milestone 1b: with `graphics.native_output` the picture comes from a
+    // GPU surface on this window and the page only handles input.
+    let native = {
+        let state = app.state::<crate::state::AppState>();
+        let guard = match state.settings.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        // `CHROMA_NATIVE_OUTPUT=1` forces it on for smoke tests without
+        // touching the operator's settings file.
+        guard.graphics.native_output || std::env::var("CHROMA_NATIVE_OUTPUT").as_deref() == Ok("1")
+    };
+    let url = if native {
+        "index.html?mode=output&native=1"
+    } else {
+        "index.html?mode=output"
+    };
+    let mut builder =
+        WebviewWindowBuilder::new(&app, OUTPUT_WINDOW_LABEL, WebviewUrl::App(url.into()))
+            .title("Chromaticity Output")
+            .decorations(!want_fullscreen)
+            .fullscreen(want_fullscreen)
+            .inner_size(1280.0, 720.0);
 
     if let Some(mon) = chosen_monitor {
         let pos = mon.position();
@@ -103,12 +117,27 @@ pub fn open_output_window(
     let window = builder
         .build()
         .map_err(|err| format!("failed to open output window: {err}"))?;
+    if native {
+        // The surface must be created on the main thread; queue it there
+        // rather than assume which thread this command runs on.
+        let app_main = app.clone();
+        let window_main = window.clone();
+        let queued = app.run_on_main_thread(move || {
+            if let Err(err) = crate::native_output::start(&app_main, &window_main) {
+                eprintln!("[chromaticity-shell] native output unavailable: {err}");
+            }
+        });
+        if let Err(err) = queued {
+            eprintln!("[chromaticity-shell] native output not started: {err}");
+        }
+    }
     window_status(&window)
 }
 
 /// Close the stage output window if open.
 #[tauri::command]
 pub fn close_output_window(app: AppHandle) -> Result<OutputWindowStatus, String> {
+    crate::native_output::stop(&app);
     if let Some(window) = app.get_webview_window(OUTPUT_WINDOW_LABEL) {
         window
             .close()

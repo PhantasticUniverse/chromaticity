@@ -407,6 +407,8 @@ pub struct AppState {
     pub audio_threshold_handle: chromaticity_audio::AudioThresholdHandle,
     /// Live GPU preview renderer (`wgpu` + `naga` GLSL 4.50).
     pub gpu_renderer: Mutex<crate::render::GpuPreviewEngine>,
+    /// Native stage-output surface loop, when running (milestone 1b).
+    pub native_output: Mutex<Option<crate::native_output::NativeOutputHandle>>,
     /// Hysteresis-guarded adaptive resolution scale controller driven by live
     /// GPU frame times (`chromaticity_render::gpu_cost::AdaptiveScaleController`).
     pub adaptive_scale: Mutex<chromaticity_render::gpu_cost::AdaptiveScaleController>,
@@ -564,6 +566,7 @@ impl AppState {
             audio_threshold: Mutex::new(0.0_f32),
             audio_threshold_handle: chromaticity_audio::AudioThresholdHandle::default(),
             gpu_renderer: Mutex::new(crate::render::GpuPreviewEngine::new()),
+            native_output: Mutex::new(None),
             adaptive_scale: Mutex::new(
                 chromaticity_render::gpu_cost::AdaptiveScaleController::default(),
             ),

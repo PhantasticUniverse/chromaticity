@@ -63,6 +63,49 @@ pub fn render_gpu_frame(
     width: u32,
     height: u32,
 ) -> Result<tauri::ipc::Response, String> {
+    let inputs = gather_frame_inputs(&app_state);
+    let (bytes, last_frame_ms) = {
+        let (media_seq, media_frame) = crate::commands::media::scene_media_snapshot(&app_state);
+        let mut gpu = match app_state.gpu_renderer.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        gpu.sync_media(media_seq, media_frame.as_deref())?;
+        // Meta Controls run on the GPU before the single readback.
+        let bytes = gpu.render_frame_with_meta(
+            width,
+            height,
+            inputs.elapsed_secs,
+            inputs.frame,
+            &inputs.audio,
+            inputs.controls,
+            &inputs.bpm_override,
+            &inputs.meta,
+        )?;
+        let last_frame_ms = gpu.status().last_frame_ms;
+        (bytes, last_frame_ms)
+    };
+    app_state.record_gpu_frame_cost(width, height, last_frame_ms);
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// Everything one rendered frame depends on besides the scene itself.
+#[derive(Debug, Clone)]
+pub(crate) struct FrameInputs {
+    pub elapsed_secs: f32,
+    pub frame: u64,
+    pub audio: AudioUniformSnapshot,
+    pub controls: [f32; 16],
+    pub meta: MetaColorConfig,
+    pub bpm_override: crate::render::BpmOverrideState,
+}
+
+/// Gather the inputs for the next frame: controls (with XY packing), Meta
+/// Controls, audio, BPM override, and one `script.js` tick whose control
+/// writes are committed back to canonical state. Shared by the webview
+/// preview (`render_gpu_frame`) and the native stage output so they never
+/// diverge.
+pub(crate) fn gather_frame_inputs(app_state: &AppState) -> FrameInputs {
     let elapsed_secs = app_state.started_at.elapsed().as_secs_f32();
     let bpm_override = app_state.current_bpm_override();
     let (frame, audio, mut controls, meta_cfg) = {
@@ -200,29 +243,14 @@ pub fn render_gpu_frame(
         }
     }
 
-    let (bytes, last_frame_ms) = {
-        let (media_seq, media_frame) = crate::commands::media::scene_media_snapshot(&app_state);
-        let mut gpu = match app_state.gpu_renderer.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        gpu.sync_media(media_seq, media_frame.as_deref())?;
-        // Meta Controls run on the GPU before the single readback.
-        let bytes = gpu.render_frame_with_meta(
-            width,
-            height,
-            elapsed_secs,
-            frame,
-            &audio,
-            controls,
-            &bpm_override,
-            &meta_cfg,
-        )?;
-        let last_frame_ms = gpu.status().last_frame_ms;
-        (bytes, last_frame_ms)
-    };
-    app_state.record_gpu_frame_cost(width, height, last_frame_ms);
-    Ok(tauri::ipc::Response::new(bytes))
+    FrameInputs {
+        elapsed_secs,
+        frame,
+        audio,
+        controls,
+        meta: meta_cfg,
+        bpm_override,
+    }
 }
 
 /// Inner implementation for [`set_bpm_override`], unit-testable without a Tauri runtime.

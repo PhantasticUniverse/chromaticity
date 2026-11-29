@@ -365,6 +365,7 @@ pub mod offline_replay;
 pub mod scene_adapter;
 pub mod shader_cache;
 pub mod single_pass;
+pub mod surface;
 #[cfg(all(feature = "syphon-binding", target_os = "macos"))]
 pub mod syphon_adapter;
 pub mod transitions;
@@ -394,7 +395,7 @@ pub use glsl_includes::{
 pub use gpu_cost::{AdaptiveScaleConfig, AdaptiveScaleController, GpuCostTier, ScaleDecision};
 pub use media_input::{MAX_MEDIA_DIM, MediaInput, MediaKind};
 pub use meta_pass::{
-    META_PASS_WGSL, MetaColorConfig, MetaPostPass, ResolvedMeta, apply_meta_color_pass,
+    META_PASS_WGSL, MetaColorConfig, MetaPostPass, ResolvedMeta, apply_meta_color_pass, fit_rect,
 };
 pub use multipass::{
     CachedMultipass, CachedSinglePass, MultipassRenderer, MultipassSpec, PassDef, PassInputBinding,
@@ -410,6 +411,7 @@ pub use offline_replay::{
 pub use scene_adapter::{AdapterError, SceneAdapterOptions};
 pub use shader_cache::{ShaderCache, ShaderCompileMetric, ShaderId};
 pub use single_pass::{RenderError, compile_and_render_single_pass};
+pub use surface::{PresentFrame, SurfacePresenter};
 #[cfg(all(feature = "syphon-binding", target_os = "macos"))]
 pub use syphon_adapter::{
     Objc2SyphonClientHandle, Objc2SyphonServerHandle, SyphonRenderBridge, SyphonRenderBridgeError,
@@ -418,3 +420,6 @@ pub use transitions::{
     DEFAULT_TIMEOUT_MS, FixedTransitionClock, MonotonicTransitionClock, TransitionClock,
     TransitionError, TransitionOrchestrator, TransitionState,
 };
+/// Re-exported so shell code can name the textures and surface targets it
+/// passes through without its own `wgpu` dependency (same version).
+pub use wgpu;

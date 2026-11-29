@@ -89,4 +89,19 @@ describe('OutputStage live FX', () => {
     expect(queryByLabelText('Stage blackout active')).toBeInTheDocument();
     expect(container.querySelector('.output-stage__strobe')).toBeNull();
   });
+
+  it('renders no picture of its own in native mode', async () => {
+    const original = window.location.href;
+    window.history.replaceState(null, '', '/?mode=output&native=1');
+    try {
+      invokeMock.mockReturnValue(new Promise(() => {}));
+      const { container } = render(OutputStage);
+      await flush();
+      expect(container.querySelector('[data-native="true"]')).not.toBeNull();
+      expect(container.querySelector('canvas')).toBeNull();
+      expect(invokeMock).not.toHaveBeenCalledWith('get_live_fx');
+    } finally {
+      window.history.replaceState(null, '', original);
+    }
+  });
 });

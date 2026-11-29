@@ -49,6 +49,7 @@ const SAMPLE_PAYLOAD: SettingsPayload = {
     render_scale: 1.5,
     screen_fitting: 'fill',
     fps_slider_enabled: true,
+    native_output: false,
   },
   storage: {
     media_folders: ['/tmp/A', '/tmp/B'],
@@ -254,6 +255,7 @@ describe('settingsStore', () => {
             render_scale: 1.0,
             screen_fitting: 'fit',
             fps_slider_enabled: false,
+            native_output: false,
           },
           storage: {
             media_folders: [],
@@ -335,6 +337,7 @@ describe('settingsStore', () => {
         render_scale: 1.0,
         screen_fitting: 'fit',
         fps_slider_enabled: false,
+        native_output: false,
       },
       storage: {
         media_folders: [],

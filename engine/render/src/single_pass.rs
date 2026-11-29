@@ -226,6 +226,11 @@ pub enum RenderError {
         /// Mapping rationale per ADR-020 §7 / docs/54 Phase-2.
         reason: String,
     },
+
+    /// Creating, configuring or acquiring a window surface failed
+    /// (`SurfacePresenter`, milestone 1b).
+    #[error("window surface failed: {0}")]
+    Surface(String),
 }
 
 /// GLSL source for the hardcoded full-screen triangle vertex shader.

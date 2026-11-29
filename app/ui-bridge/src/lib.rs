@@ -1569,6 +1569,8 @@ pub struct GraphicsSettingsPayload {
     pub render_scale: f32,
     pub screen_fitting: String,
     pub fps_slider_enabled: bool,
+    /// Native GPU surface for the stage output window (experimental).
+    pub native_output: bool,
 }
 
 impl From<chromaticity_runtime::settings::GraphicsSettings> for GraphicsSettingsPayload {
@@ -1587,6 +1589,7 @@ impl From<chromaticity_runtime::settings::GraphicsSettings> for GraphicsSettings
             render_scale: s.render_scale,
             screen_fitting: s.screen_fitting,
             fps_slider_enabled: s.fps_slider_enabled,
+            native_output: s.native_output,
         }
     }
 }
@@ -1607,6 +1610,7 @@ impl From<GraphicsSettingsPayload> for chromaticity_runtime::settings::GraphicsS
             render_scale: p.render_scale,
             screen_fitting: p.screen_fitting,
             fps_slider_enabled: p.fps_slider_enabled,
+            native_output: p.native_output,
         }
     }
 }

@@ -179,6 +179,11 @@ pub struct GraphicsSettings {
     pub screen_fitting: String,
     #[serde(default)]
     pub fps_slider_enabled: bool,
+    /// Present the stage output window through a native GPU surface
+    /// instead of the webview canvas (milestone 1b; experimental, off by
+    /// default).
+    #[serde(default)]
+    pub native_output: bool,
 }
 
 impl GraphicsSettings {
@@ -234,6 +239,7 @@ impl Default for GraphicsSettings {
             render_scale: Self::default_render_scale(),
             screen_fitting: Self::default_screen_fitting(),
             fps_slider_enabled: false,
+            native_output: false,
         }
     }
 }

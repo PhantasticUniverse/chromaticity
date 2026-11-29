@@ -4,4 +4,8 @@
  * IPC-facing graphics preferences mirroring
  * [`chromaticity_runtime::settings::GraphicsSettings`].
  */
-export type GraphicsSettingsPayload = { resolution_preset: string, custom_resolution_enabled: boolean, custom_width: number, custom_height: number, fps_target: string, vsync: boolean, hdr_target: string, display: string, color_space: string, multi_display_mode: string, render_scale: number, screen_fitting: string, fps_slider_enabled: boolean, };
+export type GraphicsSettingsPayload = { resolution_preset: string, custom_resolution_enabled: boolean, custom_width: number, custom_height: number, fps_target: string, vsync: boolean, hdr_target: string, display: string, color_space: string, multi_display_mode: string, render_scale: number, screen_fitting: string, fps_slider_enabled: boolean,
+/**
+ * Native GPU surface for the stage output window (experimental).
+ */
+native_output: boolean, };

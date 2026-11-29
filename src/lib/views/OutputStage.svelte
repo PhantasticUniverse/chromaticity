@@ -15,6 +15,13 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   } from '../widgets/scene-kind-from-metadata';
   import SceneCanvas from '../widgets/SceneCanvas.svelte';
 
+  // Milestone 1b: in native mode a GPU surface covers this page and draws
+  // the picture (including blackout / strobe); the page only keeps the
+  // keyboard, double-click and cursor handling, and renders nothing.
+  const isNative =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('native') === '1';
+
   let isFullscreen = $state(false);
   let mirrorCanvasEl = $state<HTMLCanvasElement | null>(null);
   let mirrorActive = $state(false);
@@ -27,6 +34,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   let stopStageFx: (() => void) | null = null;
 
   onMount(() => {
+    if (isNative) return;
     stopStageFx = stageFxStore.start();
     void loadedSceneStore.hydrate();
     hydratePollTimer = setInterval(() => {
@@ -117,8 +125,10 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   data-testid="output-stage"
   ondblclick={() => void handleToggleFullscreen()}
 >
-  <div class="output-stage__canvas">
-    {#if stageFxStore.fx.blackout}
+  <div class="output-stage__canvas" data-native={isNative ? 'true' : undefined}>
+    {#if isNative}
+      <!-- Native surface draws above this page. -->
+    {:else if stageFxStore.fx.blackout}
       <div class="output-stage__blackout" aria-label="Stage blackout active"></div>
     {:else}
       <canvas

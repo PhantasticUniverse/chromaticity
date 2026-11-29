@@ -68,6 +68,7 @@ export const DEFAULT_SETTINGS: SettingsPayload = {
     render_scale: 1.0,
     screen_fitting: 'fit',
     fps_slider_enabled: false,
+    native_output: false,
   },
   storage: {
     media_folders: [],
