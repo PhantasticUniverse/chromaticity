@@ -54,6 +54,12 @@ chromaticity-observability = { version = "0.0.0", path = "../observability" }
 # via cargo deny check licenses in the preflight).
 cpal = "0.17"
 
+# rubato 4 (MIT OR Apache-2.0) resamples captured PCM to the 48 kHz
+# broadcast rate for the BroadcastMixer / recorder (milestone 3b). The
+# async sinc resampler is used (no FFT feature): its ratio can be nudged
+# at runtime to steer device-clock drift later.
+rubato = { version = "4", default-features = false }
+
 # crossbeam-channel 0.5 backs the bounded SPSC channel between the
 # cpal data callback (audio thread) and the analyser-side
 # `CpalSource::try_pull`. Bounded capacity + drop-on-full is the

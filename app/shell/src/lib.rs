@@ -22,6 +22,7 @@
 // last tick, which is a no-op when no command handler ran in the
 // intervening ~16ms.
 
+pub mod broadcast_audio;
 pub mod commands;
 pub mod frame_stats;
 pub mod live_fx;
@@ -232,8 +233,12 @@ pub fn run() -> Result<(), tauri::Error> {
                 input_gain_handle: Some(input_gain_handle),
                 channel_pair: channel_pair_handle,
                 threshold: app_state_bootstrap.audio_threshold_handle.clone(),
+                pcm_tap: Some(app_state_bootstrap.broadcast_audio.tap.clone()),
                 ..AudioRuntimeConfig::default()
             };
+            app_state_bootstrap
+                .broadcast_audio
+                .set_source_for_preference(preferred_input.as_deref());
             let runtime = AudioRuntime::with_preferred_device(
                 preferred_input.as_deref(),
                 audio_config,
@@ -255,6 +260,13 @@ pub fn run() -> Result<(), tauri::Error> {
             // the function-level prose for the timing rationale.
             let shutdown = Arc::new(AtomicBool::new(false));
             let shutdown_for_thread = Arc::clone(&shutdown);
+            // (d) Broadcast audio clock: drains the PCM tap into the
+            // BroadcastMixer every 10 ms. Stops with the scheduler's flag.
+            if let Err(err) =
+                broadcast_audio::spawn(app.handle().clone(), Arc::clone(&shutdown))
+            {
+                eprintln!("[chromaticity-shell] broadcast audio thread not started: {err}");
+            }
             let app_handle = app.handle().clone();
             let mut scheduler_owned = scheduler;
             let crash_resume_path_for_thread = crash_resume_path;
@@ -267,7 +279,6 @@ pub fn run() -> Result<(), tauri::Error> {
                     let mut crash_resume_adapter = crash_resume_path_for_thread
                         .map(|path| CrashResumeAdapter::new(CanonicalBinarySnapshotter, path));
                     let mut scheduler_ticks: u64 = 0;
-                    let mut mixer_out_buf = [0.0_f32; 32];
                     while !shutdown_for_thread.load(Ordering::Acquire) {
                         scheduler_ticks = scheduler_ticks.wrapping_add(1);
                         let tick_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -288,7 +299,9 @@ pub fn run() -> Result<(), tauri::Error> {
                             };
                             drop(state_guard);
 
-                            // Feed live audio energy into BroadcastMixer and ClockSyncCoordinator.
+                            // Feed the live tempo into ClockSyncCoordinator. (The
+                            // BroadcastMixer runs on its own audio clock:
+                            // `broadcast_audio`.)
                             let live_audio = {
                                 let slot = match app_state.audio_snapshot_slot.lock() {
                                     Ok(g) => Arc::clone(&g),
@@ -300,13 +313,6 @@ pub fn run() -> Result<(), tauri::Error> {
                                 };
                                 snap
                             };
-                            let master_block = [live_audio.rms; 32];
-                            if let Ok(mut mixer) = app_state.broadcast_mixer.lock() {
-                                mixer.mix_stereo_block(
-                                    &[(chromaticity_audio::mixer::BusId::MasterAudio, &master_block[..])],
-                                    &mut mixer_out_buf,
-                                );
-                            }
                             if live_audio.bpm > 0.0 {
                                 if let Ok(mut clock) = app_state.clock_sync.lock() {
                                     let now_ms = app_state.started_at.elapsed().as_millis() as u64;

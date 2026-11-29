@@ -221,6 +221,7 @@ pub mod ingest_negotiation;
 pub mod metering;
 pub mod mixer;
 pub mod observability;
+pub mod pcm_tap;
 pub mod runtime;
 pub mod silent;
 pub mod spectrum;
@@ -242,6 +243,7 @@ pub use mixer::{
     DynamicsConfig, MAX_BUS_GAIN_DB, MAX_SYNC_OFFSET_MS, MIN_BUS_GAIN_DB, constant_power_pan_gains,
     stereo_balance_gains,
 };
+pub use pcm_tap::{BROADCAST_RATE_HZ, PcmTap, PcmTapStats};
 pub use runtime::{AudioInputGainHandle, AudioThresholdHandle, apply_noise_gate};
 pub use spectrum::{
     BpmEstimate, FusedBpmEstimator, SPECTRUM_BANDS_48, SPECTRUM_BANDS_64, compute_log_spectrum_64,

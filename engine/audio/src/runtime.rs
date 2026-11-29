@@ -276,6 +276,11 @@ pub struct AudioRuntimeConfig {
     pub channel_pair: AudioChannelPairHandle,
     /// Lock-free noise-gate threshold read on every hop (default 0 = off).
     pub threshold: AudioThresholdHandle,
+    /// Optional broadcast PCM tap. Every pulled frame is pushed to it after
+    /// the channel-pair selection and before the input gain and noise gate
+    /// (milestone 3b). Pass the same tap to a hot-swapped runtime so the
+    /// broadcast mix keeps its buffer.
+    pub pcm_tap: Option<crate::pcm_tap::PcmTap>,
 }
 
 impl Default for AudioRuntimeConfig {
@@ -287,6 +292,7 @@ impl Default for AudioRuntimeConfig {
             input_gain_handle: None,
             channel_pair: AudioChannelPairHandle::default(),
             threshold: AudioThresholdHandle::default(),
+            pcm_tap: None,
         }
     }
 }
@@ -317,6 +323,7 @@ pub struct AudioRuntime {
     is_silent_primary: bool,
     channel_pair: AudioChannelPairHandle,
     threshold: AudioThresholdHandle,
+    pcm_tap: Option<crate::pcm_tap::PcmTap>,
     shared: Arc<Mutex<AudioUniformSnapshot>>,
 }
 
@@ -435,6 +442,7 @@ impl AudioRuntime {
             is_silent_primary,
             channel_pair: config.channel_pair,
             threshold: config.threshold,
+            pcm_tap: config.pcm_tap,
             shared: Arc::new(Mutex::new(AudioUniformSnapshot::default())),
         }
     }
@@ -469,6 +477,7 @@ impl AudioRuntime {
             is_silent_primary,
             channel_pair,
             threshold,
+            pcm_tap,
             shared,
         } = self;
         let shared_for_thread = Arc::clone(&shared);
@@ -508,6 +517,13 @@ impl AudioRuntime {
                                         usize::from(right),
                                     );
                                     frame = AudioFrame::new(frame.sample_rate_hz(), 2, stereo);
+                                }
+                                if let Some(tap) = pcm_tap.as_ref() {
+                                    tap.push(
+                                        frame.sample_rate_hz(),
+                                        frame.channels(),
+                                        frame.samples(),
+                                    );
                                 }
                                 let gain_linear = input_gain_for_thread.get_linear();
                                 if (gain_linear - 1.0).abs() > f32::EPSILON {
@@ -1045,8 +1061,10 @@ mod runtime_pins {
         }
 
         let pulls = Arc::new(AtomicU32::new(0));
+        let tap = crate::pcm_tap::PcmTap::new(48_000);
         let cfg = AudioRuntimeConfig {
             input_gain_linear: 2.0,
+            pcm_tap: Some(tap.clone()),
             ..AudioRuntimeConfig::default()
         };
         let runtime = AudioRuntime::from_primary(
@@ -1076,6 +1094,11 @@ mod runtime_pins {
             "expected gained peak 0.5, got {}",
             snapshot.peak
         );
+        // The broadcast tap gets the frame as captured (before the gain),
+        // mono copied to stereo.
+        let mut tapped = vec![0.0_f32; 128 * 2];
+        assert_eq!(tap.pop_into(&mut tapped), 128);
+        assert!(tapped.iter().all(|&v| (v - 0.25).abs() < 1e-6));
 
         handle.shutdown();
     }

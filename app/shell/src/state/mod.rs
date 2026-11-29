@@ -455,6 +455,8 @@ pub struct AppState {
     pub entitlement_token: Mutex<Option<chromaticity_entitlement::Token>>,
     /// 4-bus broadcast audio mixer (Master, Mic, Media, Alerts) with per-bus gain/mute/solo/meters.
     pub broadcast_mixer: Mutex<chromaticity_audio::mixer::BroadcastMixer>,
+    /// Captured PCM in, mixed program audio out (milestone 3b).
+    pub broadcast_audio: crate::broadcast_audio::BroadcastAudio,
     /// Multi-source tempo clock coordinator (Pro DJ Link > Ableton Link > MIDI Clock > Audio).
     pub clock_sync: Mutex<chromaticity_runtime::clock_sync::ClockSyncCoordinator>,
     /// Phrase-aligned DJ auto-transition planner backed by Pro DJ Link / beat grid.
@@ -596,6 +598,7 @@ impl AppState {
             script_host: Mutex::new(crate::script_host::ScriptHost::new()),
             entitlement_token: Mutex::new(None),
             broadcast_mixer: Mutex::new(chromaticity_audio::mixer::BroadcastMixer::new(48_000)),
+            broadcast_audio: crate::broadcast_audio::BroadcastAudio::new(),
             clock_sync: Mutex::new(chromaticity_runtime::clock_sync::ClockSyncCoordinator::new()),
             auto_transition_planner: Mutex::new(
                 chromaticity_runtime::pro_dj_link_listener::AutoTransitionPlanner::new(
@@ -668,8 +671,11 @@ impl AppState {
                 input_gain_handle: Some(input_gain_handle),
                 channel_pair: self.live_audio_channel_pair_handle(),
                 threshold: self.audio_threshold_handle.clone(),
+                pcm_tap: Some(self.broadcast_audio.tap.clone()),
                 ..AudioRuntimeConfig::default()
             };
+            self.broadcast_audio
+                .set_source_for_preference(preferred_input);
             let new_runtime = AudioRuntime::with_preferred_device(preferred_input, audio_config);
             let new_snapshot_handle = new_runtime.snapshot_handle();
             self.install_audio_snapshot_handle(new_snapshot_handle);
