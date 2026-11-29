@@ -73,6 +73,10 @@ development. Highlights since initial scaffolding:
 - The Mix view's audio faders start from the broadcast mixer's actual state
   (0 dB by default), so what they show is what recordings and the
   program-mix stream carry.
+- Native output now shows the **Mix program** while the Mix view is open,
+  and the active scene otherwise. A Settings → Graphics option, **When Mix
+  pauses**, chooses whether the output falls back to the scene (default) or
+  holds the last Mix frame when Mix stops sending frames.
 - Playlist cues set to **fade** crossfade to the next scene on the GPU over
   their crossfade time instead of cutting; if the next scene fails to load
   or compile, the current one stays on screen.

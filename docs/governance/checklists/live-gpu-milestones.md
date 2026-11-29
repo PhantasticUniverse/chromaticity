@@ -39,7 +39,7 @@ nothing. When the Windows check happens, cover at least:
 | ----- | ----- | ------ |
 | 1a | Render-to-texture accessors on `CachedSinglePass` / `CachedMultipass` (readback becomes a wrapper); GPU meta colour/mirror post-pass in `engine/render` with the CPU pass kept as the test oracle; shell renders scene → meta pass → one readback. | Done — see below |
 | 1b | Native surface for the stage output window: `wgpu::Surface` from the Tauri window, present loop on the shell side, meta pass encoding straight into the swapchain view; webview canvas path kept for the in-app preview. | Done, opt-in; AO-verified on screen 2026-11-29 — see below |
-| 1c | Retire the IPC Canvas2D blit for the output window; latency + frame-pacing measurement against the canvas path. | Pacing instrumented (see below). Retiring the canvas path waits on milestone 4: native mode does not show the Mix program feed, so making it the default would drop Mix output. |
+| 1c | Retire the IPC Canvas2D blit for the output window; latency + frame-pacing measurement against the canvas path. | Pacing instrumented (see below). The Mix program feed now reaches native mode (4b); making it the default awaits the AO's go-ahead and the Windows check. |
 
 ### 1a result
 
@@ -395,7 +395,7 @@ Starting point (survey 2026-11-29):
 | Slice | Scope | Status |
 | ----- | ----- | ------ |
 | 4a | GPU scene crossfade: keep the outgoing scene's pipelines through a transition, render both, mix with a cached crossfade pass; shared by the preview and the native output. Transition length from the caller (`load_scene` gains a fade duration; the UI's choice wired through). | Done — see below |
-| 4b | Mix program on the native output: the composited program frame reaches the native surface (unblocks 1c, retiring the canvas output path). | Open |
+| 4b | Mix program on the native output: the composited program frame reaches the native surface (unblocks 1c, retiring the canvas output path). | Done — see below |
 | 4c | Native compositor for Rust-sourced layers (scenes, media) built on `compositor.rs`, cached and texture-based. | Open |
 | 4d | Syphon publish on macOS (framework build, IOSurface-backed output texture, `publishFrameTexture`). | Open |
 | 4e | Spout / NDI. | Deferred: Spout with the Windows PC test (and a DX11 / DX12 decision); NDI needs a licence review. |
@@ -432,6 +432,31 @@ Starting point (survey 2026-11-29):
   the fade's length.
 - Not verified: a fade in the running app (the playlist path), the
   native output during a fade, Vulkan.
+
+### 4b result
+
+- While the output is open and native (`output_window_status.native`),
+  Mix composites at 30 fps and sends the same JPEG it makes for the
+  recorder to `push_program_frame`. `app/shell/src/program_feed.rs` keeps
+  the newest frame; the native loop decodes it (zune-jpeg 0.4) only when
+  new and draws it through `SurfacePresenter::draw_rgba`. Blackout and
+  strobe still win; Meta controls are not applied (as on the canvas
+  mirror).
+- When frames stop while Mix is open (one screen, Mix fullscreen and out
+  of sight, macOS pauses it), the output falls back to the scene after
+  1.5 s by default; Settings → Graphics "When Mix pauses"
+  (`graphics.native_output_hold_mix`) holds the last frame instead.
+  Closing Mix clears the feed, so the output always returns to the scene.
+- Evidence: decode and freshness tests; the fallback / hold decision
+  test; AO-verified in the app (output switches to the Mix program in
+  Mix and back to the scene in Perform); the native log counts frames
+  shown from Mix (601 of 601 in steady windows).
+- Limits: the program is still composited in the webview, so it pauses
+  with it (4c would composite in Rust); JPEG at quality 0.82; Mix at
+  1280×720.
+- 1c (native output as the default, retiring the canvas path) is no
+  longer blocked by the Mix feed; it still needs the AO's go-ahead and a
+  Windows check.
 
 Deferred, recorded here: simultaneous mic + system capture (one source
 today); a separate Media bus (the macOS tap already captures the app's
