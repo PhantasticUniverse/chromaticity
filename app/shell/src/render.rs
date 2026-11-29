@@ -2499,6 +2499,47 @@ void main() {
         assert_eq!(engine.status().scene_id.as_deref(), Some("blue"));
     }
 
+    /// Manual visual check of a real crossfade: demo-kaleido to the lotus
+    /// over one second, six frames written as PPMs to
+    /// `CHROMA_FADE_DUMP_DIR`. Run with `CHROMA_FADE_DUMP_DIR=<dir> cargo
+    /// test -p chromaticity-app --lib crossfade_visual_dump -- --ignored`.
+    #[test]
+    #[ignore = "manual visual check; writes files"]
+    fn crossfade_visual_dump() {
+        let Ok(out) = std::env::var("CHROMA_FADE_DUMP_DIR") else {
+            eprintln!("CHROMA_FADE_DUMP_DIR unset; nothing written");
+            return;
+        };
+        let out = PathBuf::from(out);
+        std::fs::create_dir_all(&out).unwrap();
+        let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources/scenes/library");
+        let mut engine = GpuPreviewEngine::new();
+        engine.set_resource_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources"));
+        engine.set_scene("kaleido".into(), &lib.join("demo-kaleido.chroma"));
+        let (w, h) = (320_u32, 180_u32);
+        let audio = AudioUniformSnapshot::default();
+        let bpm = BpmOverrideState::default();
+        engine
+            .render_frame_with_bpm(w, h, 2.0, 1, &audio, [0.5; 16], &bpm)
+            .unwrap();
+        engine
+            .set_scene_with_fade(
+                "lotus".into(),
+                &lib.join("gm-dyson-prismatic-lotus.chroma"),
+                1.0,
+            )
+            .unwrap();
+        for (i, t) in [3.0_f32, 3.2, 3.4, 3.6, 3.8, 4.0].iter().enumerate() {
+            let bytes = engine
+                .render_frame_with_bpm(w, h, *t, 2 + i as u64, &audio, [0.5; 16], &bpm)
+                .unwrap();
+            let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+            ppm.extend(bytes.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]));
+            std::fs::write(out.join(format!("fade-{i}.ppm")), ppm).unwrap();
+        }
+        assert!(!engine.is_fading(), "the fade completes at t = 4.0");
+    }
+
     #[test]
     fn the_outgoing_scene_keeps_its_last_controls() {
         let mut engine = GpuPreviewEngine::new();

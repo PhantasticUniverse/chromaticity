@@ -12,6 +12,21 @@ import { resolveSetlistRowToSceneId } from '../data/perform-setlist-resolver';
 import { FESTIVAL_SET_CUES, type CueFixture } from '../data/playlist-fixtures';
 import { registerStateMachine } from '../state';
 
+/** Longest crossfade a cue can ask for (matches the shell's limit). */
+const MAX_CUE_FADE_MS = 30_000;
+
+/**
+ * The crossfade a cue asks for, in ms: its `crossfade` text (`'06.4s'`,
+ * `'2s'`, `'1.5'`) when its transition is `fade`, otherwise 0 (a cut).
+ * Unparseable text is a cut.
+ */
+export function cueFadeMs(cue: Pick<CueFixture, 'transition' | 'crossfade'>): number {
+  if (cue.transition !== 'fade') return 0;
+  const match = /^\s*(\d+(?:\.\d+)?)\s*s?\s*$/i.exec(cue.crossfade);
+  if (!match?.[1]) return 0;
+  return Math.min(MAX_CUE_FADE_MS, Math.round(Number.parseFloat(match[1]) * 1000));
+}
+
 export const PLAYLIST_CUES_STORAGE_KEY = 'chromaticity.playlist.cues.v1';
 
 export type PlaylistPlaybackState = 'stopped' | 'playing';
@@ -165,14 +180,14 @@ class PlaylistStore {
         (c) => c.id.toLowerCase() === normalized || c.title.toLowerCase() === normalized,
       );
       if (directMatch) {
-        await loadedSceneStore.load(directMatch.path);
+        await loadedSceneStore.load(directMatch.path, { fadeMs: cueFadeMs(cue) });
         return;
       }
       const targetId = resolveSetlistRowToSceneId({ name: cue.scene, kind: '' });
       if (targetId === null) return;
       const card = cards.find((c) => c.id === targetId);
       if (!card) return;
-      await loadedSceneStore.load(card.path);
+      await loadedSceneStore.load(card.path, { fadeMs: cueFadeMs(cue) });
     } catch {
       // Outside Tauri or scene unavailable: continue playback safely.
     }

@@ -89,7 +89,11 @@ pub(crate) fn build_loaded_scene_payload(scene: &Scene, path: &Path) -> LoadedSc
 ///
 /// Inner implementation invoked by both the Tauri wrapper and unit
 /// tests; takes a borrowed [`AppState`] directly.
-fn load_scene_impl(app: &AppState, path: String) -> Result<LoadedScenePayload, String> {
+pub(crate) fn load_scene_impl(
+    app: &AppState,
+    path: String,
+    fade_ms: Option<u32>,
+) -> Result<LoadedScenePayload, String> {
     let path_buf = PathBuf::from(&path);
 
     // Parse the `.chroma` directory. `load_chroma_dir` validates the
@@ -105,7 +109,17 @@ fn load_scene_impl(app: &AppState, path: String) -> Result<LoadedScenePayload, S
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        gpu_guard.set_scene(payload.id.clone(), &path_buf);
+        // A fade keeps the live scene on screen until the new one renders
+        // and refuses a scene it cannot arm (ADR-007); without one this is
+        // the hard cut it always was.
+        match fade_ms.filter(|ms| *ms > 0) {
+            Some(ms) => gpu_guard.set_scene_with_fade(
+                payload.id.clone(),
+                &path_buf,
+                (ms.min(MAX_SCENE_FADE_MS) as f32) / 1000.0,
+            )?,
+            None => gpu_guard.set_scene(payload.id.clone(), &path_buf),
+        }
     }
 
     // Arm the live QuickJS `script.js` host if this `.chroma` package ships `script.js`.
@@ -165,9 +179,13 @@ fn loaded_scene_impl(app: &AppState) -> Result<Option<LoadedScenePayload>, Strin
 pub fn load_scene(
     app_state: State<'_, AppState>,
     path: String,
+    fade_ms: Option<u32>,
 ) -> Result<LoadedScenePayload, String> {
-    load_scene_impl(app_state.inner(), path)
+    load_scene_impl(app_state.inner(), path, fade_ms)
 }
+
+/// Longest scene crossfade `load_scene` accepts (30 s).
+pub const MAX_SCENE_FADE_MS: u32 = 30_000;
 
 /// Read the most recently loaded scene's payload, or `null` when
 /// the runtime has not loaded a scene yet.
@@ -296,7 +314,7 @@ mod tests {
         assert!(loaded_scene_impl(&app).unwrap().is_none());
 
         let path = demo_kaleido_path().to_string_lossy().into_owned();
-        let loaded: LoadedScenePayload = load_scene_impl(&app, path.clone()).unwrap();
+        let loaded: LoadedScenePayload = load_scene_impl(&app, path.clone(), None).unwrap();
         assert_eq!(loaded.id, "demo-kaleido");
 
         // Read-back via loaded_scene_impl returns the same payload.
@@ -305,12 +323,36 @@ mod tests {
     }
 
     #[test]
+    fn a_faded_load_keeps_the_live_scene_until_the_fade_and_a_plain_load_cuts() {
+        let app = AppState::new();
+        let kaleido = demo_kaleido_path().to_string_lossy().into_owned();
+        let spectrum = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../resources/scenes/library/demo-spectrum.chroma")
+            .to_string_lossy()
+            .into_owned();
+        load_scene_impl(&app, kaleido.clone(), None).unwrap();
+        assert!(!app.gpu_renderer.lock().unwrap().is_fading());
+        let faded = load_scene_impl(&app, spectrum, Some(1_500)).unwrap();
+        assert_eq!(faded.id, "demo-spectrum");
+        {
+            let gpu = app.gpu_renderer.lock().unwrap();
+            assert!(gpu.is_fading(), "a fade keeps the outgoing scene");
+            assert_eq!(gpu.status().scene_id.as_deref(), Some("demo-spectrum"));
+        }
+        load_scene_impl(&app, kaleido, Some(0)).unwrap();
+        assert!(
+            !app.gpu_renderer.lock().unwrap().is_fading(),
+            "0 ms is a hard cut"
+        );
+    }
+
+    #[test]
     fn load_scene_impl_rejects_non_chroma_directory() {
         let app = AppState::new();
         // The crate root itself is a directory, but its extension is
         // not `.chroma`; `load_chroma_dir` must reject it.
         let path = env!("CARGO_MANIFEST_DIR").to_string();
-        let result = load_scene_impl(&app, path);
+        let result = load_scene_impl(&app, path, None);
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(
@@ -323,8 +365,8 @@ mod tests {
     fn load_scene_impl_overwrites_previously_loaded_scene() {
         let app = AppState::new();
         let path = demo_kaleido_path().to_string_lossy().into_owned();
-        let _first = load_scene_impl(&app, path.clone()).unwrap();
-        let second = load_scene_impl(&app, path.clone()).unwrap();
+        let _first = load_scene_impl(&app, path.clone(), None).unwrap();
+        let second = load_scene_impl(&app, path.clone(), None).unwrap();
         // Same fixture → same payload. The test pins the "store
         // replaces previous record" path rather than a no-op append.
         assert_eq!(second.id, "demo-kaleido");

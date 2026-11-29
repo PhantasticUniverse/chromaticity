@@ -64,8 +64,10 @@ class LoadedSceneStore {
   /**
    * Load the `.chroma` package at `path` into the runtime and update
    * `snapshot`. Out-of-order responses from superseded loads are dropped.
+   * With `fadeMs` > 0 the renderer crossfades from the live scene instead
+   * of cutting (and keeps the live scene if the new one cannot render).
    */
-  async load(path: string): Promise<LoadedScenePayload | null> {
+  async load(path: string, options?: { fadeMs?: number }): Promise<LoadedScenePayload | null> {
     const reqId = ++this.#nextRequestId;
     this.machine = beginRequest(
       untrack(() => this.machine),
@@ -73,7 +75,11 @@ class LoadedSceneStore {
     );
     try {
       const { invoke } = await import('@tauri-apps/api/core');
-      const payload = await invoke<LoadedScenePayload>('load_scene', { path });
+      const fadeMs = options?.fadeMs;
+      const payload = await invoke<LoadedScenePayload>(
+        'load_scene',
+        fadeMs !== undefined && fadeMs > 0 ? { path, fadeMs: Math.round(fadeMs) } : { path },
+      );
       const next = succeedRequest(
         untrack(() => this.machine),
         reqId,

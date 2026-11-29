@@ -71,6 +71,19 @@ describe('loadedSceneStore', () => {
     expect(loadedSceneStore.loading).toBe(false);
   });
 
+  it('load() passes a crossfade through and omits a zero one', async () => {
+    invokeMock.mockResolvedValue(SAMPLE_PAYLOAD);
+    const { loadedSceneStore } = await import('./loadedScene.svelte');
+    loadedSceneStore.reset();
+    await loadedSceneStore.load('/tmp/a.chroma', { fadeMs: 6400.4 });
+    expect(invokeMock).toHaveBeenLastCalledWith('load_scene', {
+      path: '/tmp/a.chroma',
+      fadeMs: 6400,
+    });
+    await loadedSceneStore.load('/tmp/b.chroma', { fadeMs: 0 });
+    expect(invokeMock).toHaveBeenLastCalledWith('load_scene', { path: '/tmp/b.chroma' });
+  });
+
   it('load() captures the rejection message on `error` and leaves snapshot unchanged', async () => {
     invokeMock.mockRejectedValueOnce(new Error('scene.json missing'));
     const { loadedSceneStore } = await import('./loadedScene.svelte');

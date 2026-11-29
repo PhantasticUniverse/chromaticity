@@ -19,8 +19,11 @@ import type { LoadedScenePayload } from './bindings';
 /// the shell-side AppState; rejects on directory-shape errors,
 /// missing `scene.json`, or JSON parse failures with the engine-side
 /// `LoadError`'s Display string.
-export async function loadScene(path: string): Promise<LoadedScenePayload> {
-  return await invoke<LoadedScenePayload>('load_scene', { path });
+export async function loadScene(path: string, fadeMs?: number): Promise<LoadedScenePayload> {
+  return await invoke<LoadedScenePayload>(
+    'load_scene',
+    fadeMs !== undefined && fadeMs > 0 ? { path, fadeMs: Math.round(fadeMs) } : { path },
+  );
 }
 
 /// Read the most recently loaded scene's payload, or `null` when no

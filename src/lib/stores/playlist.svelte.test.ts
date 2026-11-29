@@ -126,3 +126,14 @@ describe('playlistStore', () => {
     expect(playlistStore.position).toBe(0);
   });
 });
+
+describe('cueFadeMs', () => {
+  it('reads a fade cue crossfade and cuts otherwise', async () => {
+    const { cueFadeMs } = await import('./playlist.svelte');
+    expect(cueFadeMs({ transition: 'fade', crossfade: '06.4s' })).toBe(6400);
+    expect(cueFadeMs({ transition: 'fade', crossfade: '2' })).toBe(2000);
+    expect(cueFadeMs({ transition: 'fade', crossfade: '90s' })).toBe(30_000);
+    expect(cueFadeMs({ transition: 'cut', crossfade: '06.4s' })).toBe(0);
+    expect(cueFadeMs({ transition: 'fade', crossfade: '4 bars' })).toBe(0);
+  });
+});
