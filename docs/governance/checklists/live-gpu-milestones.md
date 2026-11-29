@@ -83,13 +83,15 @@ Evidence (release build, this MacBook, built-in display, output window
 | `demo-kaleido` | 119.6 fps | all | 0.7 ms | 0.3 ms |
 | `gm-dyson-prismatic-lotus` | 44–48 fps | all | 8.8–9.4 ms | 0.4 ms |
 
-Correction (2026-11-29): the lotus figure is GPU-bound, not lock
-contention. The ignored `scene_gpu_cost` test (render to texture, wait
-for idle, release) gives lotus 9.98 ms per frame at 1920×1080, 5.13 ms at
+Correction (2026-11-29): the lotus figure is mainly GPU load, and the
+earlier "lock contention" reading was wrong as the main cause. The
+ignored `scene_gpu_cost` test (render to texture, wait for idle, release)
+gives lotus 9.98 ms of GPU time per frame at 1920×1080, 5.13 ms at
 1280×720 and 2.6 ms at 960×540; kaleido 1.3 ms at every size. At 1080p
-lotus misses a 120 Hz budget (8.3 ms) on its own, and the preview's
-480×270 render queues on the same GPU. The "under 0.5 ms" figure was CPU
-encode time only. Headless tests cover
+lotus misses a 120 Hz budget (8.3 ms) on its own. Lock contention is
+also present (see the 1c table): the preview holds the engine lock
+through a blocking readback that queues behind the output's GPU work.
+The "under 0.5 ms" figure was CPU encode time only. Headless tests cover
 format choice, letterbox geometry, the scaled Meta pass into a BGRA
 target against the CPU oracle, and solid clears.
 
@@ -117,18 +119,32 @@ milestone 4).
 ### 1c progress: frame pacing (software timings, not glass-to-glass)
 
 `app/shell/src/frame_stats.rs`; the native loop always logs, the
-webview preview with `CHROMA_FRAME_STATS=1`. Release, this MacBook, 5 s
-windows, native output 2560×1440 surface / 1920×1080 render, preview
-480×270 in the main window, both running:
+webview preview with `CHROMA_FRAME_STATS=1`. Release, this MacBook, final
+binary (output webview hidden), 5 s windows, native output 2560×1440
+surface / 1920×1080 render, preview 480×270 in the main window:
 
-| Scene | Native fps | Present interval p50 / p99 / max | Acquire (vsync) wait p50 | Lock wait p50 / p99 | Preview calls/s | Preview call p50 / p99 |
-| ----- | ---------- | -------------------------------- | ------------------------ | ------------------- | --------------- | ---------------------- |
-| `demo-kaleido` | 120.0 | 8.20 / 9.96 / 10.74 ms | 6.91 ms | 0.00 / 1.45 ms | 60.0 | 4.37 / 5.70 ms |
-| `gm-dyson-prismatic-lotus` | 82.3 | 13.08 / 27.70 / 27.81 ms | 5.73 ms | 4.82 / 11.56 ms | 46–47 | 16.4–18.4 / 23–25 ms |
+| Scene, consumers | Native fps | Present interval p50 / p99 | Acquire (vsync) wait p50 | Lock wait p50 / p99 | Preview calls/s | Preview call p50 / p99 |
+| ---------------- | ---------- | -------------------------- | ------------------------ | ------------------- | --------------- | ---------------------- |
+| `demo-kaleido`, both | 119.6 | 8.44 / 9.92 ms | 7.79 ms | 1.24 / 1.43 ms | 60.0 | 4.38 / 5.68 ms |
+| lotus, both | 84–86 | — | — | — | 45–46 | 16.6–16.7 / 23–26 ms |
+| lotus, output alone ¹ | 90.4 | 8.39 / 16.82 ms | 8.17 ms | 0.00 / 0.00 ms | 0 | — |
+
+¹ A 5 s window in which the main-window preview stopped requesting
+frames (not induced deliberately; probably the webview throttling while
+covered by the output window, unverified). Present intervals then mix
+8.3 ms and 16.7 ms vsyncs: GPU-bound at 1080p. The same scene's preview
+call is 2.6 ms headless but 16.6 ms with the output running, which is
+its readback waiting behind the output's GPU work while it holds the
+engine lock. An earlier run (before this instrumentation, the script
+clock fix and the hidden webview) gave 44–48 fps for lotus; nothing here
+explains that difference, and it was not re-investigated.
 
 The preview call is inputs + render + Meta pass + blocking readback; the
-IPC transfer and the Canvas2D blit in the webview are not in it. The
-earlier 44–48 fps lotus run predates these logs and the script-clock fix.
+IPC transfer and the Canvas2D blit in the webview are not in it.
+
+Canvas fallback, checked once with a temporary forced failure of
+`native_output::start`: the window switches to the canvas page and
+`render_gpu_frame` is called at the output's 1280×720 size.
 
 Levers for GPU-bound scenes, not built: (a) drive the native render size
 from `AdaptiveScaleController` (`engine/render/src/gpu_cost.rs`, a
