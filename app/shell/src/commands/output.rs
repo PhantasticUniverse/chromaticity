@@ -16,6 +16,27 @@ pub struct OutputWindowStatus {
     pub fullscreen: bool,
     pub width: u32,
     pub height: u32,
+    /// The output is drawn by the native GPU surface; Mix then sends its
+    /// program frames with `push_program_frame`.
+    pub native: bool,
+}
+
+/// Newest Mix program frame for the native stage output, as a raw JPEG
+/// body (milestone 4b). Shown while frames keep arriving; the output falls
+/// back to the active scene 1.5 s after the last one.
+///
+/// # Errors
+///
+/// A non-raw body, a non-JPEG payload or one larger than 8 MiB.
+#[tauri::command]
+pub fn push_program_frame(
+    app_state: tauri::State<'_, crate::state::AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<u64, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("push_program_frame expects a raw JPEG body".into());
+    };
+    app_state.program_feed.push(bytes)
 }
 
 /// Serializable monitor descriptor for output routing selectors.
@@ -169,6 +190,7 @@ pub fn close_output_window(app: AppHandle) -> Result<OutputWindowStatus, String>
         fullscreen: false,
         width: 0,
         height: 0,
+        native: false,
     })
 }
 
@@ -195,6 +217,7 @@ pub fn output_window_status(app: AppHandle) -> Result<OutputWindowStatus, String
             fullscreen: false,
             width: 0,
             height: 0,
+            native: false,
         }),
     }
 }
@@ -205,10 +228,19 @@ fn window_status(window: &tauri::WebviewWindow) -> Result<OutputWindowStatus, St
         width: 0,
         height: 0,
     });
+    let native = {
+        let state = window.state::<crate::state::AppState>();
+        let guard = match state.native_output.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.is_some()
+    };
     Ok(OutputWindowStatus {
         open: true,
         fullscreen,
         width: size.width,
         height: size.height,
+        native,
     })
 }

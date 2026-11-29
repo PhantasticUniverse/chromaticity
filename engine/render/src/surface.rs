@@ -69,6 +69,8 @@ pub struct SurfacePresenter {
     config: wgpu::SurfaceConfiguration,
     view_format: wgpu::TextureFormat,
     pass: MetaPostPass,
+    /// Cached `Rgba8Unorm` texture for [`SurfacePresenter::draw_rgba`].
+    upload: Option<wgpu::Texture>,
 }
 
 /// Pick the swapchain format and the (non-sRGB) format we render through.
@@ -148,6 +150,7 @@ impl SurfacePresenter {
             config,
             view_format,
             pass,
+            upload: None,
         })
     }
 
@@ -231,6 +234,68 @@ impl SurfacePresenter {
             meta,
         );
         self.queue.submit(Some(encoder.finish()));
+    }
+
+    /// Upload `rgba` (tightly packed RGBA8, `size` pixels, row 0 at the top)
+    /// and draw it into `frame` like [`SurfacePresenter::draw_scene`]:
+    /// scaled to fit, through `meta`. The upload texture is kept and
+    /// reused while the size stays the same. Used for frames made outside
+    /// the engine (the Mix program composite, milestone 4b).
+    ///
+    /// # Errors
+    ///
+    /// [`RenderError::TargetSizeInvalid`] when `size` is zero or `rgba` is
+    /// not `width * height * 4` bytes.
+    pub fn draw_rgba(
+        &mut self,
+        frame: &PresentFrame,
+        size: (u32, u32),
+        rgba: &[u8],
+        meta: &MetaColorConfig,
+    ) -> Result<(), RenderError> {
+        let (w, h) = size;
+        if w == 0 || h == 0 || rgba.len() != (w as usize) * (h as usize) * 4 {
+            return Err(RenderError::TargetSizeInvalid(size));
+        }
+        let texture = match self.upload.take() {
+            Some(t) if (t.width(), t.height()) == size => t,
+            _ => self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("chromaticity-render surface upload"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            }),
+        };
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.draw_scene(frame, &texture, meta);
+        self.upload = Some(texture);
+        Ok(())
     }
 
     /// Fill `frame` with a solid colour (blackout, strobe, no scene).

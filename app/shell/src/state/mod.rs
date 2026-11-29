@@ -455,6 +455,8 @@ pub struct AppState {
     pub entitlement_token: Mutex<Option<chromaticity_entitlement::Token>>,
     /// 4-bus broadcast audio mixer (Master, Mic, Media, Alerts) with per-bus gain/mute/solo/meters.
     pub broadcast_mixer: Mutex<chromaticity_audio::mixer::BroadcastMixer>,
+    /// Newest Mix program frame for the native stage output (milestone 4b).
+    pub program_feed: crate::program_feed::ProgramFeed,
     /// Frames the webview preview received per second (top-bar FPS).
     pub preview_rate: Mutex<crate::frame_stats::RateMeter>,
     /// Frames the stage output showed per second (top-bar FPS while live).
@@ -603,6 +605,7 @@ impl AppState {
             entitlement_token: Mutex::new(None),
             broadcast_mixer: Mutex::new(chromaticity_audio::mixer::BroadcastMixer::new(48_000)),
             broadcast_audio: crate::broadcast_audio::BroadcastAudio::new(),
+            program_feed: crate::program_feed::ProgramFeed::default(),
             preview_rate: Mutex::new(crate::frame_stats::RateMeter::default()),
             output_rate: Mutex::new(crate::frame_stats::RateMeter::default()),
             clock_sync: Mutex::new(chromaticity_runtime::clock_sync::ClockSyncCoordinator::new()),

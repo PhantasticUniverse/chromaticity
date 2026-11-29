@@ -21,10 +21,11 @@
 //! Every five seconds the thread logs the presented frame rate and the
 //! p50 / p99 / max of the present interval, the vsync wait in `acquire`,
 //! the GPU-engine lock wait and the inputs-to-present time
-//! ([`crate::frame_stats`]). Known limits: the Mix program feed is not
-//! shown (milestone 4); when the webview preview renders at a different
-//! size, the single-pass scene target is reallocated as the two
-//! alternate, and `script.js` ticks once per consumer per frame.
+//! ([`crate::frame_stats`]). While Mix sends program frames
+//! ([`crate::program_feed`], milestone 4b) the output shows those instead
+//! of the active scene. Known limits: when the webview preview renders at
+//! a different size, the single-pass scene target is reallocated as the
+//! two alternate, and `script.js` ticks once per consumer per frame.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -34,7 +35,7 @@ use std::time::{Duration, Instant};
 use chromaticity_render::SurfacePresenter;
 use tauri::{AppHandle, Manager, WebviewWindow, WindowEvent};
 
-use crate::commands::render::gather_frame_inputs;
+use crate::commands::render::{MetaColorConfig, gather_frame_inputs};
 use crate::frame_stats::{Durations, FramePacing, REPORT_EVERY};
 use crate::state::AppState;
 
@@ -172,6 +173,10 @@ fn run(
     let mut window_start = Instant::now();
     let mut skipped = 0u32;
     let mut scene_frames = 0u32;
+    // Last decoded Mix program frame: (seq, size, rgba).
+    let mut program: Option<(u64, (u32, u32), Vec<u8>)> = None;
+    let mut program_frames = 0u32;
+    let mut program_errors = 0u32;
     // Time blocked waiting for a swapchain image (vsync back-pressure).
     let mut acquire_wait = Durations::default();
     // Time waiting for the shared GPU engine lock.
@@ -210,7 +215,36 @@ fn run(
             presenter.draw_solid(&frame, BLACK);
         } else if fx.strobe {
             presenter.draw_solid(&frame, WHITE);
+        } else if let Some((seq, jpeg)) = state.program_feed.fresh(Instant::now()) {
+            // Mix is live: show its composited program (milestone 4b),
+            // decoding only when a new frame has arrived. Like the canvas
+            // output's mirror, the Meta controls are not applied to it.
+            if program.as_ref().map(|p| p.0) != Some(seq) {
+                match crate::program_feed::decode_rgba(&jpeg) {
+                    Ok((size, rgba)) => program = Some((seq, size, rgba)),
+                    Err(err) => {
+                        if program_errors == 0 {
+                            eprintln!("[chromaticity-shell] native output: {err}");
+                        }
+                        program_errors += 1;
+                    }
+                }
+            }
+            match program.as_ref() {
+                Some((_, size, rgba)) => {
+                    if presenter
+                        .draw_rgba(&frame, *size, rgba, &MetaColorConfig::default())
+                        .is_ok()
+                    {
+                        program_frames += 1;
+                    } else {
+                        presenter.draw_solid(&frame, BLACK);
+                    }
+                }
+                None => presenter.draw_solid(&frame, BLACK),
+            }
         } else {
+            program = None;
             let inputs = gather_frame_inputs(&state);
             let (rw, rh) = render_size(frame.size());
             let (media_seq, media_frame) = crate::commands::media::scene_media_snapshot(&state);
@@ -257,6 +291,7 @@ fn run(
                 elapsed,
                 size,
                 scene_frames,
+                program_frames,
                 skipped,
                 &mut pacing,
                 &mut acquire_wait,
@@ -266,6 +301,7 @@ fn run(
             window_start = Instant::now();
             skipped = 0;
             scene_frames = 0;
+            program_frames = 0;
         }
     }
 }
@@ -275,6 +311,7 @@ fn report(
     elapsed: Duration,
     size: (u32, u32),
     scene_frames: u32,
+    program_frames: u32,
     skipped: u32,
     pacing: &mut FramePacing,
     acquire_wait: &mut Durations,
@@ -288,7 +325,7 @@ fn report(
     let presented = interval.map_or(0, |s| s.count);
     let (rw, rh) = render_size(size);
     eprintln!(
-        "[chromaticity-shell] native output: {:.1} fps presented ({scene_frames} with a scene, {skipped} skipped), surface {}x{}, render {rw}x{rh}\n  present interval {}\n  acquire wait {}\n  lock wait {}\n  inputs to present {}",
+        "[chromaticity-shell] native output: {:.1} fps presented ({scene_frames} with a scene, {program_frames} with the Mix program, {skipped} skipped), surface {}x{}, render {rw}x{rh}\n  present interval {}\n  acquire wait {}\n  lock wait {}\n  inputs to present {}",
         presented as f64 / elapsed.as_secs_f64(),
         size.0,
         size.1,

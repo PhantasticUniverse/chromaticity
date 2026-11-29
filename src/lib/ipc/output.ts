@@ -13,6 +13,22 @@ export interface OutputWindowStatus {
   fullscreen: boolean;
   width: number;
   height: number;
+  /** Drawn by the native GPU surface; Mix then sends program frames. */
+  native?: boolean;
+}
+
+/**
+ * Send one composited Mix program frame (JPEG) to the native stage output.
+ * Returns the frame sequence number, or `null` outside Tauri / on error.
+ */
+export async function pushProgramFrame(jpeg: Uint8Array): Promise<number | null> {
+  if (!isTauri()) return null;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke<number>('push_program_frame', jpeg);
+  } catch {
+    return null;
+  }
 }
 
 export interface MonitorSummary {

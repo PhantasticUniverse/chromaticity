@@ -29,6 +29,7 @@ pub mod live_fx;
 pub mod native_output;
 pub mod output_cursor;
 pub mod paced_encoder;
+pub mod program_feed;
 pub mod render;
 pub mod script_host;
 pub mod state;
@@ -551,6 +552,7 @@ pub fn run() -> Result<(), tauri::Error> {
             commands::output::open_output_window,
             commands::output::close_output_window,
             commands::output::toggle_output_fullscreen,
+            commands::output::push_program_frame,
             commands::output::output_window_status,
             commands::recorder::start_recording,
             commands::recorder::stop_recording,

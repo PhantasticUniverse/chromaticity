@@ -10,6 +10,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     setAdaptiveScaleEnabled,
     type GpuCostTelemetryDto,
   } from '../ipc/mix';
+  import { getOutputWindowStatus, pushProgramFrame } from '../ipc/output';
   import { getRecorderStatus, pushRecorderJpegFrame, saveReplayBuffer } from '../ipc/recorder';
   import {
     getStreamStatus,
@@ -191,7 +192,9 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         return;
       }
       // When live-streaming, startStreamCaptureLoop already calls compositeStageToCanvas.
-      if (!liveBroadcastStore.isLive && now - lastMirrorPostAt >= 50) {
+      // A native stage output shows these frames, so it gets the full 30 fps.
+      const mirrorEveryMs = nativeOutputLive ? 33 : 50;
+      if (!liveBroadcastStore.isLive && now - lastMirrorPostAt >= mirrorEveryMs) {
         compositeStageToCanvas(DEFAULT_BROADCAST_WIDTH, DEFAULT_BROADCAST_HEIGHT);
       }
       programMirrorRafId = requestAnimationFrame(step);
@@ -256,9 +259,15 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         });
     }
     const shouldPushRecorder = localRecordingActive || now - lastReplayRingPushAt >= 100;
-    if (shouldPushRecorder && !recorderPushInFlight && typeof canvas.toBlob === 'function') {
-      lastReplayRingPushAt = now;
+    const shouldPushProgram = nativeOutputLive;
+    if (
+      (shouldPushRecorder || shouldPushProgram) &&
+      !recorderPushInFlight &&
+      typeof canvas.toBlob === 'function'
+    ) {
+      if (shouldPushRecorder) lastReplayRingPushAt = now;
       recorderPushInFlight = true;
+      // One JPEG serves the recorder / replay ring and the native output.
       canvas.toBlob(
         (blob) => {
           if (!blob || disposed) {
@@ -267,7 +276,13 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           }
           void blob
             .arrayBuffer()
-            .then((buf) => pushRecorderJpegFrame(new Uint8Array(buf)))
+            .then((buf) => {
+              const bytes = new Uint8Array(buf);
+              return Promise.all([
+                shouldPushRecorder ? pushRecorderJpegFrame(bytes) : null,
+                shouldPushProgram ? pushProgramFrame(bytes) : null,
+              ]);
+            })
             .finally(() => {
               recorderPushInFlight = false;
             });
@@ -277,6 +292,28 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       );
     }
   }
+
+  /** The stage output window is open and drawn natively, so it shows the
+   *  program frames Mix sends; followed once a second. */
+  let nativeOutputLive = $state(false);
+  $effect(() => {
+    let active = true;
+    const poll = (): void => {
+      void getOutputWindowStatus()
+        .then((status) => {
+          if (active) nativeOutputLive = status.open && status.native === true;
+        })
+        .catch(() => {
+          if (active) nativeOutputLive = false;
+        });
+    };
+    poll();
+    const timer = setInterval(poll, 1000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  });
 
   /** Delay on all program audio (ms), lining it up with the picture in
    *  recordings and streams; loaded from the backend mixer on mount. */
