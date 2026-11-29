@@ -62,12 +62,20 @@ development. Highlights since initial scaffolding:
   the mixer's output, written with the video from one clock. Silent and
   device options are unchanged. Real-app audio/video offset is not yet
   measured (tests: within one frame, audio slightly early).
+- Scene controls and FFT bands now reach shaders correctly on macOS: a
+  uniform layout mismatch in the Metal shader translation made every scene
+  read its controls and most spectrum bands from the wrong place.
+- OSC scene loads now change the picture; they used to update only the
+  app's record of the loaded scene.
 - Recordings started without the REC button (hotkeys, OSC, scripts) now
   record at the full 30 fps; the frame producers used to keep pushing at
   10 fps because only the button told them.
 - The Mix view's audio faders start from the broadcast mixer's actual state
   (0 dB by default), so what they show is what recordings and the
   program-mix stream carry.
+- Playlist cues set to **fade** crossfade to the next scene on the GPU over
+  their crossfade time instead of cutting; if the next scene fails to load
+  or compile, the current one stays on screen.
 - Long sessions no longer drift: the capture resampler is nudged (tens of
   ppm) so the device's clock and the mixer's never drift into dropped or
   padded audio.

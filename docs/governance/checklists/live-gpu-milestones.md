@@ -394,11 +394,44 @@ Starting point (survey 2026-11-29):
 
 | Slice | Scope | Status |
 | ----- | ----- | ------ |
-| 4a | GPU scene crossfade: keep the outgoing scene's pipelines through a transition, render both, mix with a cached crossfade pass; shared by the preview and the native output. Transition length from the caller (`load_scene` gains a fade duration; the UI's choice wired through). | Open |
+| 4a | GPU scene crossfade: keep the outgoing scene's pipelines through a transition, render both, mix with a cached crossfade pass; shared by the preview and the native output. Transition length from the caller (`load_scene` gains a fade duration; the UI's choice wired through). | Done — see below |
 | 4b | Mix program on the native output: the composited program frame reaches the native surface (unblocks 1c, retiring the canvas output path). | Open |
 | 4c | Native compositor for Rust-sourced layers (scenes, media) built on `compositor.rs`, cached and texture-based. | Open |
 | 4d | Syphon publish on macOS (framework build, IOSurface-backed output texture, `publishFrameTexture`). | Open |
 | 4e | Spout / NDI. | Deferred: Spout with the Windows PC test (and a DX11 / DX12 decision); NDI needs a licence review. |
+
+### 4a result
+
+- `engine/render/src/crossfade.rs` `CrossfadePass`: cached WGSL blend of
+  two same-size frames into its own `Rgba8Unorm` texture; within one
+  8-bit step of `crossfade_cpu`, exact endpoints.
+- `app/shell/src/render.rs`: per-scene state is a `SceneSlot`;
+  `set_scene_with_fade` keeps the live slot as the outgoing one with its
+  last controls frozen, starts the fade at the incoming scene's first
+  good frame, takes progress from the callers' clock (preview and native
+  output agree), blends both until the end, then drops the outgoing slot.
+  A mid-fade cue finishes the running fade (never three scenes). A scene
+  that cannot be read is refused and one that fails to compile aborts
+  the switch, keeping the live picture (ADR-007); priming past 500 ms
+  cuts. `set_scene`, inline shaders and the thumbnail engine still cut.
+- Wiring: `load_scene` takes `fade_ms` (≤ 30 s); playlist cues with
+  transition `fade` use their crossfade text. OSC scene loads now reach
+  the renderer at all (they only updated the record before).
+- Evidence: engine tests (exact outgoing at the start, the midpoint at
+  half time for two consumers at different sizes, exact incoming at the
+  end with the slot dropped, frozen outgoing controls, mid-fade cue,
+  broken incoming, zero fade = cut); load and store tests; a six-frame
+  demo-kaleido → lotus dump checked by eye (clean dissolve, outgoing
+  still animating).
+- Found on the way, fixed separately: on Metal, naga 26 writes uniform
+  `float[N]` with a 4-byte stride although its IR says 16, so every
+  scene read its controls and most FFT bands from the wrong offsets.
+  `FloatArrayLayout` packs tightly on Metal; a GPU readback test pins it.
+- Cost: both scenes render during a fade, so a lotus-class scene
+  (about 10 ms of GPU per 1080p frame) roughly halves its frame rate for
+  the fade's length.
+- Not verified: a fade in the running app (the playlist path), the
+  native output during a fade, Vulkan.
 
 Deferred, recorded here: simultaneous mic + system capture (one source
 today); a separate Media bus (the macOS tap already captures the app's
