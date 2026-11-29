@@ -48,7 +48,13 @@ development. Highlights since initial scaffolding:
 - Experimental native output (Settings → Graphics → Native output, off by
   default): the stage output window is drawn straight from the GPU, with no
   frame readback or IPC copy, at the display's refresh rate and Retina size.
-  The Mix program feed is not shown in this mode yet.
+  The Mix program feed is not shown in this mode yet. The output window has
+  no controls of its own in this mode: a fullscreen toggle next to LIVE OUT
+  in the top bar (or Ctrl-Cmd-F on the focused output) handles fullscreen.
+  Known gap: the cursor is not hidden over the native output.
+- Frame-pacing logs: the native output logs present-interval, vsync-wait,
+  lock-wait and inputs-to-present percentiles every 5 s; the webview preview
+  does the same with `CHROMA_FRAME_STATS=1`.
 - Meta Controls run on the GPU: the colour / mirror post-pass is a WGSL pass
   before the single frame readback instead of a CPU loop after it (13.5 ms →
   under 0.1 ms extra at 1280×720 on the dev Mac). Output matches the previous
@@ -62,6 +68,9 @@ development. Highlights since initial scaffolding:
 ### Changed
 - Blackout and Strobe now reach the stage output window; before, they only
   changed the main window's monitor.
+- `script.js` `update(dt)` and script audio envelopes run at clock speed
+  however many windows render; before, each render request advanced them by
+  a fixed 1/60 s, so they sped up with the output window open.
 - Fixed after the 2026-11-28 parity-matrix audit: inbound OSC drains every
   queued packet per tick (no ~60 packets/s cap); Save Replay keeps a true 15 s
   window and plays back in real time; the shell metrics buffer is bounded; the

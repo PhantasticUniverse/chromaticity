@@ -23,8 +23,8 @@ pick up the next item.
 | Slice | Scope | Status |
 | ----- | ----- | ------ |
 | 1a | Render-to-texture accessors on `CachedSinglePass` / `CachedMultipass` (readback becomes a wrapper); GPU meta colour/mirror post-pass in `engine/render` with the CPU pass kept as the test oracle; shell renders scene → meta pass → one readback. | Done — see below |
-| 1b | Native surface for the stage output window: `wgpu::Surface` from the Tauri window, present loop on the shell side, meta pass encoding straight into the swapchain view; webview canvas path kept for the in-app preview. | Built, opt-in; awaiting on-screen check — see below |
-| 1c | Retire the IPC Canvas2D blit for the output window; latency + frame-pacing measurement against the canvas path. | Open |
+| 1b | Native surface for the stage output window: `wgpu::Surface` from the Tauri window, present loop on the shell side, meta pass encoding straight into the swapchain view; webview canvas path kept for the in-app preview. | Done, opt-in; AO-verified on screen 2026-11-29 except the cursor — see below |
+| 1c | Retire the IPC Canvas2D blit for the output window; latency + frame-pacing measurement against the canvas path. | Pacing instrumented (see below); retiring the canvas path open |
 
 ### 1a result
 
@@ -83,18 +83,67 @@ Evidence (release build, this MacBook, built-in display, output window
 | `demo-kaleido` | 119.6 fps | all | 0.7 ms | 0.3 ms |
 | `gm-dyson-prismatic-lotus` | 44–48 fps | all | 8.8–9.4 ms | 0.4 ms |
 
-The lotus figure is the GPU shared with the main window's preview, which
-holds the engine lock through its own render and blocking readback; the
-native path itself spends under 0.5 ms per frame. Headless tests cover
+Correction (2026-11-29): the lotus figure is GPU-bound, not lock
+contention. The ignored `scene_gpu_cost` test (render to texture, wait
+for idle, release) gives lotus 9.98 ms per frame at 1920×1080, 5.13 ms at
+1280×720 and 2.6 ms at 960×540; kaleido 1.3 ms at every size. At 1080p
+lotus misses a 120 Hz budget (8.3 ms) on its own, and the preview's
+480×270 render queues on the same GPU. The "under 0.5 ms" figure was CPU
+encode time only. Headless tests cover
 format choice, letterbox geometry, the scaled Meta pass into a BGRA
 target against the CPU oracle, and solid clears.
 
-Not verified: how it looks on screen (this shell cannot capture the
-screen); placement / fullscreen on a second display; Linux and Windows
+On screen (AO, this MacBook, 2026-11-29): the first build showed an all
+black window, because the webview is drawn above wgpu-hal's Metal
+sublayer. Native mode now hides the output webview once the surface is
+running (and falls back to the canvas page if the surface cannot start).
+With it hidden the AO confirmed: the picture shows, colours match the
+preview, and fullscreen works from the new top-bar toggle next to LIVE
+OUT and from Ctrl-Cmd-F (View → Enter Full Screen) on the focused output.
+The output window's own F / Esc / double-click go with the webview.
+
+Not working: the cursor stays visible over the native output.
+`set_cursor_visible(false)` is called and returns OK, but tao's
+cursor-rect mechanism does not take effect here. Options, none taken
+yet: an `NSCursor` hide or a layer reorder (both need Objective-C calls,
+which `forbid(unsafe_code)` rules out unless an exception is agreed); a
+transparent webview kept on top with CSS `cursor: none` (needs Tauri's
+`macos-private-api`, which the Mac App Store rejects).
+
+Not verified: placement / fullscreen on a second display; Linux and Windows
 (compile untested); the Mix program feed (not shown in native mode until
 milestone 4).
 
-Open question for 1b, now narrowed: the swapchain format. Today the
+### 1c progress: frame pacing (software timings, not glass-to-glass)
+
+`app/shell/src/frame_stats.rs`; the native loop always logs, the
+webview preview with `CHROMA_FRAME_STATS=1`. Release, this MacBook, 5 s
+windows, native output 2560×1440 surface / 1920×1080 render, preview
+480×270 in the main window, both running:
+
+| Scene | Native fps | Present interval p50 / p99 / max | Acquire (vsync) wait p50 | Lock wait p50 / p99 | Preview calls/s | Preview call p50 / p99 |
+| ----- | ---------- | -------------------------------- | ------------------------ | ------------------- | --------------- | ---------------------- |
+| `demo-kaleido` | 120.0 | 8.20 / 9.96 / 10.74 ms | 6.91 ms | 0.00 / 1.45 ms | 60.0 | 4.37 / 5.70 ms |
+| `gm-dyson-prismatic-lotus` | 82.3 | 13.08 / 27.70 / 27.81 ms | 5.73 ms | 4.82 / 11.56 ms | 46–47 | 16.4–18.4 / 23–25 ms |
+
+The preview call is inputs + render + Meta pass + blocking readback; the
+IPC transfer and the Canvas2D blit in the webview are not in it. The
+earlier 44–48 fps lotus run predates these logs and the script-clock fix.
+
+Levers for GPU-bound scenes, not built: (a) drive the native render size
+from `AdaptiveScaleController` (`engine/render/src/gpu_cost.rs`, a
+six-step ladder with hysteresis, already used for the preview) using a
+GPU-time signal (timestamp queries or submit-to-done); each ladder step is
+a new pipeline size, so feedback scenes cold-start on a step; (b) one
+shared render per frame feeding both the output and a downscaled preview,
+which removes the second render but couples the preview's rate to the
+output's.
+
+Fixed on the way: `script.js` `update(dt)` and script envelopes got a
+fixed 1/60 s per frame request, so they ran 3× fast with a 60 Hz preview
+plus a 120 Hz output; `ScriptHost::tick_at` now takes `dt` from the clock.
+
+Resolved 2026-11-29 (AO: colours match the preview on this display), kept for the record — the swapchain format question: Today the
 pipeline writes `Rgba8Unorm` bytes that the webview canvas treats as sRGB
 display values. A `*Srgb` swapchain format would encode them a second
 time (washed-out output); presenting through a non-sRGB format, or
