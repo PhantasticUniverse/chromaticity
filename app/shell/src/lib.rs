@@ -23,6 +23,7 @@
 // intervening ~16ms.
 
 pub mod commands;
+pub mod live_fx;
 pub mod render;
 pub mod script_host;
 pub mod state;
@@ -402,6 +403,7 @@ pub fn run() -> Result<(), tauri::Error> {
             commands::camera::list_camera_devices,
             commands::control::set_control,
             commands::control::get_control,
+            commands::control::get_live_fx,
             commands::control::set_control_2d,
             commands::control::get_control_2d,
             commands::snap::recall_snap,

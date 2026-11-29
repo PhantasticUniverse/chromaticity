@@ -7,8 +7,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import { onDestroy, onMount } from 'svelte';
 
   import { toggleOutputFullscreen } from '../ipc/output';
-  import { liveFxStore } from '../stores/liveFx.svelte';
   import { loadedSceneStore } from '../stores/loadedScene.svelte';
+  import { stageFxStore } from '../stores/stageFx.svelte';
   import {
     sceneKindFromMetadata,
     sceneSeedFromMetadata,
@@ -22,7 +22,12 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   let mirrorIdleTimer: ReturnType<typeof setTimeout> | null = null;
   let hydratePollTimer: ReturnType<typeof setInterval> | null = null;
 
+  // Blackout / strobe follow the shell's state, not this window's copy of
+  // the main window's store (which nothing in this window ever changed).
+  let stopStageFx: (() => void) | null = null;
+
   onMount(() => {
+    stopStageFx = stageFxStore.start();
     void loadedSceneStore.hydrate();
     hydratePollTimer = setInterval(() => {
       void loadedSceneStore.hydrate();
@@ -61,6 +66,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   });
 
   onDestroy(() => {
+    stopStageFx?.();
+    stopStageFx = null;
     if (hydratePollTimer !== null) {
       clearInterval(hydratePollTimer);
       hydratePollTimer = null;
@@ -111,7 +118,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   ondblclick={() => void handleToggleFullscreen()}
 >
   <div class="output-stage__canvas">
-    {#if liveFxStore.blackoutActive}
+    {#if stageFxStore.fx.blackout}
       <div class="output-stage__blackout" aria-label="Stage blackout active"></div>
     {:else}
       <canvas
@@ -131,7 +138,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         />
       {/if}
     {/if}
-    {#if liveFxStore.strobeActive}
+    {#if stageFxStore.fx.strobe}
       <div class="output-stage__strobe" aria-hidden="true"></div>
     {/if}
   </div>

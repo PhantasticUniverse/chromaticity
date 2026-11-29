@@ -25,6 +25,7 @@ export type { ControlValue2 } from './ControlValue2';
 export type { CrashResumeStatusPayload } from './CrashResumeStatusPayload';
 export type { GeneralSettingsPayload } from './GeneralSettingsPayload';
 export type { GraphicsSettingsPayload } from './GraphicsSettingsPayload';
+export type { LiveFxPayload } from './LiveFxPayload';
 export type { LiveSourcesSettingsPayload } from './LiveSourcesSettingsPayload';
 export type { LoadedScenePayload } from './LoadedScenePayload';
 export type { MidiDeviceKindPayload } from './MidiDeviceKindPayload';

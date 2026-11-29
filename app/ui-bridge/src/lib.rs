@@ -497,6 +497,17 @@ pub struct LoadedScenePayload {
     pub schema_version: u32,
 }
 
+/// Stage blackout / strobe state read from the runtime's meta controls
+/// (`get_live_fx` and the `live-fx-changed` event).
+#[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[ts(export)]
+pub struct LiveFxPayload {
+    /// Latched stage blackout.
+    pub blackout: bool,
+    /// Momentary strobe, visible only while blackout is off.
+    pub strobe: bool,
+}
+
 /// IPC-facing snapshot of OSC adapter health metrics.
 ///
 /// The OSC view reads this on mount to render the adapter health pill

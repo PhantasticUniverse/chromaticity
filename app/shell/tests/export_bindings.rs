@@ -20,7 +20,7 @@ use chromaticity_ui_bridge::{
     AudioAxisAvailability, AudioDeviceKindPayload, AudioDevicePayload, AudioSettingsPayload,
     AudioUniformSnapshotPayload, CameraDeviceKindPayload, CameraDevicePayload,
     ControlDefaultValuePayload, ControlId, ControlKindPayload, ControlSchemaPayload, ControlValue,
-    CrashResumeStatusPayload, GeneralSettingsPayload, GraphicsSettingsPayload,
+    CrashResumeStatusPayload, GeneralSettingsPayload, GraphicsSettingsPayload, LiveFxPayload,
     LiveSourcesSettingsPayload, LoadedScenePayload, MidiDeviceKindPayload, MidiDevicePayload,
     MidiLearnEventPayload, MidiLearnKindPayload, OscDirectionPayload, OscHealthSnapshot,
     OscHealthState, OscRouteFamilyPayload, OscRoutePayload, OscSettingsPayload, PresetId,
@@ -45,6 +45,7 @@ fn export_bindings_to_frontend_tree() {
     SceneCard::export_all_to(&out_dir).expect("export SceneCard bindings");
     SceneSource::export_all_to(&out_dir).expect("export SceneSource bindings");
     OscHealthState::export_all_to(&out_dir).expect("export OscHealthState bindings");
+    LiveFxPayload::export_all_to(&out_dir).expect("export LiveFxPayload bindings");
     OscHealthSnapshot::export_all_to(&out_dir).expect("export OscHealthSnapshot bindings");
     AudioAxisAvailability::export_all_to(&out_dir).expect("export AudioAxisAvailability bindings");
     ResumeStatusPayload::export_all_to(&out_dir).expect("export ResumeStatusPayload bindings");

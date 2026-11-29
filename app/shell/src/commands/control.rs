@@ -24,7 +24,7 @@
 //! testable without a Tauri runtime.
 
 use chromaticity_runtime::{Command, CommandBus};
-use chromaticity_ui_bridge::{ControlId, ControlValue, ControlValue2};
+use chromaticity_ui_bridge::{ControlId, ControlValue, ControlValue2, LiveFxPayload};
 use tauri::State;
 
 use crate::state::AppState;
@@ -117,11 +117,33 @@ fn get_control_2d_impl(app: &AppState, id: ControlId) -> Result<Option<ControlVa
 /// committed event to canonical state synchronously.
 #[tauri::command]
 pub fn set_control(
+    app: tauri::AppHandle,
     app_state: State<'_, AppState>,
     id: ControlId,
     value: ControlValue,
 ) -> Result<(), String> {
-    set_control_impl(app_state.inner(), id, value)
+    set_control_impl(app_state.inner(), id, value)?;
+    let runtime_id: chromaticity_runtime::ControlId = id.into();
+    if crate::live_fx::is_live_fx_control(runtime_id.0) {
+        let fx = get_live_fx_impl(app_state.inner())?;
+        // Best effort: a window that misses the event re-reads on its poll.
+        let _ = tauri::Emitter::emit(&app, crate::live_fx::LIVE_FX_EVENT, fx);
+    }
+    Ok(())
+}
+
+fn get_live_fx_impl(app: &AppState) -> Result<LiveFxPayload, String> {
+    let state = app
+        .state
+        .lock()
+        .map_err(|err| format!("state mutex poisoned: {err}"))?;
+    Ok(crate::live_fx::live_fx(&state))
+}
+
+/// Current stage blackout / strobe, from the runtime's meta controls.
+#[tauri::command]
+pub fn get_live_fx(app_state: State<'_, AppState>) -> Result<LiveFxPayload, String> {
+    get_live_fx_impl(app_state.inner())
 }
 
 /// Read the current value of the control identified by `id`. Returns
