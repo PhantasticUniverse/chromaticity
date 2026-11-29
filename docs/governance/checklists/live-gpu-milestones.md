@@ -188,7 +188,7 @@ audio) with A/V sync proven before stream or replay.
 | 3a | Sync harness: a synthetic source (click + white frame at the same instant) through the real ffmpeg pipeline, offset measured with `silencedetect` / `blackdetect`; decides the timestamp design (ffmpeg wall-clock stamping vs app-side pacing with sample-counted audio). Ignored manual tests. | Done — paced design chosen, see below |
 | 3b | PCM tap on the consumer side of the capture channel (pre analysis gain / gate), surviving `hot_swap_audio_input` and rate changes; 48 kHz resampler (crate licence + `cargo deny` checked); a clock-driven broadcast audio thread that pads silence on underrun, drops oldest on overrun and counts both, feeding the live source's bus; the fake 60 Hz feed removed in the same change. | Done — see below |
 | 3c | REC with audio: mixer output into the recorder's ffmpeg; stderr captured; stop closes the audio sink and waits with a timeout then kills. | Done — see below |
-| 3d | Replay with audio: a 15 s PCM ring aligned to the JPEG ring, muxed on save. | Open |
+| 3d | Replay with audio: a 15 s PCM ring aligned to the JPEG ring, muxed on save. | Done — see below |
 | 3e | Stream: the program mix as an explicit audio choice beside the existing device / silent options (avfoundation kept until the new path is verified); video paced against the same clock. Tested against a local file output, never a live ingest. | Open |
 
 ### 3a result
@@ -276,6 +276,25 @@ Resampler pitch and gap checks move to 3b, where the resampler lands.
   (device-clock drift is not steered), Windows / Linux, real-pipeline
   A/V offset including render → JPEG → IPC latency (the mixer's per-bus
   sync offset can compensate but is not exposed in the UI yet).
+
+### 3d result
+
+- `BroadcastAudio` keeps the last 16 s of mixed blocks, each stamped with
+  its scheduled end time on the broadcast clock (so blocks mixed back to
+  back after a stall keep their own times); `replay_window(from, frames)`
+  places every block by its time and leaves anything uncovered silent.
+- Save Replay: frame *k* of the 30 fps resample shows at *k* / 30 s from
+  the first frame's arrival, so the matching audio is exactly
+  `frames × 1600` samples from that instant. It is written to a temporary
+  raw file (removed afterwards) and muxed with the video as AAC; ffmpeg's
+  stderr is now reported on failure.
+- Evidence: unit test of block placement and partial blocks; ignored
+  harness through the real save path and ffmpeg with flash + burst on
+  one synthetic clock: −7.0 ms on all six events, exactly the
+  frame-arrival phase built into the harness (frames arrive 7 ms into
+  each period). Real app (`CHROMA_SMOKE_REPLAY_AFTER_SECS`), MacBook mic:
+  15.02 s H.264 + AAC, durations equal to 0.02 ms, room audio at
+  −46.8 dBFS RMS, no gaps beyond AAC priming, frames checked by eye.
 
 Deferred, recorded here: simultaneous mic + system capture (one source
 today); a separate Media bus (the macOS tap already captures the app's

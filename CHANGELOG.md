@@ -56,6 +56,8 @@ development. Highlights since initial scaffolding:
   mixer, recorded with the video on one clock (H.264 + AAC in fragmented
   MP4). The mixer is now fed the live input's real audio, resampled to
   48 kHz, instead of a level value; its meters show real signal.
+- Save Replay includes the program audio for the saved 15 s, lined up with
+  the frames on the same clock.
 - Frame-pacing logs: the native output logs present-interval, vsync-wait,
   lock-wait and inputs-to-present percentiles every 5 s; the webview preview
   does the same with `CHROMA_FRAME_STATS=1`.
