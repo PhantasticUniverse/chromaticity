@@ -18,6 +18,21 @@ pick up the next item.
 | 4 | GPU crossfades, Syphon/Spout/NDI, native compositor in Mix | Open | `TransitionOrchestrator` still uses `commit_hard_cut()`. |
 | 5 | Mix production features + fixture cleanup | Open | Scene collections, per-layer capture, scene-scoped presets, >16 controls. Scope copied from the handoff; not re-checked. |
 
+## Platform verification policy (AO decision 2026-11-29)
+
+Windows (and Linux) builds are not verified on this branch and are not
+paid for in CI until the AO is ready to try the app on a Windows PC. CI
+runs only on pull requests and `main`, so pushing the branch costs
+nothing. When the Windows check happens, cover at least:
+
+- the build itself, including the vendored cpal on `windows` 0.62.2;
+- `#[cfg(not(unix))]` / `#[cfg(not(target_os = "macos"))]` paths written
+  blind: the loopback-TCP audio socket in `paced_encoder.rs` and
+  `set_cursor_visible` in `output_cursor.rs`;
+- WASAPI loopback as the system-audio source, recording, Save Replay and
+  the Program Mix stream audio;
+- native output (`graphics.native_output`) on a Windows surface.
+
 ## Milestone 1 slices
 
 | Slice | Scope | Status |
