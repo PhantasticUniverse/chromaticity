@@ -58,6 +58,9 @@ development. Highlights since initial scaffolding:
   48 kHz, instead of a level value; its meters show real signal.
 - Save Replay includes the program audio for the saved 15 s, lined up with
   the frames on the same clock.
+- Twitch streaming gains a **Program Mix** audio source on every platform:
+  the mixer's output, in sync with the video. Silent and device options are
+  unchanged.
 - Frame-pacing logs: the native output logs present-interval, vsync-wait,
   lock-wait and inputs-to-present percentiles every 5 s; the webview preview
   does the same with `CHROMA_FRAME_STATS=1`.

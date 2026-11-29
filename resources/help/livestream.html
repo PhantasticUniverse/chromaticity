@@ -1506,7 +1506,17 @@ sync is the operator's responsibility:</p>
 <h3 id="6-stream-key-configuration-and-bitrate">6. Stream key configuration and bitrate</h3>
 <p>When broadcasting directly from Chromaticity's <strong>Mix</strong> deck, Twitch RTMPS/RTMP
 ingest URLs, redacted stream keys, resolution, FPS, and bitrate are configured
-directly in Chromaticity's Live Broadcast drawer. When using an external
+directly in Chromaticity's Live Broadcast drawer. Its <strong>Audio Source</strong> list
+chooses what the stream carries:</p>
+<ul>
+<li><strong>Silent (Visuals Only)</strong>: no audio.</li>
+<li><strong>Program Mix (Chromaticity audio)</strong>: the live input you picked in
+  Settings → Audio, through the Mix view's audio faders, kept in sync with
+  the video. Works on every platform.</li>
+<li>A named input device (macOS): captured by <code>ffmpeg</code> directly, outside
+  Chromaticity's mixer.</li>
+</ul>
+<p>When using an external
 encoder such as OBS Studio, those settings remain in OBS's <strong>Settings → Stream</strong>
 and <strong>Settings → Output</strong> tabs.</p>
 <h2 id="honest-follow-ups">Honest follow-ups</h2>

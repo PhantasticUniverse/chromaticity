@@ -14,7 +14,7 @@ pick up the next item.
 | 2b | Persistent multipass pipeline across live frames | Done | `CachedMultipass` in `engine/render/src/multipass/cached.rs`; shell keys up to 3 pipelines by resolution in `GpuPreviewEngine`. Byte-equivalence pins vs the one-shot scheduler in `multipass.rs` `cached_multipass_equivalence`. |
 | 2a | Live `chroma_Media` GPU texture upload | Done | Engine `MediaInput` at bind group 1 (`engine/render/src/media_input.rs`); shell ingest `push_scene_media_frame` / `clear_scene_media` (`app/shell/src/commands/media.rs`) synced on the render path; native media prelude in `app/shell/src/render.rs`; import bridge samples it (`syn_compat.rs`); webview producer `src/lib/stores/sceneMedia.svelte.ts` driven by the Perform MediaStrip; example `examples/media-mirror.chroma`. |
 | 1 | Native `wgpu` stage swapchain + GPU meta post-pass | In progress | Replaces readback + CPU `apply_meta_color_pass` + IPC Canvas2D blit. `MultipassRenderer::instance()` already exposed for surfaces. Split into slices below. |
-| 3 | Real audio in local REC/replay + 4-bus `BroadcastMixer` | In progress | Re-surveyed 2026-11-29; slices below. |
+| 3 | Real audio in local REC/replay + 4-bus `BroadcastMixer` | Done (slices 3a–3e) | Re-surveyed 2026-11-29; slices and deferred items below. |
 | 4 | GPU crossfades, Syphon/Spout/NDI, native compositor in Mix | Open | `TransitionOrchestrator` still uses `commit_hard_cut()`. |
 | 5 | Mix production features + fixture cleanup | Open | Scene collections, per-layer capture, scene-scoped presets, >16 controls. Scope copied from the handoff; not re-checked. |
 
@@ -189,7 +189,7 @@ audio) with A/V sync proven before stream or replay.
 | 3b | PCM tap on the consumer side of the capture channel (pre analysis gain / gate), surviving `hot_swap_audio_input` and rate changes; 48 kHz resampler (crate licence + `cargo deny` checked); a clock-driven broadcast audio thread that pads silence on underrun, drops oldest on overrun and counts both, feeding the live source's bus; the fake 60 Hz feed removed in the same change. | Done — see below |
 | 3c | REC with audio: mixer output into the recorder's ffmpeg; stderr captured; stop closes the audio sink and waits with a timeout then kills. | Done — see below |
 | 3d | Replay with audio: a 15 s PCM ring aligned to the JPEG ring, muxed on save. | Done — see below |
-| 3e | Stream: the program mix as an explicit audio choice beside the existing device / silent options (avfoundation kept until the new path is verified); video paced against the same clock. Tested against a local file output, never a live ingest. | Open |
+| 3e | Stream: the program mix as an explicit audio choice beside the existing device / silent options (avfoundation kept until the new path is verified); video paced against the same clock. Tested against a local file output, never a live ingest. | Done — see below |
 
 ### 3a result
 
@@ -295,6 +295,26 @@ Resampler pitch and gap checks move to 3b, where the resampler lands.
   each period). Real app (`CHROMA_SMOKE_REPLAY_AFTER_SECS`), MacBook mic:
   15.02 s H.264 + AAC, durations equal to 0.02 ms, room audio at
   −46.8 dBFS RMS, no gaps beyond AAC priming, frames checked by eye.
+
+### 3e result
+
+- The stream's Audio Source list gains **Program Mix** (`program-mix`,
+  every platform, never the default). With it the stream runs through
+  `PacedEncoder`: stream-fps sample-and-hold video plus the mixer output,
+  shared H.264 settings (`video_codec_args`), AAC 160k at 44.1 kHz, FLV.
+  The encoder starts on the first frame; errors and stderr go through the
+  stream-key redaction; health polling covers it; stop finishes it within
+  2 s. Silent and device options are unchanged (the device path still
+  uses `-r fps` video and `aresample=async=1`).
+- Dropping a `PacedEncoder` now kills its ffmpeg; sinks whose consumer
+  has gone are pruned by the broadcast thread.
+- Evidence: argument and detection unit tests (existing stream argument
+  tests unchanged after the codec refactor); Mix dropdown test; ignored
+  harness writing the exact stream arguments to a local FLV: H.264
+  640×360 + AAC 44.1 kHz, no gaps.
+- Not verified: a real RTMP ingest (deliberately not attempted), and an
+  app-level program-mix stream (only the encoder path ran against a
+  file).
 
 Deferred, recorded here: simultaneous mic + system capture (one source
 today); a separate Media bus (the macOS tap already captures the app's
