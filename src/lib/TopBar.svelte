@@ -62,6 +62,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   //   - **OSC pill** — driven by the new `oscHealthStore` which polls
   //     the `osc_health_snapshot` Tauri command every 5 s (Wave 2.1
   //     D.3 shipped the command + bridge type).
+  import { isTauri } from '@tauri-apps/api/core';
+
   import Icon from './Icon.svelte';
   import {
     closeOutputWindow,
@@ -365,8 +367,9 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   // be closed from its own title bar or put fullscreen by the system
   // command (Ctrl-Cmd-F), and in native output mode it has no UI of its
   // own to report back.
+  // Browser preview has no real output window to follow.
   $effect(() => {
-    if (!outputWindowOpen) return;
+    if (!outputWindowOpen || !isTauri()) return;
     const timer = setInterval(() => {
       void getOutputWindowStatus()
         .then((status) => {
@@ -1657,12 +1660,14 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }
 
   .top-bar__stage-full {
+    appearance: none;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    padding: 4px var(--space-sm);
+    height: 24px;
+    padding: 0 7px;
     background: var(--color-bg-2);
-    color: var(--color-text-2);
+    color: var(--color-text-1);
     border: 1px solid var(--color-line-2);
     border-radius: var(--radius-xs);
     flex-shrink: 0;

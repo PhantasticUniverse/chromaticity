@@ -208,6 +208,22 @@ describe('TopBar shell component', () => {
     expect(full.getAttribute('aria-label')).toBe('Exit stage output fullscreen');
   });
 
+  it('keeps LIVE OUT on in browser preview, where there is no window status to poll', async () => {
+    vi.useFakeTimers();
+    try {
+      const { container } = render(TopBar);
+      const goLive = container.querySelector('button.top-bar__go-live') as HTMLButtonElement;
+      await fireEvent.click(goLive);
+      await fireEvent.click(goLive);
+      await vi.waitFor(() => expect(goLive.getAttribute('data-live')).toBe('on'));
+      await vi.advanceTimersByTimeAsync(3500);
+      expect(goLive.getAttribute('data-live')).toBe('on');
+      expect(container.querySelector('[data-testid="top-bar-output-fullscreen"]')).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   // Wave 2.1 Lane B.1 — STANDARD / CONSOLE variant toggle. Renders only
   // on the Perform route; the active button reflects
   // `performVariantStore.current`.
