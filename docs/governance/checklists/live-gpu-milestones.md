@@ -14,7 +14,7 @@ pick up the next item.
 | 2b | Persistent multipass pipeline across live frames | Done | `CachedMultipass` in `engine/render/src/multipass/cached.rs`; shell keys up to 3 pipelines by resolution in `GpuPreviewEngine`. Byte-equivalence pins vs the one-shot scheduler in `multipass.rs` `cached_multipass_equivalence`. |
 | 2a | Live `chroma_Media` GPU texture upload | Done | Engine `MediaInput` at bind group 1 (`engine/render/src/media_input.rs`); shell ingest `push_scene_media_frame` / `clear_scene_media` (`app/shell/src/commands/media.rs`) synced on the render path; native media prelude in `app/shell/src/render.rs`; import bridge samples it (`syn_compat.rs`); webview producer `src/lib/stores/sceneMedia.svelte.ts` driven by the Perform MediaStrip; example `examples/media-mirror.chroma`. |
 | 1 | Native `wgpu` stage swapchain + GPU meta post-pass | In progress | Replaces readback + CPU `apply_meta_color_pass` + IPC Canvas2D blit. `MultipassRenderer::instance()` already exposed for surfaces. Split into slices below. |
-| 3 | Real audio in local REC/replay + 4-bus `BroadcastMixer` | Open | Replace `anullsrc` on non-macOS. Scope copied from the handoff; not re-checked. |
+| 3 | Real audio in local REC/replay + 4-bus `BroadcastMixer` | In progress | Re-surveyed 2026-11-29; slices below. |
 | 4 | GPU crossfades, Syphon/Spout/NDI, native compositor in Mix | Open | `TransitionOrchestrator` still uses `commit_hard_cut()`. |
 | 5 | Mix production features + fixture cleanup | Open | Scene collections, per-layer capture, scene-scoped presets, >16 controls. Scope copied from the handoff; not re-checked. |
 
@@ -24,7 +24,7 @@ pick up the next item.
 | ----- | ----- | ------ |
 | 1a | Render-to-texture accessors on `CachedSinglePass` / `CachedMultipass` (readback becomes a wrapper); GPU meta colour/mirror post-pass in `engine/render` with the CPU pass kept as the test oracle; shell renders scene → meta pass → one readback. | Done — see below |
 | 1b | Native surface for the stage output window: `wgpu::Surface` from the Tauri window, present loop on the shell side, meta pass encoding straight into the swapchain view; webview canvas path kept for the in-app preview. | Done, opt-in; AO-verified on screen 2026-11-29 — see below |
-| 1c | Retire the IPC Canvas2D blit for the output window; latency + frame-pacing measurement against the canvas path. | Pacing instrumented (see below); retiring the canvas path open |
+| 1c | Retire the IPC Canvas2D blit for the output window; latency + frame-pacing measurement against the canvas path. | Pacing instrumented (see below). Retiring the canvas path waits on milestone 4: native mode does not show the Mix program feed, so making it the default would drop Mix output. |
 
 ### 1a result
 
@@ -168,6 +168,33 @@ display values. A `*Srgb` swapchain format would encode them a second
 time (washed-out output); presenting through a non-sRGB format, or
 re-encoding in the meta pass, has to be chosen deliberately and checked
 on hardware.
+
+## Milestone 3 slices
+
+Starting point (survey 2026-11-29): one capture source at a time (mic or
+system audio, `engine/audio/src/cpal_source.rs`), whose PCM reaches only
+the analysis thread (`AudioRuntime`); the `BroadcastMixer` (`engine/audio/src/mixer.rs`)
+is fed a constant block of the scalar RMS at 60 Hz and its output is
+discarded; REC and replay are video-only; the stream uses ffmpeg's own
+`avfoundation` capture on macOS when a device is picked, otherwise silent
+`anullsrc`, and its video is constant-rate (`-r fps`) so it drifts
+against real-time audio. No resampler is in the tree.
+
+Order: one vertical slice (capture → 48 kHz → mixer → REC file with
+audio) with A/V sync proven before stream or replay.
+
+| Slice | Scope | Status |
+| ----- | ----- | ------ |
+| 3a | Sync harness: a synthetic source (click + white frame at the same instant) through the real ffmpeg pipeline, offset measured with `silencedetect` / `blackdetect`; decides the timestamp design (ffmpeg wall-clock stamping vs app-side pacing with sample-counted audio). Also checks resampler pitch (1 kHz in / out) and gaps (`astats`). Ignored manual tests. | Open |
+| 3b | PCM tap on the consumer side of the capture channel (pre analysis gain / gate), surviving `hot_swap_audio_input` and rate changes; 48 kHz resampler (crate licence + `cargo deny` checked); a clock-driven broadcast audio thread that pads silence on underrun, drops oldest on overrun and counts both, feeding the live source's bus; the fake 60 Hz feed removed in the same change. | Open |
+| 3c | REC with audio: mixer output into the recorder's ffmpeg; stderr captured; stop closes the audio sink and waits with a timeout then kills. | Open |
+| 3d | Replay with audio: a 15 s PCM ring aligned to the JPEG ring, muxed on save. | Open |
+| 3e | Stream: the program mix as an explicit audio choice beside the existing device / silent options (avfoundation kept until the new path is verified); video paced against the same clock. Tested against a local file output, never a live ingest. | Open |
+
+Deferred, recorded here: simultaneous mic + system capture (one source
+today); a separate Media bus (the macOS tap already captures the app's
+own webview audio, so it would double); Mix meters from the backend
+mixer instead of the frontend snapshot.
 
 ## Known gaps carried by 2b
 
