@@ -359,13 +359,22 @@ fn colour_grade_matches_the_stage_css_filter() {
     let mut failures = Vec::new();
     for case in grade["cases"].as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
+        let audio_link = case.get("audioLink").and_then(|al| {
+            let amount = al.get("amount")?.as_f64()? as f32;
+            Some(MixAudioLink {
+                target: MixAudioTarget::Hue,
+                amount,
+            })
+        });
+        let pulse = case.get("pulse").and_then(Value::as_f64).unwrap_or(0.0) as f32;
         let spec = MixLayerSpec {
             color_grade: Some(mix_grade(&case["grade"])),
+            audio_link,
             ..MixLayerSpec::default()
         };
         let layer = ProgramLayer {
             source: &source,
-            params: spec.params(0.0),
+            params: spec.params(pulse),
         };
         let out = compositor.composite(&renderer, (w, 1), &[layer]).unwrap();
         let gpu = read_texture_rgba8(&renderer, out).unwrap();
@@ -495,4 +504,246 @@ fn zero_scale_and_zero_opacity_layers_draw_nothing() {
         let frame = read_texture_rgba8(&renderer, out).unwrap();
         assert_eq!(frame, empty, "{spec:?} drew something");
     }
+}
+
+/// Sources with `alpha = 0` vanish under straight alpha unless `opaque` is set;
+/// with `opaque: true` (used for scene layers and opaque JPEG bridge frames),
+/// the RGB channels draw at full opacity.
+#[test]
+fn opaque_flag_forces_zero_alpha_source_opaque() {
+    let Ok(renderer) = MultipassRenderer::new() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let rgba: Vec<u8> = [220u8, 80, 40, 0].repeat(32 * 18);
+    let tex = upload(&renderer, (32, 18), &rgba);
+    let mut compositor = ProgramCompositor::new(&renderer);
+
+    let transparent_spec = MixLayerSpec {
+        opaque: false,
+        ..MixLayerSpec::default()
+    };
+    let out_trans = compositor
+        .composite(
+            &renderer,
+            (32, 18),
+            &[ProgramLayer {
+                source: &tex,
+                params: transparent_spec.params(0.0),
+            }],
+        )
+        .unwrap();
+    let px_trans = read_texture_rgba8(&renderer, out_trans).unwrap();
+    assert_eq!(&px_trans[0..4], &[6, 7, 13, 255]);
+
+    let opaque_spec = MixLayerSpec {
+        opaque: true,
+        ..MixLayerSpec::default()
+    };
+    let out_opaque = compositor
+        .composite(
+            &renderer,
+            (32, 18),
+            &[ProgramLayer {
+                source: &tex,
+                params: opaque_spec.params(0.0),
+            }],
+        )
+        .unwrap();
+    let px_opaque = read_texture_rgba8(&renderer, out_opaque).unwrap();
+    assert_eq!(&px_opaque[0..4], &[220, 80, 40, 255]);
+}
+
+/// Passing an sRGB-format texture would cause `textureLoad` to linearise RGB
+/// and break the sRGB-encoded blending and CSS filter math; the compositor
+/// must reject it explicitly.
+#[test]
+fn srgb_source_format_is_rejected() {
+    let Ok(renderer) = MultipassRenderer::new() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let srgb_tex = renderer.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("srgb reject test"),
+        size: wgpu::Extent3d {
+            width: 16,
+            height: 16,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let mut compositor = ProgramCompositor::new(&renderer);
+    let err = compositor
+        .composite(
+            &renderer,
+            (16, 16),
+            &[ProgramLayer {
+                source: &srgb_tex,
+                params: MixLayerSpec::default().params(0.0),
+            }],
+        )
+        .expect_err("sRGB-format source texture must be rejected");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("sRGB-format"),
+        "expected sRGB-format error message, got: {msg}"
+    );
+}
+
+/// Mutation check for keying: disabling chroma key on a green-screen source
+/// must diverge dramatically from the keyed golden frame.
+#[test]
+fn keying_mutation_breaks_golden_parity() {
+    let Ok(renderer) = MultipassRenderer::new() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let (bg_size, bg_rgba) = read_png(&fixtures().join("sources/grad.png"));
+    let (gs_size, gs_rgba) = read_png(&fixtures().join("sources/green.png"));
+    let bg = upload(&renderer, bg_size, &bg_rgba);
+    let gs = upload(&renderer, gs_size, &gs_rgba);
+    let mut compositor = ProgramCompositor::new(&renderer);
+
+    let keyed_spec = MixLayerSpec {
+        blend: MixBlendMode::ChromaKey,
+        chroma_key: Some(ChromaKey {
+            key_rgb: [0, 210, 106],
+            similarity: 0.42,
+            smoothness: 0.14,
+            spill: 0.25,
+        }),
+        ..MixLayerSpec::default()
+    };
+    let unkeyed_spec = MixLayerSpec {
+        blend: MixBlendMode::Normal,
+        ..MixLayerSpec::default()
+    };
+
+    let keyed_out = compositor
+        .composite(
+            &renderer,
+            (320, 180),
+            &[
+                ProgramLayer {
+                    source: &bg,
+                    params: MixLayerSpec::default().params(0.0),
+                },
+                ProgramLayer {
+                    source: &gs,
+                    params: keyed_spec.params(0.0),
+                },
+            ],
+        )
+        .unwrap();
+    let keyed_px = read_texture_rgba8(&renderer, keyed_out).unwrap();
+
+    let unkeyed_out = compositor
+        .composite(
+            &renderer,
+            (320, 180),
+            &[
+                ProgramLayer {
+                    source: &bg,
+                    params: MixLayerSpec::default().params(0.0),
+                },
+                ProgramLayer {
+                    source: &gs,
+                    params: unkeyed_spec.params(0.0),
+                },
+            ],
+        )
+        .unwrap();
+    let unkeyed_px = read_texture_rgba8(&renderer, unkeyed_out).unwrap();
+
+    let d = diff(&keyed_px, &unkeyed_px);
+    assert!(
+        d.mean > 15.0 && d.max > 100,
+        "keying mutation check expected large divergence, got mean={} max={}",
+        d.mean,
+        d.max
+    );
+}
+
+/// Ignored GPU cost benchmark at 1280x720 with a keyed 1080p layer and a
+/// heavily minified 4K layer (worst-case 16x16 bilinear tap footprint).
+/// Run with: `cargo test --release -p chromaticity-render --test program_compositor program_compositor_cost_1080p_keyed_and_4k_minified -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn program_compositor_cost_1080p_keyed_and_4k_minified() {
+    let renderer = MultipassRenderer::new().expect("GPU adapter required for cost benchmark");
+    let make_pattern = |w: u32, h: u32| -> Vec<u8> {
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                buf[idx] = ((x * 255) / w) as u8;
+                buf[idx + 1] = if (x + y) % 3 == 0 {
+                    210
+                } else {
+                    ((y * 255) / h) as u8
+                };
+                buf[idx + 2] = 106;
+                buf[idx + 3] = 255;
+            }
+        }
+        buf
+    };
+    let tex_1080 = upload(&renderer, (1920, 1080), &make_pattern(1920, 1080));
+    let tex_4k = upload(&renderer, (3840, 2160), &make_pattern(3840, 2160));
+    let mut compositor = ProgramCompositor::new(&renderer);
+
+    let keyed_1080 = ProgramLayer {
+        source: &tex_1080,
+        params: MixLayerSpec {
+            blend: MixBlendMode::ChromaKey,
+            chroma_key: Some(ChromaKey {
+                key_rgb: [0, 210, 106],
+                similarity: 0.42,
+                smoothness: 0.14,
+                spill: 0.25,
+            }),
+            opaque: true,
+            ..MixLayerSpec::default()
+        }
+        .params(0.0),
+    };
+    let minified_4k = ProgramLayer {
+        source: &tex_4k,
+        params: MixLayerSpec {
+            scale: [0.15, 0.15],
+            offset_pct: [25.0, -20.0],
+            opaque: true,
+            ..MixLayerSpec::default()
+        }
+        .params(0.0),
+    };
+
+    // Warm up pipeline and targets.
+    for _ in 0..5 {
+        let _ = compositor
+            .composite(&renderer, (1280, 720), &[keyed_1080, minified_4k])
+            .unwrap();
+        let _ = renderer.device().poll(wgpu::PollType::Wait);
+    }
+
+    let mut samples_ms = Vec::with_capacity(60);
+    for _ in 0..60 {
+        let t0 = std::time::Instant::now();
+        let _ = compositor
+            .composite(&renderer, (1280, 720), &[keyed_1080, minified_4k])
+            .unwrap();
+        let _ = renderer.device().poll(wgpu::PollType::Wait);
+        samples_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    samples_ms.sort_by(f64::total_cmp);
+    let p50 = samples_ms[samples_ms.len() / 2];
+    let p95 = samples_ms[(samples_ms.len() * 95) / 100];
+    eprintln!(
+        "ProgramCompositor 1280x720 (keyed 1080p + minified 4K @ 0.15x): p50={p50:.2} ms, p95={p95:.2} ms"
+    );
 }

@@ -436,6 +436,8 @@ const PATCH_COLORS: ReadonlyArray<readonly [number, number, number]> = [
 const GRADE_CASES: ReadonlyArray<{
   readonly name: string;
   readonly grade: Partial<Extract<LayerFilter, { kind: 'colorGrade' }>>;
+  readonly audioLink?: { readonly target: 'hue'; readonly amount: number };
+  readonly pulse?: number;
 }> = [
   { name: 'brightness', grade: { brightness: 1.3 } },
   { name: 'dim', grade: { brightness: 0.6 } },
@@ -462,6 +464,12 @@ const GRADE_CASES: ReadonlyArray<{
       gamma: 0.8,
     },
   },
+  {
+    name: 'audio_link_hue',
+    grade: {},
+    audioLink: { target: 'hue', amount: 0.75 },
+    pulse: 0.8,
+  },
 ];
 
 const PATCH_PX = 24;
@@ -474,6 +482,8 @@ export interface GradeLayout {
     readonly row: number;
     readonly filter: string;
     readonly grade: LayerFilter;
+    readonly audioLink?: { readonly target: 'hue'; readonly amount: number };
+    readonly pulse?: number;
   }>;
 }
 
@@ -490,13 +500,30 @@ export function layoutGradePatches(): GradeLayout {
   document.body.replaceChildren(root);
   const cases = GRADE_CASES.map((c, row) => {
     const g = grade(c.grade);
-    const filter = buildLayerCssFilter(layer('g', { filters: [g] }), 0);
+    const filters: LayerFilter[] = [g];
+    if (c.audioLink) {
+      filters.push({
+        kind: 'audioLink',
+        enabled: true,
+        target: c.audioLink.target,
+        source: 'bass',
+        amount: c.audioLink.amount,
+      });
+    }
+    const pulse = c.pulse ?? 0;
+    const filter = buildLayerCssFilter(layer('g', { filters }), pulse);
     PATCH_COLORS.forEach(([r, gg, b], col) => {
       const cell = document.createElement('div');
       cell.style.cssText = `position:absolute;left:${col * PATCH_PX}px;top:${row * PATCH_PX}px;width:${PATCH_PX}px;height:${PATCH_PX}px;background:rgb(${r},${gg},${b});filter:${filter}`;
       root.appendChild(cell);
     });
-    return { name: c.name, row, filter, grade: g };
+    return {
+      name: c.name,
+      row,
+      filter,
+      grade: g,
+      ...(c.audioLink ? { audioLink: c.audioLink, pulse } : {}),
+    };
   });
   return { patch: PATCH_PX, colors: PATCH_COLORS, cases };
 }

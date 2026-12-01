@@ -376,6 +376,40 @@
         [65, 58, 52]
       ],
       "row": 12
+    },
+    {
+      "audioLink": {
+        "amount": 0.75,
+        "target": "hue"
+      },
+      "filter": "brightness(1) contrast(1) saturate(1) hue-rotate(108deg)",
+      "grade": {
+        "brightness": 1,
+        "contrast": 1,
+        "enabled": true,
+        "gamma": 1,
+        "grayscale": 0,
+        "hue": 0,
+        "invert": 0,
+        "kind": "colorGrade",
+        "saturation": 1,
+        "sepia": 0
+      },
+      "name": "audio_link_hue",
+      "out": [
+        [0, 0, 0],
+        [255, 255, 255],
+        [128, 128, 128],
+        [0, 107, 0],
+        [97, 138, 255],
+        [223, 31, 62],
+        [34, 244, 204],
+        [123, 35, 0],
+        [251, 123, 255],
+        [9, 48, 19]
+      ],
+      "pulse": 0.80000000000000004,
+      "row": 13
     }
   ],
   "colors": [

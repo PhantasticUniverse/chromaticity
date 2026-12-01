@@ -174,6 +174,10 @@ pub struct ProgramLayerParams {
     pub luma_key: Option<LumaKey>,
     /// Colour grade.
     pub grade: Option<ColorGrade>,
+    /// When `true`, treat the source texture as opaque (`alpha = 1.0`) before
+    /// keying and premultiplication. Protects scene layers and opaque JPEG
+    /// sources whose shaders may leave alpha at `0.0`.
+    pub opaque: bool,
 }
 
 impl ProgramLayerParams {
@@ -197,16 +201,19 @@ impl Default for ProgramLayerParams {
             chroma_key: None,
             luma_key: None,
             grade: None,
+            opaque: false,
         }
     }
 }
 
-/// One layer to composite: a float-sampleable 2D texture (straight
-/// alpha) and its parameters.
+/// One layer to composite: a non-sRGB float-sampleable 2D texture (straight
+/// alpha, sRGB-encoded RGB values) and its parameters.
 #[derive(Debug, Clone, Copy)]
 pub struct ProgramLayer<'a> {
-    /// The layer's source. Any float-sampleable colour format with
-    /// `TEXTURE_BINDING` (filterable or not).
+    /// The layer's source. Any non-sRGB float-sampleable colour format with
+    /// `TEXTURE_BINDING` (e.g. `Rgba8Unorm`, `Bgra8Unorm`, `Rgba16Float`,
+    /// `Rgba32Float`). `*Srgb` formats are rejected because `textureLoad`
+    /// linearises them, breaking the sRGB-encoded blending and CSS grade math.
     pub source: &'a wgpu::Texture,
     /// How to draw it.
     pub params: ProgramLayerParams,
@@ -240,6 +247,8 @@ pub struct MixLayerSpec {
     pub mirror: MixMirror,
     /// The enabled `audioLink` filter, if any.
     pub audio_link: Option<MixAudioLink>,
+    /// Treat the source texture as opaque (`alpha = 1.0`) before keying.
+    pub opaque: bool,
 }
 
 impl Default for MixLayerSpec {
@@ -256,6 +265,7 @@ impl Default for MixLayerSpec {
             color_grade: None,
             mirror: MixMirror::None,
             audio_link: None,
+            opaque: false,
         }
     }
 }
@@ -469,6 +479,7 @@ impl MixLayerSpec {
                 None
             },
             grade,
+            opaque: self.opaque,
         }
     }
 }
@@ -586,6 +597,14 @@ impl ProgramCompositor {
                 "{} layers (at most {MAX_PROGRAM_LAYERS})",
                 layers.len()
             )));
+        }
+        for (i, layer) in layers.iter().enumerate() {
+            let format = layer.source.format();
+            if format.is_srgb() {
+                return Err(RenderError::Compositor(format!(
+                    "layer {i} uses sRGB-format texture {format:?}; ProgramCompositor requires a non-sRGB format carrying sRGB-encoded values"
+                )));
+            }
         }
         let device = renderer.device();
         let queue = renderer.queue();
@@ -803,7 +822,12 @@ fn layer_uniforms(program: (u32, u32), source: (u32, u32), p: &ProgramLayerParam
         [cx, cy, m00, m01],
         [m10, m11, pw * 0.5, ph * 0.5],
         crop,
-        [p.opacity.clamp(0.0, 1.0), p.blend.code(), taps, 0.0],
+        [
+            p.opacity.clamp(0.0, 1.0),
+            p.blend.code(),
+            taps,
+            if p.opaque { 1.0 } else { 0.0 },
+        ],
         [p.scale[0].abs(), p.scale[1].abs(), 0.0, 0.0],
         ck,
         ck2,
@@ -824,7 +848,7 @@ struct Layer {
     xf0: vec4<f32>,   // centre x, y, m00, m01
     xf1: vec4<f32>,   // m10, m11, half w, half h
     crop: vec4<f32>,  // x0, y0, x1, y1 (program px)
-    misc: vec4<f32>,  // opacity, blend, taps, -
+    misc: vec4<f32>,  // opacity, blend, taps, opaque
     aa: vec4<f32>,    // |scale x|, |scale y|, -, -
     ck: vec4<f32>,    // key cb, key cr, similarity, smoothness
     ck2: vec4<f32>,   // spill, spill channel, enabled, -
@@ -849,6 +873,9 @@ fn texel(ix: i32, iy: i32) -> vec4<f32> {
     let size = vec2<i32>(textureDimensions(source));
     let p = clamp(vec2<i32>(ix, iy), vec2<i32>(0), size - vec2<i32>(1));
     var c = clamp(textureLoad(source, p, 0), vec4<f32>(0.0), vec4<f32>(1.0));
+    if (u.misc.w > 0.5) {
+        c.a = 1.0;
+    }
     if (c.a <= 0.0) {
         return vec4<f32>(0.0);
     }
