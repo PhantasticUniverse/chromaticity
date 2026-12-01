@@ -62,9 +62,12 @@ workspace-hack = { version = "0.0.0", path = "../../workspace-hack" }
 # arm that returns the platform-unavailable error.
 # zune-jpeg (MIT OR Apache-2.0 OR Zlib, pure Rust) decodes Mix bridge JPEGs (4b/4c-2).
 zune-jpeg = "0.4"
-# jpeg-encoder (MIT OR Apache-2.0, pure Rust, zero transitive deps) encodes
-# Rust program frames for recorder, replay ring, stream, and Mix monitor (4c-3).
-jpeg-encoder = "0.6"
+# image (MIT OR Apache-2.0, already in Cargo.lock) encodes Rust program JPEGs
+# (4c-3) and decodes static PNG/JPEG/WebP/GIF image layers natively (4c-4).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+# cosmic-text (MIT OR Apache-2.0, pure Rust) rasterizes Mix text overlay layers
+# natively in Rust without depending on the webview (milestone 4c-4).
+cosmic-text = "0.14"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 chromaticity-syphon-adapter = { version = "0.0.0", path = "../../integrations/syphon-adapter" }

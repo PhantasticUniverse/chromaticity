@@ -27,6 +27,7 @@ pub mod broadcast_audio;
 pub mod commands;
 pub mod frame_stats;
 pub mod live_fx;
+pub mod native_media;
 pub mod native_output;
 pub mod output_cursor;
 pub mod paced_encoder;
@@ -575,6 +576,7 @@ pub fn run() -> Result<(), tauri::Error> {
             commands::mix::push_mix_layer_frame,
             commands::mix::clear_mix_program,
             commands::mix::get_mix_program_frame,
+            commands::mix::stage_mix_media_file,
             commands::mix::set_mix_layer_stack,
             commands::mix::resolve_youtube_stream,
             commands::feedback::load_scene_feedback,

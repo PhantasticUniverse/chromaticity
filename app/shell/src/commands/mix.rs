@@ -1350,6 +1350,14 @@ pub struct MixProgramLayerDto {
     pub mirror: Option<String>,
     #[serde(default)]
     pub audio_link: Option<MixAudioLinkDto>,
+    #[serde(default)]
+    pub text_content: Option<String>,
+    #[serde(default)]
+    pub text_color: Option<String>,
+    #[serde(default)]
+    pub media_path: Option<String>,
+    #[serde(default)]
+    pub media_url: Option<String>,
 }
 
 fn dto_to_program_layer_input(
@@ -1423,9 +1431,62 @@ fn dto_to_program_layer_input(
         None
     };
 
+    let native_media = match dto.kind.as_str() {
+        "text" => {
+            let content = dto
+                .text_content
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("CHROMATICITY")
+                .to_string();
+            let rgb = dto
+                .text_color
+                .as_deref()
+                .and_then(|c| parse_hex_rgb(c).ok())
+                .unwrap_or([1.0, 1.0, 1.0]);
+            let to_u8 = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+            crate::program_thread::NativeMediaSource::Text {
+                content,
+                color_rgb: [to_u8(rgb[0]), to_u8(rgb[1]), to_u8(rgb[2])],
+            }
+        }
+        "media" => match dto
+            .media_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(path_str) => {
+                let path = PathBuf::from(path_str);
+                if crate::native_media::is_supported_image_path(&path) {
+                    crate::program_thread::NativeMediaSource::Image { path }
+                } else {
+                    crate::program_thread::NativeMediaSource::Video {
+                        source: crate::native_media::VideoSource::LocalFile(path),
+                    }
+                }
+            }
+            None => crate::program_thread::NativeMediaSource::None,
+        },
+        "youtube" => match dto
+            .media_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(url) => crate::program_thread::NativeMediaSource::Video {
+                source: crate::native_media::VideoSource::StreamUrl(url.to_string()),
+            },
+            None => crate::program_thread::NativeMediaSource::None,
+        },
+        _ => crate::program_thread::NativeMediaSource::None,
+    };
+
     crate::program_thread::ProgramLayerInput {
         id: dto.id.clone(),
         scene_id,
+        native_media,
         spec: MixLayerSpec {
             offset_pct: [dto.x, dto.y],
             scale: [dto.scale_x, dto.scale_y],
@@ -1470,20 +1531,32 @@ pub fn set_mix_program_spec(
         .map(dto_to_program_layer_input)
         .collect();
 
-    let mut native_scene_ids = Vec::new();
+    let ffmpeg_available = crate::commands::stream::resolve_ffmpeg_binary().is_some();
+    let mut native_layer_ids = Vec::new();
+    let mut scene_count = 0usize;
     for input in &inputs {
-        if native_scene_ids.len() >= crate::program_thread::MAX_SCENE_LAYERS {
-            break;
-        }
-        if let Some(scene_id) = input.scene_id.as_deref() {
-            if crate::commands::osc::resolve_scene_dir(&state, scene_id).is_some() {
-                native_scene_ids.push(input.id.clone());
+        if scene_count < crate::program_thread::MAX_SCENE_LAYERS {
+            if let Some(scene_id) = input.scene_id.as_deref() {
+                if crate::commands::osc::resolve_scene_dir(&state, scene_id).is_some() {
+                    scene_count += 1;
+                    native_layer_ids.push(input.id.clone());
+                    continue;
+                }
             }
+        }
+        let is_native_media = match &input.native_media {
+            crate::program_thread::NativeMediaSource::Text { .. } => true,
+            crate::program_thread::NativeMediaSource::Image { path } => path.is_file(),
+            crate::program_thread::NativeMediaSource::Video { .. } => ffmpeg_available,
+            crate::program_thread::NativeMediaSource::None => false,
+        };
+        if is_native_media {
+            native_layer_ids.push(input.id.clone());
         }
     }
 
     crate::program_thread::set_spec(&app, inputs)?;
-    Ok(native_scene_ids)
+    Ok(native_layer_ids)
 }
 
 /// Push one latest-frame bridge payload (JPEG or `"RGBA"`-prefixed RGBA8) for a
@@ -1544,6 +1617,53 @@ pub fn get_mix_program_frame(
     buf.extend_from_slice(&h.to_le_bytes());
     buf.extend_from_slice(&jpeg);
     tauri::ipc::Response::new(buf)
+}
+
+/// Maximum size accepted for a staged local Mix media file (256 MiB).
+const MAX_STAGED_MEDIA_BYTES: usize = 256 * 1024 * 1024;
+
+/// Stage a local Mix image or video file selected via `<input type="file">`
+/// into a per-process temp directory so Rust (`image` / `ffmpeg`) can decode
+/// it natively without depending on the webview (milestone 4c-4).
+///
+/// Expects raw binary body (`InvokeBody::Raw`) and an `x-file-name` header.
+///
+/// # Errors
+///
+/// Rejects empty, oversized, or non-raw payloads and I/O failures.
+#[tauri::command]
+pub fn stage_mix_media_file(request: tauri::ipc::Request<'_>) -> Result<String, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("stage_mix_media_file expects a raw binary body".into());
+    };
+    if bytes.is_empty() || bytes.len() > MAX_STAGED_MEDIA_BYTES {
+        return Err(format!(
+            "staged media file size {} outside 1..={MAX_STAGED_MEDIA_BYTES}",
+            bytes.len()
+        ));
+    }
+    let raw_name = request
+        .headers()
+        .get("x-file-name")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("media.bin");
+    let ext = std::path::Path::new(raw_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or("bin")
+        .to_ascii_lowercase();
+
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write(bytes);
+    let hash = hasher.finish();
+    let dir = std::env::temp_dir().join("chromaticity-mix-media");
+    std::fs::create_dir_all(&dir)
+        .map_err(|err| format!("failed to create mix media staging dir: {err}"))?;
+    let path = dir.join(format!("staged-{hash:016x}.{ext}"));
+    std::fs::write(&path, bytes)
+        .map_err(|err| format!("failed to write staged mix media file: {err}"))?;
+    Ok(path.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]

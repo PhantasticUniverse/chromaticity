@@ -13,6 +13,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     pushMixLayerFrame,
     setAdaptiveScaleEnabled,
     setMixProgramSpec,
+    stageMixMediaFile,
     type GpuCostTelemetryDto,
     type MixProgramLayerDto,
   } from '../ipc/mix';
@@ -309,6 +310,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   let nativeProgramLive = $state(false);
   let programGpuCanvasEl = $state<HTMLCanvasElement | null>(null);
   let programGpuFrameReady = $state(false);
+  let stagedLocalMediaPath = $state<string | null>(null);
   /** Layer IDs rendered natively as `.chroma` scenes in Rust (skip bridge push). */
   let nativeSceneLayerIds = new Set<string>();
   let bridgeScratchCanvas: HTMLCanvasElement | null = null;
@@ -374,6 +376,10 @@ SPDX-FileCopyrightText: 2026 Chromaticity
               amount: al.amount,
             }
           : null,
+        text_content: layer.kind === 'text' ? (layer.textContent ?? 'CHROMATICITY') : null,
+        text_color: layer.kind === 'text' ? (layer.textColor ?? '#ffffff') : null,
+        media_path: layer.kind === 'media' ? stagedLocalMediaPath : null,
+        media_url: layer.kind === 'youtube' ? (youtubeNativeStream?.stream_url ?? null) : null,
       });
     }
     return out;
@@ -628,6 +634,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }
 
   function clearLocalMedia(): void {
+    stagedLocalMediaPath = null;
     liveMediaStore.clearLocalMedia();
   }
 
@@ -636,6 +643,12 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     const file = input.files?.[0];
     if (!file) return;
     liveMediaStore.loadLocalMediaFile(file);
+    stagedLocalMediaPath = null;
+    void stageMixMediaFile(file).then((staged) => {
+      if (!disposed) {
+        stagedLocalMediaPath = staged;
+      }
+    });
   }
 
   interface KeyedCanvasParams {

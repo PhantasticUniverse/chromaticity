@@ -152,6 +152,10 @@ export interface MixProgramLayerDto {
   readonly color_grade: MixColorGradeDto | null;
   readonly mirror: string | null;
   readonly audio_link: MixAudioLinkDto | null;
+  readonly text_content?: string | null;
+  readonly text_color?: string | null;
+  readonly media_path?: string | null;
+  readonly media_url?: string | null;
 }
 
 /**
@@ -251,6 +255,23 @@ export async function getMixProgramFrame(
     const height = view.getUint32(12, true);
     const jpeg = bytes.subarray(16);
     return { seq, width, height, jpeg };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Stage a browser `File` (image or local video) into the shell's temp media
+ * directory so Rust (`image` / `ffmpeg`) can decode it natively (milestone 4c-4).
+ * Returns the local file path, or `null` outside Tauri / on error.
+ */
+export async function stageMixMediaFile(file: File): Promise<string | null> {
+  if (!isTauri()) return null;
+  try {
+    const buf = await file.arrayBuffer();
+    return await invoke<string>('stage_mix_media_file', new Uint8Array(buf), {
+      headers: { 'x-file-name': file.name || 'media.bin' },
+    });
   } catch {
     return null;
   }

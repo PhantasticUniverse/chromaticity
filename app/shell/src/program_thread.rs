@@ -127,6 +127,22 @@ impl AudioLinkSource {
     }
 }
 
+/// Native Rust media source descriptor for a Mix program layer (milestone 4c-4).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum NativeMediaSource {
+    /// Not a native media layer (handled as `.chroma` scene or webview bridge).
+    #[default]
+    None,
+    /// Native `cosmic-text` overlay rasterized in Rust.
+    Text { content: String, color_rgb: [u8; 3] },
+    /// Static local image file (PNG/JPEG/WebP/GIF) decoded once in Rust.
+    Image { path: PathBuf },
+    /// Local video file or resolved YouTube stream decoded via `ffmpeg` rawvideo.
+    Video {
+        source: crate::native_media::VideoSource,
+    },
+}
+
 /// One layer in the active Mix program stack (bottom-to-top draw order).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProgramLayerInput {
@@ -134,6 +150,8 @@ pub struct ProgramLayerInput {
     pub id: String,
     /// Optional `.chroma` scene identifier when `kind == "shader"`.
     pub scene_id: Option<String>,
+    /// Optional native Rust media source (text, image, video, or YouTube).
+    pub native_media: NativeMediaSource,
     /// Compositor parameters (transform, crop, opacity, blend, keying, grade).
     pub spec: MixLayerSpec,
     /// Audio band for `spec.audio_link`, if any.
@@ -512,6 +530,26 @@ struct CachedSceneLayer {
     texture: wgpu::Texture,
 }
 
+/// Cached `cosmic-text` overlay texture, re-rasterized only when content or color changes.
+struct CachedTextLayer {
+    content: String,
+    color_rgb: [u8; 3],
+    texture: wgpu::Texture,
+}
+
+/// Cached static image texture decoded once via `image`.
+struct CachedImageLayer {
+    path: PathBuf,
+    texture: wgpu::Texture,
+}
+
+/// Active `ffmpeg` rawvideo decoder + GPU texture for a local video or YouTube layer.
+struct CachedVideoLayer {
+    decoder: crate::native_media::FfmpegVideoDecoder,
+    last_seq: u64,
+    texture: wgpu::Texture,
+}
+
 /// Reusable state owned exclusively by the program compositor thread (also
 /// driven directly in unit/GPU tests without spawning a Tauri runtime).
 struct ProgramWorker {
@@ -523,6 +561,10 @@ struct ProgramWorker {
     readback_buf: wgpu::Buffer,
     readback_bpr: u32,
     scene_layers: HashMap<String, CachedSceneLayer>,
+    text_renderer: Option<crate::native_media::TextRenderer>,
+    text_layers: HashMap<String, CachedTextLayer>,
+    image_layers: HashMap<String, CachedImageLayer>,
+    video_layers: HashMap<String, CachedVideoLayer>,
     bridge_textures: HashMap<String, CachedBridgeTexture>,
     envelopes: SynAudioEnvelopeBank,
     last_elapsed_secs: f32,
@@ -571,6 +613,10 @@ impl ProgramWorker {
             renderer,
             resource_dir,
             scene_layers: HashMap::new(),
+            text_renderer: None,
+            text_layers: HashMap::new(),
+            image_layers: HashMap::new(),
+            video_layers: HashMap::new(),
             bridge_textures: HashMap::new(),
             envelopes: SynAudioEnvelopeBank::new(),
             last_elapsed_secs: 0.0,
@@ -602,13 +648,22 @@ impl ProgramWorker {
         // Prune caches for removed layers.
         self.scene_layers
             .retain(|id, _| layers.iter().any(|l| l.id == *id));
+        self.text_layers
+            .retain(|id, _| layers.iter().any(|l| l.id == *id));
+        self.image_layers
+            .retain(|id, _| layers.iter().any(|l| l.id == *id));
+        self.video_layers
+            .retain(|id, _| layers.iter().any(|l| l.id == *id));
         self.bridge_textures
             .retain(|id, _| layers.iter().any(|l| l.id == *id));
 
-        // 1. Render up to MAX_SCENE_LAYERS native `.chroma` scene layers and
-        //    update bridge textures for all other layers.
+        // 1. Render up to MAX_SCENE_LAYERS native `.chroma` scene layers,
+        //    native text/image/ffmpeg-video layers, and bridge textures.
         enum ResolvedSource {
             Scene(String),
+            Text(String),
+            Image(String),
+            Video(String),
             Bridge(String),
         }
         let mut active_scene_count = 0usize;
@@ -702,7 +757,123 @@ impl ProgramWorker {
                 continue;
             }
 
-            // Bridge layer (webcam, screen, YouTube, media, text, or stand-in).
+            // Native Rust media layers (milestone 4c-4): text (cosmic-text),
+            // static images (image crate), and local video / YouTube (ffmpeg).
+            match &layer.native_media {
+                NativeMediaSource::Text { content, color_rgb } => {
+                    let needs_raster = self
+                        .text_layers
+                        .get(&layer.id)
+                        .is_none_or(|c| c.content != *content || c.color_rgb != *color_rgb);
+                    if needs_raster {
+                        let text_renderer = self
+                            .text_renderer
+                            .get_or_insert_with(crate::native_media::TextRenderer::new);
+                        let rgba = text_renderer.render_rgba(content, *color_rgb, PROGRAM_SIZE);
+                        let tex = match self.text_layers.remove(&layer.id) {
+                            Some(existing) => existing.texture,
+                            None => create_layer_texture(
+                                self.renderer.device(),
+                                PROGRAM_SIZE,
+                                "chromaticity-shell mix text layer",
+                            ),
+                        };
+                        upload_rgba(&self.renderer, &tex, PROGRAM_SIZE, &rgba);
+                        self.text_layers.insert(
+                            layer.id.clone(),
+                            CachedTextLayer {
+                                content: content.clone(),
+                                color_rgb: *color_rgb,
+                                texture: tex,
+                            },
+                        );
+                    }
+                    if self.text_layers.contains_key(&layer.id) {
+                        params.opaque = false;
+                        resolved.push((ResolvedSource::Text(layer.id.clone()), params));
+                        continue;
+                    }
+                }
+                NativeMediaSource::Image { path } => {
+                    let needs_load = self
+                        .image_layers
+                        .get(&layer.id)
+                        .is_none_or(|c| c.path != *path);
+                    if needs_load {
+                        if let Ok((size, rgba)) = crate::native_media::decode_image_file(path) {
+                            let tex = create_layer_texture(
+                                self.renderer.device(),
+                                size,
+                                "chromaticity-shell mix image layer",
+                            );
+                            upload_rgba(&self.renderer, &tex, size, &rgba);
+                            self.image_layers.insert(
+                                layer.id.clone(),
+                                CachedImageLayer {
+                                    path: path.clone(),
+                                    texture: tex,
+                                },
+                            );
+                        } else {
+                            self.image_layers.remove(&layer.id);
+                        }
+                    }
+                    if self.image_layers.contains_key(&layer.id) {
+                        params.opaque = false;
+                        resolved.push((ResolvedSource::Image(layer.id.clone()), params));
+                        continue;
+                    }
+                }
+                NativeMediaSource::Video { source } => {
+                    let needs_spawn = self
+                        .video_layers
+                        .get(&layer.id)
+                        .is_none_or(|c| c.decoder.source() != source);
+                    if needs_spawn {
+                        self.video_layers.remove(&layer.id);
+                        if let Ok(decoder) = crate::native_media::FfmpegVideoDecoder::start(
+                            source.clone(),
+                            PROGRAM_SIZE,
+                            30,
+                        ) {
+                            let tex = create_layer_texture(
+                                self.renderer.device(),
+                                PROGRAM_SIZE,
+                                "chromaticity-shell mix video layer",
+                            );
+                            self.video_layers.insert(
+                                layer.id.clone(),
+                                CachedVideoLayer {
+                                    decoder,
+                                    last_seq: 0,
+                                    texture: tex,
+                                },
+                            );
+                        }
+                    }
+                    if let Some(cached) = self.video_layers.get_mut(&layer.id) {
+                        if let Some((seq, rgba)) = cached.decoder.latest() {
+                            if seq != cached.last_seq {
+                                upload_rgba(
+                                    &self.renderer,
+                                    &cached.texture,
+                                    cached.decoder.size(),
+                                    &rgba,
+                                );
+                                cached.last_seq = seq;
+                            }
+                        }
+                        if cached.last_seq > 0 {
+                            params.opaque = false;
+                            resolved.push((ResolvedSource::Video(layer.id.clone()), params));
+                            continue;
+                        }
+                    }
+                }
+                NativeMediaSource::None => {}
+            }
+
+            // Bridge layer (webcam, screen, YouTube fallback, or stand-in).
             let Some(slot) = mailboxes.get(&layer.id) else {
                 continue;
             };
@@ -753,6 +924,9 @@ impl ProgramWorker {
         for (src, params) in &resolved {
             let tex = match src {
                 ResolvedSource::Scene(id) => self.scene_layers.get(id).map(|c| &c.texture),
+                ResolvedSource::Text(id) => self.text_layers.get(id).map(|c| &c.texture),
+                ResolvedSource::Image(id) => self.image_layers.get(id).map(|c| &c.texture),
+                ResolvedSource::Video(id) => self.video_layers.get(id).map(|c| &c.texture),
                 ResolvedSource::Bridge(id) => self.bridge_textures.get(id).map(|c| &c.texture),
             };
             if let Some(source) = tex {
@@ -818,22 +992,21 @@ impl ProgramWorker {
         let mapped = slice.get_mapped_range();
         let unpadded_bpr = (w * 4) as usize;
         let padded_bpr = self.readback_bpr as usize;
-        let mut jpeg = Vec::with_capacity(96 * 1024);
-        let encode_res = if padded_bpr == unpadded_bpr {
-            let enc = jpeg_encoder::Encoder::new(&mut jpeg, quality);
-            enc.encode(&mapped, w as u16, h as u16, jpeg_encoder::ColorType::Rgba)
-        } else {
-            let mut tight = Vec::with_capacity(unpadded_bpr * h as usize);
-            for row in 0..(h as usize) {
-                let start = row * padded_bpr;
-                tight.extend_from_slice(&mapped[start..start + unpadded_bpr]);
+        // Convert RGBA8 rows into tightly packed RGB8 for `image::codecs::jpeg::JpegEncoder`.
+        let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+        for row in 0..(h as usize) {
+            let start = row * padded_bpr;
+            for px in mapped[start..start + unpadded_bpr].chunks_exact(4) {
+                rgb.extend_from_slice(&px[..3]);
             }
-            let enc = jpeg_encoder::Encoder::new(&mut jpeg, quality);
-            enc.encode(&tight, w as u16, h as u16, jpeg_encoder::ColorType::Rgba)
-        };
+        }
         drop(mapped);
         self.readback_buf.unmap();
-        encode_res.map_err(|err| format!("program jpeg encode failed: {err}"))?;
+
+        let mut jpeg = Vec::with_capacity(96 * 1024);
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality);
+        enc.encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
+            .map_err(|err| format!("program jpeg encode failed: {err}"))?;
         Ok(jpeg)
     }
 }
@@ -1061,8 +1234,9 @@ mod tests {
 
     use super::{
         AudioLinkSource, BRIDGE_FRESH_FOR, BridgeFrame, MAX_SCENE_LAYERS, MONITOR_ACTIVE_WINDOW,
-        PROGRAM_JPEG_QUALITY, PROGRAM_SIZE, ProgramBridgeMailboxes, ProgramJpegOutput,
-        ProgramLayerInput, ProgramTextureOutput, ProgramWorker, parse_bridge_payload,
+        NativeMediaSource, PROGRAM_JPEG_QUALITY, PROGRAM_SIZE, ProgramBridgeMailboxes,
+        ProgramJpegOutput, ProgramLayerInput, ProgramTextureOutput, ProgramWorker,
+        parse_bridge_payload,
     };
     use crate::render::BpmOverrideState;
 
@@ -1175,6 +1349,7 @@ mod tests {
         let layers = vec![ProgramLayerInput {
             id: "cam-1".into(),
             scene_id: None,
+            native_media: NativeMediaSource::None,
             spec: MixLayerSpec::default(),
             audio_source: None,
         }];
@@ -1258,6 +1433,7 @@ mod tests {
             .map(|i| ProgramLayerInput {
                 id: format!("scene-{i}"),
                 scene_id: Some("gm-kerr-hologram-orrery".into()),
+                native_media: NativeMediaSource::None,
                 spec: MixLayerSpec {
                     opacity: 1.0,
                     ..MixLayerSpec::default()
@@ -1300,6 +1476,7 @@ mod tests {
         let layers = vec![ProgramLayerInput {
             id: "green-layer".into(),
             scene_id: None,
+            native_media: NativeMediaSource::None,
             spec: MixLayerSpec::default(),
             audio_source: None,
         }];

@@ -591,7 +591,7 @@ What changes in the design:
 | 4c-1 | Engine: cached GPU program compositor (texture layers, transform, crop, mirror, opacity, blends / keys, colour grade), tested against golden Canvas2D frames. | Done — see below |
 | 4c-2 | Shell: program thread and clock; Mix sends its layer spec; library scene layers render in Rust; other kinds bridge as webview layer frames; the native output draws the program texture. | Done — see below |
 | 4c-3 | Recorder and stream take the Rust program; the Mix program monitor shows it. | Done — see below |
-| 4c-4 | Native media: video files and YouTube via ffmpeg rawvideo, images, text (cosmic-text). | Open |
+| 4c-4 | Native media: video files and YouTube via ffmpeg rawvideo, images, text (cosmic-text). | Done — see below |
 | 4c-5 | Native live inputs: webcam (nokhwa), screen (ScreenCaptureKit); original scenes replace the five procedural stand-ins. | Open |
 | later | Zero-copy IOSurface import (exemption crate and ADR), HAP GPU upload, linear 16-bit compositing, stylize filters. | Open |
 
@@ -733,6 +733,46 @@ What changes in the design:
   frontend suite.
 - **Unverified:** live end-to-end minimised-window recording/Twitch stream soak
   in the packaged macOS desktop app; Vulkan / DX12 paths.
+
+### 4c-4 result
+
+- **License hygiene:** replaced `jpeg-encoder` (`(MIT OR Apache-2.0) AND IJG`,
+  rejected by `cargo deny check licenses`) with `image::codecs::jpeg::JpegEncoder`
+  from `image 0.25` (`MIT OR Apache-2.0`, already in `Cargo.lock`).
+  `cargo deny check licenses` now passes (`licenses ok`) with `image` and
+  `cosmic-text 0.14`.
+- **Native Rust media module (`app/shell/src/native_media.rs`):**
+  - **Text (`TextRenderer` via `cosmic-text`):** lazily initializes `FontSystem`
+    and `SwashCache`, rasterizes centered bold sans-serif text with a drop shadow
+    in the requested RGB color onto straight-alpha RGBA8, and re-rasterizes only
+    when content or color changes.
+  - **Static images (`decode_image_file` via `image`):** decodes PNG, JPEG,
+    WebP, and GIF once on load into straight-alpha RGBA8 (downscaling above
+    `1920x1080`).
+  - **Local video & YouTube (`FfmpegVideoDecoder`):** spawns `ffmpeg` with
+    `format=rgba,scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2:color=black@0,fps=30`
+    (`-stream_loop -1` for local files; `-reconnect` + strict `https://` /
+    `http://127.0.0.1:` allowlist for YouTube streams) reading exact RGBA8 frames
+    on a background thread into a latest-frame mailbox and killing/reaping `ffmpeg`
+    on drop.
+- **Program thread & Mix wiring (`app/shell/src/program_thread.rs`,
+  `app/shell/src/commands/mix.rs`, `src/lib/ipc/mix.ts`, `src/lib/views/Mix.svelte`):**
+  - Extended `MixProgramLayerDto` / `ProgramLayerInput` with `text_content`,
+    `text_color`, `media_path`, and `media_url`.
+  - Added raw-binary `stage_mix_media_file` IPC so files chosen in `<input type="file">`
+    stage to a local path for native Rust `image` / `ffmpeg` decoding without
+    changing the UI.
+  - `set_mix_program_spec` returns all natively handled layer IDs (`.chroma`
+    scenes, text, images, and ffmpeg video/YouTube when `ffmpeg` is available),
+    so `Mix.svelte` skips webview bridge pushes for all of them.
+- **Verified locally (Metal):** `cargo test -p chromaticity-app --lib` (including
+  4 new `native_media::tests`: `cosmic-text` pixel rendering, RGBA PNG alpha
+  decoding, stream URL allowlist validation, and live `ffmpeg` MP4-to-RGBA
+  decoding), `cargo deny check licenses`, `cargo hakari verify`, `clippy -D warnings`,
+  `evidence-tag-lint`, `syn-prefix-lint`, and the full frontend suite.
+- **Unverified:** live end-to-end YouTube stream playback in the packaged macOS
+  desktop app; Vulkan / DX12 paths. Webcam, ScreenCaptureKit, and procedural
+  shader stand-ins remain for 4c-5.
 
 Deferred, recorded here: simultaneous mic + system capture (one source
 today); a separate Media bus (the macOS tap already captures the app's
