@@ -52,17 +52,23 @@ void main() {
     float halo = exp(-abs(r - (horizon + 0.14)) * 12.0) * (0.7 + 0.3 * sin(ang * 4.0 + t * 2.5));
     float photonRing = exp(-abs(r - (horizon + 0.03)) * 42.0) * (1.3 + beat * 1.2);
 
-    // Doppler beaming (left side brighter/bluer)
-    float doppler = clamp(0.65 - 0.35 * (p.x / max(r, 0.15)), 0.25, 1.35);
-    vec3 warm = vec3(1.0, 0.52, 0.14);
-    vec3 cool = vec3(0.25, 0.78, 1.0);
-    vec3 plasma = mix(warm, cool, clamp(temp + (1.0 - doppler) * 0.25, 0.0, 1.0));
+    // Doppler beaming (left side brighter/hotter, right side deeper amber-crimson)
+    float doppler = clamp(0.75 - 0.35 * (p.x / max(r, 0.15)), 0.3, 1.45);
+    vec3 amber = vec3(1.0, 0.42, 0.08);
+    vec3 gold = vec3(1.0, 0.78, 0.32);
+    vec3 magenta = vec3(0.82, 0.22, 0.95);
+    vec3 plasma = mix(mix(amber, gold, clamp(doppler - 0.4, 0.0, 1.0)), magenta, temp * 0.45);
 
-    // Warped background stars
-    vec2 starCell = floor((wp + vec2(t * 0.01, 0.0)) * 48.0);
-    float star = step(0.992, hash21(starCell)) * smoothstep(horizon, horizon + 0.25, r);
+    // Pinpoint circular warped background stars
+    vec2 starUv = (wp + vec2(t * 0.008, 0.0)) * 34.0;
+    vec2 starCell = floor(starUv);
+    vec2 starLocal = fract(starUv) - 0.5;
+    float starHash = hash21(starCell);
+    float starMask = step(0.955, starHash);
+    vec2 starPos = (vec2(hash21(starCell + 13.7), hash21(starCell + 29.3)) - 0.5) * 0.65;
+    float starDot = exp(-length(starLocal - starPos) * 18.0) * starMask * smoothstep(horizon, horizon + 0.35, r);
 
-    vec3 col = vec3(0.008, 0.01, 0.022) + vec3(0.8, 0.88, 1.0) * star * 0.7;
+    vec3 col = vec3(0.006, 0.008, 0.02) + vec3(0.85, 0.92, 1.0) * starDot * 1.1;
     col += plasma * diskMask * (0.45 + 0.55 * swirl * swirl2) * doppler * (1.2 + bass * 1.1);
     col += mix(plasma, vec3(1.0, 0.92, 0.82), 0.35) * halo * (0.9 + bass * 0.8);
     col += vec3(1.0, 0.96, 0.9) * photonRing;

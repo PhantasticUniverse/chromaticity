@@ -2347,6 +2347,65 @@ void main() {
     }
 
     #[test]
+    #[ignore = "generates docs/reference/scenes/images/*.png and public/scene-thumbs/*.jpg on Metal"]
+    fn render_all_bundled_scene_catalog_images() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let bundled_root = repo_root.join("resources/scenes");
+        let docs_img_dir = repo_root.join("docs/reference/scenes/images");
+        let thumbs_dir = repo_root.join("public/scene-thumbs");
+        std::fs::create_dir_all(&docs_img_dir).expect("create docs/reference/scenes/images");
+        std::fs::create_dir_all(&thumbs_dir).expect("create public/scene-thumbs");
+
+        let mut engine = GpuPreviewEngine::new();
+        let audio = AudioUniformSnapshot {
+            bpm: 124.0,
+            rms: 0.48,
+            peak: 0.76,
+            fft_bands: [0.68, 0.56, 0.44, 0.38, 0.34, 0.28, 0.22, 0.18],
+            ..AudioUniformSnapshot::default()
+        };
+
+        let (w, h) = (640u32, 360u32);
+        for sub in ["library", "welcome", "examples"] {
+            let dir = bundled_root.join(sub);
+            let mut entries: Vec<_> = std::fs::read_dir(&dir)
+                .expect("read bundled subdir")
+                .map(|e| e.expect("dir entry").path())
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("chroma"))
+                .collect();
+            entries.sort();
+
+            for scene_dir in entries {
+                let id = scene_dir
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .expect("scene stem")
+                    .to_string();
+                engine.set_scene(id.clone(), &scene_dir);
+                let rgba = engine
+                    .render_frame(w, h, 2.4, 144, &audio, [0.5; 16])
+                    .unwrap_or_else(|e| panic!("render {id} failed: {e}"));
+                let img = image::RgbaImage::from_raw(w, h, rgba).expect("rgba image");
+                let png_path = docs_img_dir.join(format!("{id}.png"));
+                img.save(&png_path).expect("save scene catalog png");
+                if sub == "library" {
+                    let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
+                    let jpg_path = thumbs_dir.join(format!("{id}.jpg"));
+                    let mut out = Vec::new();
+                    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 86);
+                    enc.encode(rgb.as_raw(), w, h, image::ExtendedColorType::Rgb8)
+                        .expect("encode scene thumb jpg");
+                    std::fs::write(&jpg_path, out).expect("write scene thumb jpg");
+                }
+                eprintln!(
+                    "[scene-catalog] rendered {sub}/{id} -> {}",
+                    png_path.display()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn ssf_helper_prelude_and_audio_envelope_uniforms_render_on_gpu() {
         let mut engine = GpuPreviewEngine::new();
         let shader = r#"
