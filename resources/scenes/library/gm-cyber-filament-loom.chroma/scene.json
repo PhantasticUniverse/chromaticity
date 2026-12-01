@@ -1,0 +1,52 @@
+{
+  "SCHEMA_VERSION": 1,
+  "TITLE": "Cyber Filament Loom",
+  "CREDIT": "Chromaticity Original Library",
+  "DESCRIPTION": "Interwoven neon plasma filaments and harmonic laser threads pulsing across a deep perspective synth grid with FFT band coupling.",
+  "TAGS": ["filaments", "cyber", "neon", "synthwave", "audio-reactive"],
+  "CATEGORIES": ["MY-SCENES", "CYBER", "ABSTRACT", "AUDIO-REACTIVE"],
+  "CONTROLS": [
+    {
+      "NAME": "speed",
+      "TYPE": "slider smooth",
+      "PARAMS": 0.05,
+      "DEFAULT": 0.45,
+      "MIN": -1.0,
+      "MAX": 1.0,
+      "UI_GROUP": "Motion",
+      "DESCRIPTION": "Weave phase velocity along the filament loom."
+    },
+    {
+      "NAME": "weaveDensity",
+      "TYPE": "knob smooth",
+      "PARAMS": 0.05,
+      "DEFAULT": 0.6,
+      "MIN": 0.0,
+      "MAX": 1.0,
+      "UI_GROUP": "Geometry",
+      "DESCRIPTION": "Harmonic frequency of interwoven plasma strands."
+    },
+    {
+      "NAME": "hueShift",
+      "TYPE": "knob smooth",
+      "PARAMS": 0.05,
+      "DEFAULT": 0.35,
+      "MIN": 0.0,
+      "MAX": 1.0,
+      "UI_GROUP": "Optics",
+      "DESCRIPTION": "Rotates the cyber cyan/magenta/amber filament spectrum."
+    },
+    {
+      "NAME": "intensity",
+      "TYPE": "slider smooth",
+      "PARAMS": 0.05,
+      "DEFAULT": 0.8,
+      "MIN": 0.0,
+      "MAX": 1.0,
+      "UI_GROUP": "Optics",
+      "DESCRIPTION": "Master filament glow and bloom exposure."
+    }
+  ],
+  "PASSES": [],
+  "PRESETS": []
+}

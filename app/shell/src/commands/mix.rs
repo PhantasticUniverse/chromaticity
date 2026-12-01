@@ -1358,6 +1358,12 @@ pub struct MixProgramLayerDto {
     pub media_path: Option<String>,
     #[serde(default)]
     pub media_url: Option<String>,
+    #[serde(default)]
+    pub webcam_active: bool,
+    #[serde(default)]
+    pub webcam_index: Option<u32>,
+    #[serde(default)]
+    pub screen_active: bool,
 }
 
 fn dto_to_program_layer_input(
@@ -1480,6 +1486,12 @@ fn dto_to_program_layer_input(
             },
             None => crate::program_thread::NativeMediaSource::None,
         },
+        "webcam" if dto.webcam_active => crate::program_thread::NativeMediaSource::Webcam {
+            device_index: dto.webcam_index.unwrap_or(0),
+        },
+        "screen" if dto.screen_active => crate::program_thread::NativeMediaSource::Video {
+            source: crate::native_media::VideoSource::Screen { display_index: 0 },
+        },
         _ => crate::program_thread::NativeMediaSource::None,
     };
 
@@ -1547,6 +1559,14 @@ pub fn set_mix_program_spec(
         let is_native_media = match &input.native_media {
             crate::program_thread::NativeMediaSource::Text { .. } => true,
             crate::program_thread::NativeMediaSource::Image { path } => path.is_file(),
+            crate::program_thread::NativeMediaSource::Video {
+                source: crate::native_media::VideoSource::Screen { .. },
+            }
+            | crate::program_thread::NativeMediaSource::Webcam { .. } => {
+                // Keep webview bridge fallback available in case macOS TCC has not
+                // yet granted camera/screen permission to the native shell process.
+                false
+            }
             crate::program_thread::NativeMediaSource::Video { .. } => ffmpeg_available,
             crate::program_thread::NativeMediaSource::None => false,
         };

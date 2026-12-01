@@ -188,6 +188,8 @@ pub enum VideoSource {
     LocalFile(PathBuf),
     /// Resolved HTTP(S) stream URL (e.g. YouTube local proxy or HLS manifest).
     StreamUrl(String),
+    /// Native macOS display capture via `ffmpeg` `avfoundation` (milestone 4c-5).
+    Screen { display_index: u32 },
 }
 
 /// Validate that a stream URL is safe to hand to `ffmpeg` (local YouTube proxy
@@ -234,17 +236,18 @@ impl FfmpegVideoDecoder {
         );
 
         let mut cmd = Command::new(&ffmpeg);
-        cmd.arg("-loglevel").arg("error").arg("-re");
+        cmd.arg("-loglevel").arg("error");
         match &source {
             VideoSource::LocalFile(path) => {
                 if !path.is_file() {
                     return Err(format!("video file does not exist: {}", path.display()));
                 }
-                cmd.args(["-stream_loop", "-1", "-i"]).arg(path);
+                cmd.args(["-re", "-stream_loop", "-1", "-i"]).arg(path);
             }
             VideoSource::StreamUrl(url) => {
                 validate_stream_url(url)?;
                 cmd.args([
+                    "-re",
                     "-reconnect",
                     "1",
                     "-reconnect_streamed",
@@ -254,6 +257,29 @@ impl FfmpegVideoDecoder {
                     "-i",
                     url,
                 ]);
+            }
+            VideoSource::Screen { display_index } => {
+                #[cfg(target_os = "macos")]
+                {
+                    let input = format!("Capture screen {display_index}:none");
+                    cmd.args([
+                        "-f",
+                        "avfoundation",
+                        "-framerate",
+                        &fps.to_string(),
+                        "-capture_cursor",
+                        "0",
+                        "-i",
+                        &input,
+                    ]);
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = display_index;
+                    return Err(
+                        "native screen capture via avfoundation is only supported on macOS".into(),
+                    );
+                }
             }
         }
         cmd.args([
@@ -363,6 +389,128 @@ fn read_rawvideo_loop(
             Err(p) => p.into_inner(),
         };
         *guard = Some((seq, Arc::new(buf)));
+    }
+}
+
+/// Sequence number, pixel dimensions, and RGBA8 bytes of one webcam frame.
+type DecodedWebcamFrame = (u64, (u32, u32), Arc<Vec<u8>>);
+
+/// Background native webcam capture powered by `nokhwa` (`input-native`:
+/// CoreMediaIO/AVFoundation on macOS, Media Foundation on Windows, V4L2 on
+/// Linux; milestone 4c-5).
+pub struct NativeWebcamCapture {
+    device_index: u32,
+    latest: Arc<Mutex<Option<DecodedWebcamFrame>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl NativeWebcamCapture {
+    /// Open camera `device_index` on a dedicated capture thread and publish
+    /// decoded RGBA8 frames into a latest-frame mailbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no camera is available, OS camera permission is
+    /// denied, or stream open fails (allowing the program thread to fall back
+    /// to the webview bridge mailbox).
+    pub fn start(device_index: u32) -> Result<Self, String> {
+        let latest = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+
+        let thread = {
+            let latest = Arc::clone(&latest);
+            let stop = Arc::clone(&stop);
+            std::thread::Builder::new()
+                .name("chromaticity-nokhwa-webcam".into())
+                .spawn(move || {
+                    use nokhwa::pixel_format::RgbAFormat;
+                    use nokhwa::utils::{CameraIndex, RequestedFormat, RequestedFormatType};
+
+                    let requested = RequestedFormat::new::<RgbAFormat>(
+                        RequestedFormatType::AbsoluteHighestFrameRate,
+                    );
+                    let mut camera =
+                        match nokhwa::Camera::new(CameraIndex::Index(device_index), requested) {
+                            Ok(cam) => cam,
+                            Err(err) => {
+                                let _ = init_tx
+                                    .send(Err(format!("nokhwa open camera {device_index}: {err}")));
+                                return;
+                            }
+                        };
+                    if let Err(err) = camera.open_stream() {
+                        let _ =
+                            init_tx.send(Err(format!("nokhwa start stream {device_index}: {err}")));
+                        return;
+                    }
+                    let _ = init_tx.send(Ok(()));
+
+                    let mut seq = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        let Ok(frame) = camera.frame() else {
+                            std::thread::sleep(std::time::Duration::from_millis(16));
+                            continue;
+                        };
+                        if let Ok(img) = frame.decode_image::<RgbAFormat>() {
+                            let dims = img.dimensions();
+                            let bytes = Arc::new(img.into_raw());
+                            seq = seq.saturating_add(1);
+                            let mut guard = match latest.lock() {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                            *guard = Some((seq, dims, bytes));
+                        }
+                    }
+                    let _ = camera.stop_stream();
+                })
+                .map_err(|err| format!("spawn nokhwa webcam thread: {err}"))?
+        };
+
+        match init_rx.recv_timeout(std::time::Duration::from_secs(3)) {
+            Ok(Ok(())) => Ok(Self {
+                device_index,
+                latest,
+                stop,
+                thread: Some(thread),
+            }),
+            Ok(Err(err)) => Err(err),
+            Err(_) => {
+                stop.store(true, Ordering::Relaxed);
+                Err("nokhwa camera initialization timed out".into())
+            }
+        }
+    }
+
+    /// Camera device index opened by this capture handle.
+    #[must_use]
+    pub fn device_index(&self) -> u32 {
+        self.device_index
+    }
+
+    /// Clone the newest decoded `(seq, (w, h), Arc<Vec<u8>>)` RGBA8 frame, if any.
+    #[must_use]
+    pub fn latest(&self) -> Option<DecodedWebcamFrame> {
+        let guard = match self.latest.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard
+            .as_ref()
+            .map(|(seq, size, bytes)| (*seq, *size, Arc::clone(bytes)))
+    }
+}
+
+impl Drop for NativeWebcamCapture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            std::thread::spawn(move || {
+                let _ = thread.join();
+            });
+        }
     }
 }
 

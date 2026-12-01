@@ -1,0 +1,52 @@
+{
+  "SCHEMA_VERSION": 1,
+  "TITLE": "Dichroic Monolith",
+  "CREDIT": "Chromaticity Original Library",
+  "DESCRIPTION": "Floating beveled dichroic crystal monolith suspended inside an iridescent holographic prism tunnel with bass-driven facet refraction and chromatic rim glow.",
+  "TAGS": ["hologram", "monolith", "dichroic", "tunnel", "3d", "audio-reactive"],
+  "CATEGORIES": ["MY-SCENES", "HOLOGRAM", "3D", "AUDIO-REACTIVE"],
+  "CONTROLS": [
+    {
+      "NAME": "speed",
+      "TYPE": "slider smooth",
+      "PARAMS": 0.05,
+      "DEFAULT": 0.4,
+      "MIN": -1.0,
+      "MAX": 1.0,
+      "UI_GROUP": "Motion",
+      "DESCRIPTION": "Tunnel drift and monolith precession velocity."
+    },
+    {
+      "NAME": "audioDrive",
+      "TYPE": "slider smooth",
+      "PARAMS": 0.06,
+      "DEFAULT": 0.7,
+      "MIN": 0.0,
+      "MAX": 1.0,
+      "UI_GROUP": "Motion",
+      "DESCRIPTION": "Audio reactivity coupling into monolith pulse and prism iridescence."
+    },
+    {
+      "NAME": "dispersion",
+      "TYPE": "knob smooth",
+      "PARAMS": 0.05,
+      "DEFAULT": 0.65,
+      "MIN": 0.0,
+      "MAX": 1.0,
+      "UI_GROUP": "Optics",
+      "DESCRIPTION": "Thin-film dichroic interference shift across crystal facets."
+    },
+    {
+      "NAME": "intensity",
+      "TYPE": "slider smooth",
+      "PARAMS": 0.05,
+      "DEFAULT": 0.75,
+      "MIN": 0.0,
+      "MAX": 1.0,
+      "UI_GROUP": "Optics",
+      "DESCRIPTION": "Overall exposure and luminous edge glow."
+    }
+  ],
+  "PASSES": [],
+  "PRESETS": []
+}

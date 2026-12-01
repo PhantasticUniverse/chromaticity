@@ -137,10 +137,12 @@ pub enum NativeMediaSource {
     Text { content: String, color_rgb: [u8; 3] },
     /// Static local image file (PNG/JPEG/WebP/GIF) decoded once in Rust.
     Image { path: PathBuf },
-    /// Local video file or resolved YouTube stream decoded via `ffmpeg` rawvideo.
+    /// Local video file or resolved YouTube stream or macOS screen capture via `ffmpeg`.
     Video {
         source: crate::native_media::VideoSource,
     },
+    /// Live webcam capture via `nokhwa` (`input-native`; milestone 4c-5).
+    Webcam { device_index: u32 },
 }
 
 /// One layer in the active Mix program stack (bottom-to-top draw order).
@@ -543,11 +545,20 @@ struct CachedImageLayer {
     texture: wgpu::Texture,
 }
 
-/// Active `ffmpeg` rawvideo decoder + GPU texture for a local video or YouTube layer.
+/// Active `ffmpeg` rawvideo decoder + GPU texture for a local video, YouTube, or screen layer.
 struct CachedVideoLayer {
     decoder: crate::native_media::FfmpegVideoDecoder,
     last_seq: u64,
     texture: wgpu::Texture,
+}
+
+/// Active `nokhwa` native webcam capture + GPU texture (milestone 4c-5).
+struct CachedWebcamLayer {
+    capture: Option<crate::native_media::NativeWebcamCapture>,
+    device_index: u32,
+    last_seq: u64,
+    size: (u32, u32),
+    texture: Option<wgpu::Texture>,
 }
 
 /// Reusable state owned exclusively by the program compositor thread (also
@@ -565,6 +576,7 @@ struct ProgramWorker {
     text_layers: HashMap<String, CachedTextLayer>,
     image_layers: HashMap<String, CachedImageLayer>,
     video_layers: HashMap<String, CachedVideoLayer>,
+    webcam_layers: HashMap<String, CachedWebcamLayer>,
     bridge_textures: HashMap<String, CachedBridgeTexture>,
     envelopes: SynAudioEnvelopeBank,
     last_elapsed_secs: f32,
@@ -617,6 +629,7 @@ impl ProgramWorker {
             text_layers: HashMap::new(),
             image_layers: HashMap::new(),
             video_layers: HashMap::new(),
+            webcam_layers: HashMap::new(),
             bridge_textures: HashMap::new(),
             envelopes: SynAudioEnvelopeBank::new(),
             last_elapsed_secs: 0.0,
@@ -654,16 +667,19 @@ impl ProgramWorker {
             .retain(|id, _| layers.iter().any(|l| l.id == *id));
         self.video_layers
             .retain(|id, _| layers.iter().any(|l| l.id == *id));
+        self.webcam_layers
+            .retain(|id, _| layers.iter().any(|l| l.id == *id));
         self.bridge_textures
             .retain(|id, _| layers.iter().any(|l| l.id == *id));
 
         // 1. Render up to MAX_SCENE_LAYERS native `.chroma` scene layers,
-        //    native text/image/ffmpeg-video layers, and bridge textures.
+        //    native text/image/ffmpeg-video/nokhwa-webcam layers, and bridge textures.
         enum ResolvedSource {
             Scene(String),
             Text(String),
             Image(String),
             Video(String),
+            Webcam(String),
             Bridge(String),
         }
         let mut active_scene_count = 0usize;
@@ -870,6 +886,52 @@ impl ProgramWorker {
                         }
                     }
                 }
+                NativeMediaSource::Webcam { device_index } => {
+                    let needs_open = self
+                        .webcam_layers
+                        .get(&layer.id)
+                        .is_none_or(|c| c.device_index != *device_index);
+                    if needs_open {
+                        self.webcam_layers.remove(&layer.id);
+                        let capture =
+                            crate::native_media::NativeWebcamCapture::start(*device_index).ok();
+                        self.webcam_layers.insert(
+                            layer.id.clone(),
+                            CachedWebcamLayer {
+                                capture,
+                                device_index: *device_index,
+                                last_seq: 0,
+                                size: (0, 0),
+                                texture: None,
+                            },
+                        );
+                    }
+                    if let Some(cached) = self.webcam_layers.get_mut(&layer.id) {
+                        if let Some((seq, size, rgba)) =
+                            cached.capture.as_ref().and_then(|c| c.latest())
+                        {
+                            if seq != cached.last_seq {
+                                if cached.texture.is_none() || cached.size != size {
+                                    cached.texture = Some(create_layer_texture(
+                                        self.renderer.device(),
+                                        size,
+                                        "chromaticity-shell mix webcam layer",
+                                    ));
+                                    cached.size = size;
+                                }
+                                if let Some(tex) = cached.texture.as_ref() {
+                                    upload_rgba(&self.renderer, tex, size, &rgba);
+                                }
+                                cached.last_seq = seq;
+                            }
+                        }
+                        if cached.texture.is_some() && cached.last_seq > 0 {
+                            params.opaque = true;
+                            resolved.push((ResolvedSource::Webcam(layer.id.clone()), params));
+                            continue;
+                        }
+                    }
+                }
                 NativeMediaSource::None => {}
             }
 
@@ -927,6 +989,9 @@ impl ProgramWorker {
                 ResolvedSource::Text(id) => self.text_layers.get(id).map(|c| &c.texture),
                 ResolvedSource::Image(id) => self.image_layers.get(id).map(|c| &c.texture),
                 ResolvedSource::Video(id) => self.video_layers.get(id).map(|c| &c.texture),
+                ResolvedSource::Webcam(id) => {
+                    self.webcam_layers.get(id).and_then(|c| c.texture.as_ref())
+                }
                 ResolvedSource::Bridge(id) => self.bridge_textures.get(id).map(|c| &c.texture),
             };
             if let Some(source) = tex {

@@ -68,6 +68,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # cosmic-text (MIT OR Apache-2.0, pure Rust) rasterizes Mix text overlay layers
 # natively in Rust without depending on the webview (milestone 4c-4).
 cosmic-text = "0.14"
+# nokhwa (Apache-2.0, already in Cargo.lock via camera-adapter) captures live
+# webcam frames natively on a background thread for Mix (milestone 4c-5).
+nokhwa = { version = "0.10", default-features = false, features = ["input-native"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 chromaticity-syphon-adapter = { version = "0.0.0", path = "../../integrations/syphon-adapter" }

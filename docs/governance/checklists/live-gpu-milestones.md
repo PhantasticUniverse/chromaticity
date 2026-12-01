@@ -592,7 +592,7 @@ What changes in the design:
 | 4c-2 | Shell: program thread and clock; Mix sends its layer spec; library scene layers render in Rust; other kinds bridge as webview layer frames; the native output draws the program texture. | Done — see below |
 | 4c-3 | Recorder and stream take the Rust program; the Mix program monitor shows it. | Done — see below |
 | 4c-4 | Native media: video files and YouTube via ffmpeg rawvideo, images, text (cosmic-text). | Done — see below |
-| 4c-5 | Native live inputs: webcam (nokhwa), screen (ScreenCaptureKit); original scenes replace the five procedural stand-ins. | Open |
+| 4c-5 | Native live inputs: webcam (nokhwa), screen (macOS avfoundation capture with webview fallback); original scenes replace the five procedural stand-ins. | Done — see below |
 | later | Zero-copy IOSurface import (exemption crate and ADR), HAP GPU upload, linear 16-bit compositing, stylize filters. | Open |
 
 ### 4c-1 result
@@ -771,8 +771,39 @@ What changes in the design:
   decoding), `cargo deny check licenses`, `cargo hakari verify`, `clippy -D warnings`,
   `evidence-tag-lint`, `syn-prefix-lint`, and the full frontend suite.
 - **Unverified:** live end-to-end YouTube stream playback in the packaged macOS
-  desktop app; Vulkan / DX12 paths. Webcam, ScreenCaptureKit, and procedural
-  shader stand-ins remain for 4c-5.
+  desktop app; Vulkan / DX12 paths.
+
+### 4c-5 result
+
+- **Original `.chroma` scenes replacing all five procedural stand-ins
+  (`resources/scenes/library/`):** authored five new audio-reactive GLSL 4.50
+  `.chroma` packages — `holo-dichroic-monolith.chroma`,
+  `psy-alien-ferrofluid-crown.chroma`, `showdown-black-hole.chroma`,
+  `gm-cyber-filament-loom.chroma`, and `gm-voronoi-crystal-bloom.chroma` — so
+  every entry in `MIX_SHADER_SCENES` resolves to a real GPU shader in Rust.
+  Updated `all_31_bundled_scenes_compile_and_render_on_gpu` to verify all 31
+  bundled `.chroma` scenes compile and render on Metal.
+- **Native webcam capture (`app/shell/src/native_media.rs`, `nokhwa`):** added
+  `NativeWebcamCapture` using `nokhwa = "0.10"` (`input-native`, `Apache-2.0`,
+  already in `Cargo.lock`) on a dedicated capture thread publishing decoded
+  RGBA8 frames into a latest-frame mailbox, wired as
+  `NativeMediaSource::Webcam` in `ProgramWorker` with graceful fallback to the
+  webview bridge mailbox if OS camera permission is denied or no camera is
+  attached.
+- **Native screen capture (`app/shell/src/native_media.rs`,
+  `VideoSource::Screen`):** added macOS `ffmpeg` `avfoundation` display capture
+  (`Capture screen N:none` → aspect-preserved transparent-letterboxed `1280x720`
+  RGBA8 rawvideo at 30 fps) with graceful fallback to the webview bridge mailbox
+  when TCC screen-recording permission is not granted or on non-macOS hosts.
+  (Direct ScreenCaptureKit IOSurface import remains in the `later` slice per the
+  exemption-crate / ADR policy.)
+- **Verified locally (Metal):** `all_31_bundled_scenes_compile_and_render_on_gpu`
+  (31/31 bundled scenes pass on Metal), `cargo test -p chromaticity-app --lib`,
+  `cargo test -p chromaticity-render`, `cargo clippy --workspace --all-targets -- -D warnings`,
+  `evidence-tag-lint`, `syn-prefix-lint`, `cargo hakari verify`,
+  `cargo deny check licenses` (`licenses ok`), and the full frontend suite.
+- **Unverified:** physical webcam hardware capture and macOS TCC screen-capture
+  permission flow inside a packaged `.app` bundle; Vulkan / DX12 paths.
 
 Deferred, recorded here: simultaneous mic + system capture (one source
 today); a separate Media bus (the macOS tap already captures the app's

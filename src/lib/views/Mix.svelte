@@ -380,6 +380,9 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         text_color: layer.kind === 'text' ? (layer.textColor ?? '#ffffff') : null,
         media_path: layer.kind === 'media' ? stagedLocalMediaPath : null,
         media_url: layer.kind === 'youtube' ? (youtubeNativeStream?.stream_url ?? null) : null,
+        webcam_active: layer.kind === 'webcam' && webcamStream !== null,
+        webcam_index: 0,
+        screen_active: layer.kind === 'screen' && screenStream !== null,
       });
     }
     return out;

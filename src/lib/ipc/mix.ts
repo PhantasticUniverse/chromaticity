@@ -156,6 +156,9 @@ export interface MixProgramLayerDto {
   readonly text_color?: string | null;
   readonly media_path?: string | null;
   readonly media_url?: string | null;
+  readonly webcam_active?: boolean;
+  readonly webcam_index?: number | null;
+  readonly screen_active?: boolean;
 }
 
 /**

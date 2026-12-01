@@ -1,0 +1,52 @@
+{
+  "SCHEMA_VERSION": 1,
+  "TITLE": "Voronoi Crystal Bloom",
+  "CREDIT": "Chromaticity Original Library",
+  "DESCRIPTION": "Faceted luminous Voronoi crystal cells with internal caustic ridges, pearlescent shading, and beat-synchronized crystalline bloom.",
+  "TAGS": ["voronoi", "crystal", "cells", "caustics", "audio-reactive"],
+  "CATEGORIES": ["MY-SCENES", "GEOMETRIC", "ORGANIC", "AUDIO-REACTIVE"],
+  "CONTROLS": [
+    {
+      "NAME": "speed",
+      "TYPE": "slider smooth",
+      "PARAMS": 0.05,
+      "DEFAULT": 0.4,
+      "MIN": -1.0,
+      "MAX": 1.0,
+      "UI_GROUP": "Motion",
+      "DESCRIPTION": "Drift rate of the Voronoi crystal nuclei."
+    },
+    {
+      "NAME": "cellScale",
+      "TYPE": "knob smooth",
+      "PARAMS": 0.05,
+      "DEFAULT": 0.5,
+      "MIN": 0.0,
+      "MAX": 1.0,
+      "UI_GROUP": "Geometry",
+      "DESCRIPTION": "Spatial density of the crystal lattice."
+    },
+    {
+      "NAME": "hueShift",
+      "TYPE": "knob smooth",
+      "PARAMS": 0.05,
+      "DEFAULT": 0.45,
+      "MIN": 0.0,
+      "MAX": 1.0,
+      "UI_GROUP": "Optics",
+      "DESCRIPTION": "Shifts the crystal caustic spectrum."
+    },
+    {
+      "NAME": "intensity",
+      "TYPE": "slider smooth",
+      "PARAMS": 0.05,
+      "DEFAULT": 0.78,
+      "MIN": 0.0,
+      "MAX": 1.0,
+      "UI_GROUP": "Optics",
+      "DESCRIPTION": "Overall crystal luminance and edge bloom."
+    }
+  ],
+  "PASSES": [],
+  "PRESETS": []
+}

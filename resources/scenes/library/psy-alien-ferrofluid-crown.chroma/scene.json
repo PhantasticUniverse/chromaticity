@@ -1,0 +1,52 @@
+{
+  "SCHEMA_VERSION": 1,
+  "TITLE": "Alien Ferrofluid Crown",
+  "CREDIT": "Chromaticity Original Library",
+  "DESCRIPTION": "Audio-reactive 3D magnetic ferrofluid crown with harmonic Rosensweig spikes, thin-film iridescence, and liquid chrome reflections.",
+  "TAGS": ["ferrofluid", "fluid", "metallic", "3d", "psychedelic", "audio-reactive"],
+  "CATEGORIES": ["MY-SCENES", "FLUID", "3D", "AUDIO-REACTIVE"],
+  "CONTROLS": [
+    {
+      "NAME": "speed",
+      "TYPE": "slider smooth",
+      "PARAMS": 0.05,
+      "DEFAULT": 0.45,
+      "MIN": -1.0,
+      "MAX": 1.0,
+      "UI_GROUP": "Motion",
+      "DESCRIPTION": "Magnetic field rotation and spike oscillation rate."
+    },
+    {
+      "NAME": "spikeGain",
+      "TYPE": "knob smooth",
+      "PARAMS": 0.05,
+      "DEFAULT": 0.65,
+      "MIN": 0.0,
+      "MAX": 1.0,
+      "UI_GROUP": "Geometry",
+      "DESCRIPTION": "Amplitude of harmonic ferrofluid spikes."
+    },
+    {
+      "NAME": "iridescence",
+      "TYPE": "knob smooth",
+      "PARAMS": 0.05,
+      "DEFAULT": 0.6,
+      "MIN": 0.0,
+      "MAX": 1.0,
+      "UI_GROUP": "Optics",
+      "DESCRIPTION": "Oil-slick thin-film sheen over the liquid chrome surface."
+    },
+    {
+      "NAME": "intensity",
+      "TYPE": "slider smooth",
+      "PARAMS": 0.05,
+      "DEFAULT": 0.78,
+      "MIN": 0.0,
+      "MAX": 1.0,
+      "UI_GROUP": "Optics",
+      "DESCRIPTION": "Master brightness and rim illumination."
+    }
+  ],
+  "PASSES": [],
+  "PRESETS": []
+}
