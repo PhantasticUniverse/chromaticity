@@ -146,7 +146,14 @@ pub fn start(app: &AppHandle, window: &WebviewWindow) -> Result<(), String> {
         let stop = Arc::clone(&stop);
         std::thread::Builder::new()
             .name("chromaticity-native-output".into())
-            .spawn(move || run(&app, presenter, &stop, &latest_size))
+            .spawn(move || {
+                crate::app_nap::with_app_nap_disabled(
+                    "Chromaticity native stage output",
+                    move || {
+                        run(&app, presenter, &stop, &latest_size);
+                    },
+                );
+            })
             .map_err(|e| format!("native output thread: {e}"))?
     };
     let handle = NativeOutputHandle {
@@ -192,8 +199,10 @@ fn run(
     let mut window_start = Instant::now();
     let mut skipped = 0u32;
     let mut scene_frames = 0u32;
-    // Last decoded Mix program frame: (seq, size, rgba).
+    // Last decoded Mix program frame (4b JPEG fallback): (seq, size, rgba).
     let mut program: Option<(u64, (u32, u32), Vec<u8>)> = None;
+    // Last zero-copy GPU program frame seq (4c-2 shell program thread).
+    let mut last_gpu_program_seq: Option<u64> = None;
     let mut program_frames = 0u32;
     // New Mix program frames decoded (how fast Mix is actually sending).
     let mut program_new = 0u32;
@@ -236,7 +245,19 @@ fn run(
             presenter.draw_solid(&frame, BLACK);
         } else if fx.strobe {
             presenter.draw_solid(&frame, WHITE);
+        } else if let Some((seq, tex)) = state.program_output.latest() {
+            // Mix is live on the shell GPU program thread (milestone 4c-2):
+            // present its composited texture zero-copy, without Meta controls.
+            program = None;
+            if last_gpu_program_seq != Some(seq) {
+                last_gpu_program_seq = Some(seq);
+                program_new += 1;
+            }
+            presenter.draw_scene(&frame, &tex, &MetaColorConfig::default());
+            program_frames += 1;
         } else if let Some((seq, jpeg)) = mix_program_frame(&state, Instant::now()) {
+            // Legacy 4b JPEG fallback when the shell program thread is inactive.
+            last_gpu_program_seq = None;
             // Mix is live: show its composited program (milestone 4b),
             // decoding only when a new frame has arrived. Like the canvas
             // output's mirror, the Meta controls are not applied to it.
@@ -269,6 +290,7 @@ fn run(
             }
         } else {
             program = None;
+            last_gpu_program_seq = None;
             let inputs = gather_frame_inputs(&state);
             let (rw, rh) = render_size(frame.size());
             let (media_seq, media_frame) = crate::commands::media::scene_media_snapshot(&state);

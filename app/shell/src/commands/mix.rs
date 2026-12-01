@@ -1274,6 +1274,256 @@ pub fn resolve_youtube_stream(video_id: String) -> Result<YouTubeStreamDto, Stri
     resolve_youtube_stream_impl(&video_id)
 }
 
+/// Serializable chroma-key filter parameters for [`MixProgramLayerDto`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MixChromaKeyDto {
+    pub key_color: String,
+    pub similarity: f32,
+    pub smoothness: f32,
+    pub spill: f32,
+}
+
+/// Serializable luma-key filter parameters for [`MixProgramLayerDto`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MixLumaKeyDto {
+    pub threshold: f32,
+    pub feather: f32,
+    pub invert: bool,
+}
+
+/// Serializable color-grade filter parameters for [`MixProgramLayerDto`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MixColorGradeDto {
+    pub brightness: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+    pub hue: f32,
+    pub gamma: f32,
+    pub invert: f32,
+    pub sepia: f32,
+    pub grayscale: f32,
+}
+
+/// Serializable audio-link filter parameters for [`MixProgramLayerDto`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MixAudioLinkDto {
+    pub target: String,
+    pub source: String,
+    pub amount: f32,
+}
+
+/// Full Mix layer specification sent from `Mix.svelte` to drive the shell's
+/// GPU program compositor thread (milestone 4c-2).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MixProgramLayerDto {
+    pub id: String,
+    pub kind: String,
+    #[serde(default)]
+    pub scene_id: Option<String>,
+    pub opacity: f32,
+    pub blend_mode: String,
+    #[serde(default)]
+    pub x: f32,
+    #[serde(default)]
+    pub y: f32,
+    #[serde(default = "default_layer_scale")]
+    pub scale_x: f32,
+    #[serde(default = "default_layer_scale")]
+    pub scale_y: f32,
+    #[serde(default)]
+    pub rotation_deg: f32,
+    #[serde(default)]
+    pub crop_top: f32,
+    #[serde(default)]
+    pub crop_right: f32,
+    #[serde(default)]
+    pub crop_bottom: f32,
+    #[serde(default)]
+    pub crop_left: f32,
+    #[serde(default)]
+    pub chroma_key: Option<MixChromaKeyDto>,
+    #[serde(default)]
+    pub luma_key: Option<MixLumaKeyDto>,
+    #[serde(default)]
+    pub color_grade: Option<MixColorGradeDto>,
+    #[serde(default)]
+    pub mirror: Option<String>,
+    #[serde(default)]
+    pub audio_link: Option<MixAudioLinkDto>,
+}
+
+fn dto_to_program_layer_input(
+    dto: &MixProgramLayerDto,
+) -> crate::program_thread::ProgramLayerInput {
+    use chromaticity_render::{
+        ChromaKey, LumaKey, MixAudioLink, MixAudioTarget, MixBlendMode, MixColorGrade,
+        MixLayerSpec, MixMirror,
+    };
+
+    let blend = MixBlendMode::from_name(&dto.blend_mode).unwrap_or(MixBlendMode::Normal);
+    let chroma_key = dto.chroma_key.as_ref().map(|ck| {
+        let rgb = parse_hex_rgb(&ck.key_color).unwrap_or(DEFAULT_CHROMA_KEY_RGB);
+        let to_u8 = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+        ChromaKey {
+            key_rgb: [to_u8(rgb[0]), to_u8(rgb[1]), to_u8(rgb[2])],
+            similarity: ck.similarity.clamp(0.0, 1.0),
+            smoothness: ck.smoothness.clamp(0.0, 1.0),
+            spill: ck.spill.clamp(0.0, 1.0),
+        }
+    });
+    let luma_key = dto.luma_key.as_ref().map(|lk| LumaKey {
+        threshold: lk.threshold.clamp(0.0, 1.0),
+        feather: lk.feather.clamp(0.0, 1.0),
+        invert: lk.invert,
+    });
+    let color_grade = dto.color_grade.as_ref().map(|cg| MixColorGrade {
+        brightness: cg.brightness,
+        contrast: cg.contrast,
+        saturation: cg.saturation,
+        hue: cg.hue,
+        gamma: cg.gamma,
+        invert: cg.invert,
+        sepia: cg.sepia,
+        grayscale: cg.grayscale,
+    });
+    let mirror = match dto.mirror.as_deref() {
+        Some("horizontal") => MixMirror::Horizontal,
+        Some("vertical") => MixMirror::Vertical,
+        Some("quad") => MixMirror::Quad,
+        _ => MixMirror::None,
+    };
+    let (audio_link, audio_source) = match dto.audio_link.as_ref() {
+        Some(al) => {
+            let target = match al.target.as_str() {
+                "opacity" => Some(MixAudioTarget::Opacity),
+                "scale" => Some(MixAudioTarget::Scale),
+                "hue" => Some(MixAudioTarget::Hue),
+                "glow" => Some(MixAudioTarget::Glow),
+                "blur" => Some(MixAudioTarget::Blur),
+                "rgb-split" => Some(MixAudioTarget::RgbSplit),
+                _ => None,
+            };
+            let source = crate::program_thread::AudioLinkSource::from_name(&al.source);
+            match (target, source) {
+                (Some(t), Some(s)) => (
+                    Some(MixAudioLink {
+                        target: t,
+                        amount: al.amount,
+                    }),
+                    Some(s),
+                ),
+                _ => (None, None),
+            }
+        }
+        None => (None, None),
+    };
+    let scene_id = if dto.kind == "shader" {
+        dto.scene_id.clone()
+    } else {
+        None
+    };
+
+    crate::program_thread::ProgramLayerInput {
+        id: dto.id.clone(),
+        scene_id,
+        spec: MixLayerSpec {
+            offset_pct: [dto.x, dto.y],
+            scale: [dto.scale_x, dto.scale_y],
+            rotation_deg: dto.rotation_deg,
+            crop_pct: [dto.crop_top, dto.crop_right, dto.crop_bottom, dto.crop_left],
+            opacity: dto.opacity.clamp(0.0, 1.0),
+            blend,
+            chroma_key,
+            luma_key,
+            color_grade,
+            mirror,
+            audio_link,
+            opaque: false,
+        },
+        audio_source,
+    }
+}
+
+/// Synchronize the active Mix program layer stack (top-to-bottom order as stored
+/// in `videoMixerStore`) to the shell GPU program thread (milestone 4c-2).
+///
+/// Returns the IDs of layers that resolved to native `.chroma` scenes (up to
+/// [`crate::program_thread::MAX_SCENE_LAYERS`]) so the frontend can skip
+/// pushing webview bridge frames for them.
+///
+/// # Errors
+///
+/// Returns an error if the shared GPU renderer cannot initialize.
+#[tauri::command]
+pub fn set_mix_program_spec(
+    app: tauri::AppHandle,
+    layers: Vec<MixProgramLayerDto>,
+) -> Result<Vec<String>, String> {
+    use tauri::Manager;
+
+    let state = app.state::<AppState>();
+    // Mix stores layers top-to-bottom (index 0 = topmost); the compositor draws
+    // bottom-to-top.
+    let inputs: Vec<crate::program_thread::ProgramLayerInput> = layers
+        .iter()
+        .rev()
+        .map(dto_to_program_layer_input)
+        .collect();
+
+    let mut native_scene_ids = Vec::new();
+    for input in &inputs {
+        if native_scene_ids.len() >= crate::program_thread::MAX_SCENE_LAYERS {
+            break;
+        }
+        if let Some(scene_id) = input.scene_id.as_deref() {
+            if crate::commands::osc::resolve_scene_dir(&state, scene_id).is_some() {
+                native_scene_ids.push(input.id.clone());
+            }
+        }
+    }
+
+    crate::program_thread::set_spec(&app, inputs)?;
+    Ok(native_scene_ids)
+}
+
+/// Push one latest-frame bridge payload (JPEG or `"RGBA"`-prefixed RGBA8) for a
+/// non-native Mix layer (webcam, screen, YouTube, media, text, stand-in).
+///
+/// Expects raw binary body (`InvokeBody::Raw`) and an `x-layer-id` request
+/// header naming the target Mix layer ID.
+///
+/// # Errors
+///
+/// Returns an error on missing layer ID header, non-raw body, or invalid frame.
+#[tauri::command]
+pub fn push_mix_layer_frame(
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<u64, String> {
+    let layer_id = request
+        .headers()
+        .get("x-layer-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "push_mix_layer_frame requires a non-empty x-layer-id header".to_string())?
+        .to_string();
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("push_mix_layer_frame expects a raw binary body".into());
+    };
+    let frame = crate::program_thread::parse_bridge_payload(bytes)?;
+    Ok(state
+        .program_mailboxes
+        .push(layer_id, frame, Instant::now()))
+}
+
+/// Stop the shell Mix program thread and clear its output and mailboxes so
+/// native output returns immediately to the Perform scene.
+#[tauri::command]
+pub fn clear_mix_program(state: State<'_, AppState>) {
+    crate::program_thread::clear(&state);
+}
+
 #[cfg(test)]
 #[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod mix_ipc_tests {

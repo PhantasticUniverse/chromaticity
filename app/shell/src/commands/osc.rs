@@ -570,6 +570,15 @@ fn is_bare_scene_name(scene_id: &str) -> bool {
         && Path::new(id).components().count() == 1
 }
 
+pub(crate) fn resolve_scene_dir(app: &AppState, scene_id: &str) -> Option<PathBuf> {
+    if !is_bare_scene_name(scene_id) {
+        return None;
+    }
+    scene_candidates(app, scene_id)
+        .into_iter()
+        .find(|p| p.join("main.glsl").is_file())
+}
+
 fn load_scene_by_id_impl(app: &AppState, scene_id: &str) -> Result<LoadedScenePayload, String> {
     if !is_bare_scene_name(scene_id) {
         return Err(format!(

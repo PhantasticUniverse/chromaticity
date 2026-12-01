@@ -6,9 +6,14 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import { onDestroy, onMount } from 'svelte';
 
   import {
+    clearMixProgram,
     getGpuCostTelemetry,
+    packRgbaBridgeFrame,
+    pushMixLayerFrame,
     setAdaptiveScaleEnabled,
+    setMixProgramSpec,
     type GpuCostTelemetryDto,
+    type MixProgramLayerDto,
   } from '../ipc/mix';
   import { clearProgramFrame, getOutputWindowStatus, pushProgramFrame } from '../ipc/output';
   import { getRecorderStatus, pushRecorderJpegFrame, saveReplayBuffer } from '../ipc/recorder';
@@ -260,7 +265,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         });
     }
     const shouldPushRecorder = localRecordingActive || now - lastReplayRingPushAt >= 100;
-    const shouldPushProgram = nativeOutputLive;
+    const shouldPushProgram = nativeOutputLive && !nativeProgramActive;
     if (
       (shouldPushRecorder || shouldPushProgram) &&
       !recorderPushInFlight &&
@@ -297,6 +302,199 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   /** The stage output window is open and drawn natively, so it shows the
    *  program frames Mix sends; followed once a second. */
   let nativeOutputLive = $state(false);
+  /** True once `setMixProgramSpec` activates the 4c-2 shell GPU program thread. */
+  let nativeProgramActive = false;
+  /** Layer IDs rendered natively as `.chroma` scenes in Rust (skip bridge push). */
+  let nativeSceneLayerIds = new Set<string>();
+  let bridgeScratchCanvas: HTMLCanvasElement | null = null;
+  const bridgePushInFlight: Record<string, boolean> = {};
+  let lastSyncedProgramJson = '';
+
+  function serializeMixProgramLayers(sourceLayers: readonly MixLayer[]): MixProgramLayerDto[] {
+    const out: MixProgramLayerDto[] = [];
+    for (const layer of sourceLayers) {
+      if (!videoMixerStore.isLayerRendered(layer, sourceLayers)) continue;
+      const ck = findFilter<ChromaKeyFilter>(layer, 'chromaKey');
+      const lk = findFilter<LumaKeyFilter>(layer, 'lumaKey');
+      const cg = findFilter<ColorGradeFilter>(layer, 'colorGrade');
+      const st = findFilter<StylizeFilter>(layer, 'stylize');
+      const al = findFilter<AudioLinkFilter>(layer, 'audioLink');
+      out.push({
+        id: layer.id,
+        kind: layer.kind,
+        scene_id: layer.kind === 'shader' ? (layer.sceneId ?? DEFAULT_SHADER_SCENE_ID) : null,
+        opacity: layer.opacity,
+        blend_mode: layer.blendMode,
+        x: layer.transform.x,
+        y: layer.transform.y,
+        scale_x: layer.transform.scaleX,
+        scale_y: layer.transform.scaleY,
+        rotation_deg: layer.transform.rotationDeg,
+        crop_top: layer.crop.top,
+        crop_right: layer.crop.right,
+        crop_bottom: layer.crop.bottom,
+        crop_left: layer.crop.left,
+        chroma_key: ck?.enabled
+          ? {
+              key_color: ck.keyColor,
+              similarity: ck.similarity,
+              smoothness: ck.smoothness,
+              spill: ck.spill,
+            }
+          : null,
+        luma_key: lk?.enabled
+          ? {
+              threshold: lk.threshold,
+              feather: lk.feather,
+              invert: lk.invert,
+            }
+          : null,
+        color_grade: cg?.enabled
+          ? {
+              brightness: cg.brightness,
+              contrast: cg.contrast,
+              saturation: cg.saturation,
+              hue: cg.hue,
+              gamma: cg.gamma,
+              invert: cg.invert,
+              sepia: cg.sepia,
+              grayscale: cg.grayscale,
+            }
+          : null,
+        mirror: st?.enabled ? st.mirror : null,
+        audio_link: al?.enabled
+          ? {
+              target: al.target,
+              source: al.source,
+              amount: al.amount,
+            }
+          : null,
+      });
+    }
+    return out;
+  }
+
+  function pushBridgeLayerFrame(
+    layer: MixLayer,
+    layerEl: HTMLElement | null,
+    width: number,
+    height: number,
+  ): void {
+    if (disposed || bridgePushInFlight[layer.id] || typeof document === 'undefined') return;
+    if (bridgeScratchCanvas === null) {
+      bridgeScratchCanvas = document.createElement('canvas');
+    }
+    const scratch = bridgeScratchCanvas;
+    const isText = layer.kind === 'text';
+
+    let srcW = width;
+    let srcH = height;
+    let rawMediaEl: HTMLCanvasElement | HTMLVideoElement | HTMLImageElement | null = null;
+    if (!isText) {
+      // Prefer raw <video> over `mix__keyed-canvas` so the GPU ProgramCompositor
+      // performs full-resolution keying rather than double-keying.
+      rawMediaEl =
+        layerEl?.querySelector<HTMLVideoElement>('video') ??
+        layerEl?.querySelector<HTMLCanvasElement>('canvas:not(.mix__keyed-canvas)') ??
+        layerEl?.querySelector<HTMLCanvasElement>('canvas') ??
+        layerEl?.querySelector<HTMLImageElement>('img') ??
+        null;
+      if (!rawMediaEl) return;
+      if (rawMediaEl instanceof HTMLVideoElement) {
+        if (rawMediaEl.readyState < 2 || rawMediaEl.videoWidth === 0) return;
+        srcW = rawMediaEl.videoWidth;
+        srcH = rawMediaEl.videoHeight;
+      } else if (rawMediaEl instanceof HTMLImageElement) {
+        if (!rawMediaEl.complete || rawMediaEl.naturalWidth === 0) return;
+        srcW = rawMediaEl.naturalWidth;
+        srcH = rawMediaEl.naturalHeight;
+      } else {
+        if (rawMediaEl.width === 0 || rawMediaEl.height === 0) return;
+        srcW = rawMediaEl.width;
+        srcH = rawMediaEl.height;
+      }
+      const scale = Math.min(1, width / srcW, height / srcH);
+      srcW = Math.max(1, Math.round(srcW * scale));
+      srcH = Math.max(1, Math.round(srcH * scale));
+    }
+
+    if (scratch.width !== srcW) scratch.width = srcW;
+    if (scratch.height !== srcH) scratch.height = srcH;
+    const sctx = scratch.getContext('2d', { willReadFrequently: isText });
+    if (!sctx) return;
+
+    sctx.clearRect(0, 0, srcW, srcH);
+    if (isText) {
+      const label = programLayerText(layer, layerEl?.textContent);
+      sctx.save();
+      sctx.font = `700 ${Math.round(srcH * 0.068)}px "Space Grotesk", system-ui, sans-serif`;
+      sctx.textAlign = 'center';
+      sctx.textBaseline = 'middle';
+      sctx.fillStyle = layer.textColor ?? '#ffffff';
+      sctx.shadowColor = 'rgba(0, 0, 0, 0.72)';
+      sctx.shadowBlur = Math.round(srcH * 0.014);
+      sctx.fillText(label, srcW / 2, srcH / 2);
+      sctx.restore();
+      const imageData = sctx.getImageData(0, 0, srcW, srcH);
+      const payload = packRgbaBridgeFrame(srcW, srcH, imageData.data);
+      const layerId = layer.id;
+      bridgePushInFlight[layerId] = true;
+      void pushMixLayerFrame(layerId, payload).finally(() => {
+        delete bridgePushInFlight[layerId];
+      });
+      return;
+    }
+
+    if (rawMediaEl === null || typeof scratch.toBlob !== 'function') return;
+    sctx.drawImage(rawMediaEl, 0, 0, srcW, srcH);
+    const layerId = layer.id;
+    bridgePushInFlight[layerId] = true;
+    scratch.toBlob(
+      (blob) => {
+        if (!blob || disposed) {
+          delete bridgePushInFlight[layerId];
+          return;
+        }
+        void blob
+          .arrayBuffer()
+          .then((buf) => pushMixLayerFrame(layerId, new Uint8Array(buf)))
+          .finally(() => {
+            delete bridgePushInFlight[layerId];
+          });
+      },
+      'image/jpeg',
+      0.82,
+    );
+  }
+
+  $effect(() => {
+    const live = nativeOutputLive;
+    const sourceLayers = isStudioMode ? videoMixerStore.programLayers : videoMixerStore.layers;
+    if (!live) {
+      if (nativeProgramActive) {
+        nativeProgramActive = false;
+        nativeSceneLayerIds = new Set();
+        lastSyncedProgramJson = '';
+        void clearMixProgram();
+      }
+      return;
+    }
+    const dtos = serializeMixProgramLayers(sourceLayers);
+    const serialized = JSON.stringify(dtos);
+    if (serialized === lastSyncedProgramJson && nativeProgramActive) return;
+    lastSyncedProgramJson = serialized;
+    void setMixProgramSpec(dtos).then((nativeIds) => {
+      if (disposed || !nativeOutputLive) return;
+      if (nativeIds !== null) {
+        nativeProgramActive = true;
+        nativeSceneLayerIds = new Set(nativeIds);
+      } else {
+        nativeProgramActive = false;
+        nativeSceneLayerIds = new Set();
+      }
+    });
+  });
+
   $effect(() => {
     let active = true;
     const poll = (): void => {
@@ -630,6 +828,9 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           pulse,
           isTextLayer ? programLayerText(layer, layerEl?.textContent) : undefined,
         );
+        if (nativeOutputLive && nativeProgramActive && !nativeSceneLayerIds.has(layer.id)) {
+          pushBridgeLayerFrame(layer, layerEl, width, height);
+        }
       }
     }
 
@@ -813,7 +1014,16 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     }
     // Closing Mix sends the native output back to the scene, even when it
     // is set to hold the last Mix frame.
+    nativeProgramActive = false;
+    nativeSceneLayerIds = new Set();
+    lastSyncedProgramJson = '';
+    void clearMixProgram();
     void clearProgramFrame();
+    if (bridgeScratchCanvas !== null) {
+      bridgeScratchCanvas.width = 0;
+      bridgeScratchCanvas.height = 0;
+      bridgeScratchCanvas = null;
+    }
     if (meterRafId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(meterRafId);
       meterRafId = null;

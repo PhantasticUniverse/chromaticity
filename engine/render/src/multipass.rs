@@ -608,6 +608,24 @@ impl MultipassRenderer {
         &self.queue
     }
 
+    /// Create an independent renderer handle sharing the same wgpu
+    /// `Instance`, `Adapter`, `Device`, `Queue`, and vertex shader, with its
+    /// own `chroma_Media` input slot. Textures created on the returned
+    /// renderer are directly usable by the original renderer and any
+    /// [`crate::SurfacePresenter`] built from it (zero-copy).
+    #[must_use]
+    pub fn share_device(&self) -> Self {
+        let media = crate::media_input::MediaInput::new(self.device.as_ref(), &self.queue);
+        Self {
+            _instance: self._instance.clone(),
+            adapter: self.adapter.clone(),
+            device: Arc::clone(&self.device),
+            queue: self.queue.clone(),
+            vertex_shader: self.vertex_shader.clone(),
+            media,
+        }
+    }
+
     /// Compile every pass in `spec` and render them sequentially
     /// across `spec.frame_count` frames, returning the FINAL frame's
     /// FINAL pass readback bytes

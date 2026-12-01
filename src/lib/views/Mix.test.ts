@@ -30,6 +30,10 @@ vi.mock('../ipc/mix', () => ({
   getCompositorCapabilities: vi.fn(),
   resolveYouTubeStream: vi.fn().mockResolvedValue(null),
   resolveYouTubeStreamDetailed: vi.fn().mockResolvedValue({ stream: null, error: null }),
+  setMixProgramSpec: vi.fn().mockResolvedValue(null),
+  pushMixLayerFrame: vi.fn().mockResolvedValue(null),
+  clearMixProgram: vi.fn().mockResolvedValue(undefined),
+  packRgbaBridgeFrame: vi.fn(() => new Uint8Array()),
 }));
 
 vi.mock('../ipc/subsystems', () => ({

@@ -70,6 +70,11 @@ chromaticity-syphon-adapter = { version = "0.0.0", path = "../../integrations/sy
 # replaces the window's content view, so tao's cursor rects (Tauri's
 # `set_cursor_visible`) never apply there. Already in the tree via tao.
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSCursor"] }
+# Safe `NSProcessInfo::performActivityWithOptions_reason_usingBlock` to keep
+# live GPU output and the Mix program thread out of macOS App Nap when the main
+# window is hidden or minimised (milestone 4c-2). Already in the tree via tao.
+block2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSProcessInfo", "NSString"] }
 
 [dev-dependencies]
 ts-rs = "10"

@@ -589,7 +589,7 @@ What changes in the design:
 | Slice | Scope | Status |
 | ----- | ----- | ------ |
 | 4c-1 | Engine: cached GPU program compositor (texture layers, transform, crop, mirror, opacity, blends / keys, colour grade), tested against golden Canvas2D frames. | Done — see below |
-| 4c-2 | Shell: program thread and clock; Mix sends its layer spec; library scene layers render in Rust; other kinds bridge as webview layer frames; the native output draws the program texture. | Open |
+| 4c-2 | Shell: program thread and clock; Mix sends its layer spec; library scene layers render in Rust; other kinds bridge as webview layer frames; the native output draws the program texture. | Done — see below |
 | 4c-3 | Recorder and stream take the Rust program; the Mix program monitor shows it. | Open |
 | 4c-4 | Native media: video files and YouTube via ffmpeg rawvideo, images, text (cosmic-text). | Open |
 | 4c-5 | Native live inputs: webcam (nokhwa), screen (ScreenCaptureKit); original scenes replace the five procedural stand-ins. | Open |
@@ -647,13 +647,57 @@ What changes in the design:
   keys video at most 640 wide); the grade is drawn (see above).
 - Not done here: wiring into the shell (4c-2), text, quad mirror, stylize
   filters. Vulkan / DX12 not run (Metal only).
-- Before 4c-2: what library scenes write to alpha (the compositor treats
-  sources as straight alpha, so a scene leaving alpha at 0 would vanish;
-  scene layers probably need an opaque flag); the source-format contract
-  (an sRGB-format texture would be linearised by `textureLoad`); an
-  ignored cost test at 1280x720 with a keyed 1080p layer and a heavily
-  minified 4K layer (up to 16x16 bilinear taps); audio-link hue has no
-  golden and keying was not mutation-checked.
+- Pre-4c-2 hardening (`3be71fe`): audited all 26 bundled `.chroma` scenes
+  (all write `1.0` to alpha) and added `opaque: bool` to `ProgramLayerParams`
+  and `MixLayerSpec` to protect user/imported shaders that leave alpha at `0`;
+  enforced non-sRGB source formats (`source.format().is_srgb()` returns
+  `RenderError::Compositor`); added `audio_link_hue` to the WKWebView grade
+  goldens (14 cases, worst diff 2, tolerance 3) and a keying mutation test;
+  added ignored release benchmark `program_compositor_cost_1080p_keyed_and_4k_minified`
+  (measured on Metal at `1280x720`: `p50=2.65 ms, p95=3.96 ms`).
+
+### 4c-2 result
+
+- **App Nap (`app/shell/src/app_nap.rs`):** wraps both the native output loop
+  and the Mix program loop in Foundation's safe
+  `NSProcessInfo::performActivityWithOptions_reason_usingBlock`
+  (`UserInitiated | LatencyCritical`) via `objc2-foundation` + `block2`
+  (already in `Cargo.lock`, zero `unsafe`, `cargo hakari verify` clean).
+- **Shell program thread (`app/shell/src/program_thread.rs`):** absolute-deadline
+  30 Hz loop (`PROGRAM_TICK = 33.33 ms`, missed ticks coalesced and logged every
+  5 s) sharing the `GpuPreviewEngine` `wgpu::Device` / `wgpu::Queue` via
+  `MultipassRenderer::share_device()`.
+  - Up to 4 independent `SceneSlot`s render library `.chroma` scene layers
+    directly on the GPU (`opaque: true`) without touching `GpuPreviewEngine`'s
+    Perform scene and without pausing when the main window is minimised.
+  - Non-scene layers (webcam, screen, YouTube, local media, text, procedural
+    stand-ins) read from per-layer latest-frame mailboxes (`ProgramBridgeMailboxes`,
+    accepting opaque JPEG decoded on seq change via `zune-jpeg` or `"RGBA"`-prefixed
+    straight-alpha RGBA8).
+  - Stale bridge policy (`> 1.5 s`): holds last frame when
+    `graphics.native_output_hold_mix` is on, or drops to transparent when off,
+    while Rust scene layers continue uninterrupted.
+  - Finished frames copy on the GPU (`copy_texture_to_texture`) into a
+    double-buffered `Arc<wgpu::Texture>` pair published via
+    `AppState::program_output` for zero-copy `SurfacePresenter::draw_scene`
+    presentation in `app/shell/src/native_output.rs` (Blackout/Strobe still win;
+    4b JPEG path remains as fallback if the program thread is inactive).
+- **IPC & Mix UI (`app/shell/src/commands/mix.rs`, `src/lib/ipc/mix.ts`,
+  `src/lib/views/Mix.svelte`):** added `set_mix_program_spec`,
+  `push_mix_layer_frame` (raw binary body + `x-layer-id` header), and
+  `clear_mix_program`. `Mix.svelte` syncs the active layer stack when
+  `nativeOutputLive` is true, pushes bridge frames only for non-native layers,
+  skips redundant 4b full-program JPEGs while 4c-2 is active, and clears the
+  program on unmount or when native output closes.
+- **Verified locally (Metal):** `cargo test -p chromaticity-app --lib` (248
+  passed, including `app_nap::tests` and 4 `program_thread::tests` covering
+  bridge fresh/stale-hold/stale-drop, bundled `gm-kerr-hologram-orrery.chroma`
+  rendering, and the 4-scene-layer cap), `cargo test -p chromaticity-render`,
+  `cargo clippy --workspace --all-targets -- -D warnings`, `evidence-tag-lint`,
+  `syn-prefix-lint`, `cargo hakari verify`, and the full frontend suite.
+- **Unverified:** end-to-end minimised-window soak test in the packaged desktop
+  app on macOS; Vulkan / DX12 paths. Recorder, stream, and the Mix program
+  monitor remain on the webview Canvas2D path until 4c-3.
 
 Deferred, recorded here: simultaneous mic + system capture (one source
 today); a separate Media bus (the macOS tap already captures the app's

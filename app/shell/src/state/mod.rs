@@ -457,6 +457,14 @@ pub struct AppState {
     pub broadcast_mixer: Mutex<chromaticity_audio::mixer::BroadcastMixer>,
     /// Newest Mix program frame for the native stage output (milestone 4b).
     pub program_feed: crate::program_feed::ProgramFeed,
+    /// Running shell Mix program compositor thread, when Mix is active (milestone 4c-2).
+    pub program_thread: Mutex<Option<crate::program_thread::ProgramThreadHandle>>,
+    /// Active bottom-to-top Mix program layer stack for the shell compositor (milestone 4c-2).
+    pub program_spec: Mutex<Vec<crate::program_thread::ProgramLayerInput>>,
+    /// Per-layer latest-frame bridge mailboxes for non-scene Mix layers (milestone 4c-2).
+    pub program_mailboxes: crate::program_thread::ProgramBridgeMailboxes,
+    /// Zero-copy latest composited program GPU texture for native output (milestone 4c-2).
+    pub program_output: crate::program_thread::ProgramTextureOutput,
     /// Frames the webview preview received per second (top-bar FPS).
     pub preview_rate: Mutex<crate::frame_stats::RateMeter>,
     /// Frames the stage output showed per second (top-bar FPS while live).
@@ -606,6 +614,10 @@ impl AppState {
             broadcast_mixer: Mutex::new(chromaticity_audio::mixer::BroadcastMixer::new(48_000)),
             broadcast_audio: crate::broadcast_audio::BroadcastAudio::new(),
             program_feed: crate::program_feed::ProgramFeed::default(),
+            program_thread: Mutex::new(None),
+            program_spec: Mutex::new(Vec::new()),
+            program_mailboxes: crate::program_thread::ProgramBridgeMailboxes::default(),
+            program_output: crate::program_thread::ProgramTextureOutput::default(),
             preview_rate: Mutex::new(crate::frame_stats::RateMeter::default()),
             output_rate: Mutex::new(crate::frame_stats::RateMeter::default()),
             clock_sync: Mutex::new(chromaticity_runtime::clock_sync::ClockSyncCoordinator::new()),
@@ -1092,6 +1104,7 @@ impl Drop for AppState {
     fn drop(&mut self) {
         // Ensure background threads are torn down (scheduler_thread
         // before audio) BEFORE any other AppState field is dropped.
+        crate::program_thread::clear(self);
         self.shutdown_runtime();
         // Ensure any running ffmpeg broadcast child process is killed and reaped.
         let mut stream_guard = match self.twitch_stream.lock() {

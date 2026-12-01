@@ -502,6 +502,7 @@ checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
 name = "chromaticity-app"
 version = "0.0.0"
 dependencies = [
+ "block2 0.6.2",
  "chromaticity-audio",
  "chromaticity-authoring",
  "chromaticity-camera-adapter",
@@ -516,6 +517,7 @@ dependencies = [
  "chromaticity-syphon-adapter",
  "chromaticity-ui-bridge",
  "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "rosc",
  "serde",
  "serde_json",

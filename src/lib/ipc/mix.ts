@@ -9,7 +9,7 @@
  * runtime (browser preview / Vitest) so UI controls remain testable and safe.
  */
 
-import { invoke } from '@tauri-apps/api/core';
+import { invoke, isTauri } from '@tauri-apps/api/core';
 
 export type GpuCostTier = 'Light' | 'Medium' | 'Heavy';
 
@@ -99,4 +99,125 @@ export async function resolveYouTubeStreamDetailed(
 export async function resolveYouTubeStream(videoId: string): Promise<YouTubeStreamDto | null> {
   const result = await resolveYouTubeStreamDetailed(videoId);
   return result.stream;
+}
+
+export interface MixChromaKeyDto {
+  readonly key_color: string;
+  readonly similarity: number;
+  readonly smoothness: number;
+  readonly spill: number;
+}
+
+export interface MixLumaKeyDto {
+  readonly threshold: number;
+  readonly feather: number;
+  readonly invert: boolean;
+}
+
+export interface MixColorGradeDto {
+  readonly brightness: number;
+  readonly contrast: number;
+  readonly saturation: number;
+  readonly hue: number;
+  readonly gamma: number;
+  readonly invert: number;
+  readonly sepia: number;
+  readonly grayscale: number;
+}
+
+export interface MixAudioLinkDto {
+  readonly target: string;
+  readonly source: string;
+  readonly amount: number;
+}
+
+/** Full Mix layer specification sent to the shell GPU program thread (milestone 4c-2). */
+export interface MixProgramLayerDto {
+  readonly id: string;
+  readonly kind: string;
+  readonly scene_id: string | null;
+  readonly opacity: number;
+  readonly blend_mode: string;
+  readonly x: number;
+  readonly y: number;
+  readonly scale_x: number;
+  readonly scale_y: number;
+  readonly rotation_deg: number;
+  readonly crop_top: number;
+  readonly crop_right: number;
+  readonly crop_bottom: number;
+  readonly crop_left: number;
+  readonly chroma_key: MixChromaKeyDto | null;
+  readonly luma_key: MixLumaKeyDto | null;
+  readonly color_grade: MixColorGradeDto | null;
+  readonly mirror: string | null;
+  readonly audio_link: MixAudioLinkDto | null;
+}
+
+/**
+ * Pack a straight-alpha RGBA8 frame with the 12-byte `"RGBA"` header expected
+ * by `push_mix_layer_frame`.
+ */
+export function packRgbaBridgeFrame(
+  width: number,
+  height: number,
+  rgba: Uint8ClampedArray,
+): Uint8Array {
+  const out = new Uint8Array(12 + rgba.byteLength);
+  out[0] = 0x52; // 'R'
+  out[1] = 0x47; // 'G'
+  out[2] = 0x42; // 'B'
+  out[3] = 0x41; // 'A'
+  const view = new DataView(out.buffer);
+  view.setUint32(4, width, true);
+  view.setUint32(8, height, true);
+  out.set(rgba, 12);
+  return out;
+}
+
+/**
+ * Push the active Mix program layer stack (top-to-bottom) to the shell GPU
+ * program compositor thread. Returns the IDs of layers resolved as native
+ * `.chroma` scenes, or `null` outside Tauri / on error.
+ */
+export async function setMixProgramSpec(
+  layers: readonly MixProgramLayerDto[],
+): Promise<string[] | null> {
+  if (!isTauri()) return null;
+  try {
+    return await invoke<string[]>('set_mix_program_spec', { layers });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Push one bridge frame (JPEG or `"RGBA"`-prefixed RGBA8) for a non-native
+ * Mix layer into the shell's latest-frame mailbox.
+ */
+export async function pushMixLayerFrame(
+  layerId: string,
+  payload: Uint8Array,
+): Promise<number | null> {
+  if (!isTauri()) return null;
+  try {
+    return await invoke<number>('push_mix_layer_frame', payload, {
+      headers: { 'x-layer-id': layerId },
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Stop the shell GPU program thread and clear its output texture and bridge
+ * mailboxes so native output returns immediately to the Perform scene.
+ */
+export async function clearMixProgram(): Promise<void> {
+  if (!isTauri()) return;
+  try {
+    await invoke('clear_mix_program');
+  } catch {
+    // Non-fatal outside Tauri.
+  }
 }

@@ -22,6 +22,7 @@
 // last tick, which is a no-op when no command handler ran in the
 // intervening ~16ms.
 
+pub mod app_nap;
 pub mod broadcast_audio;
 pub mod commands;
 pub mod frame_stats;
@@ -30,6 +31,7 @@ pub mod native_output;
 pub mod output_cursor;
 pub mod paced_encoder;
 pub mod program_feed;
+pub mod program_thread;
 pub mod render;
 pub mod script_host;
 pub mod state;
@@ -569,6 +571,9 @@ pub fn run() -> Result<(), tauri::Error> {
             commands::mix::get_gpu_cost_telemetry,
             commands::mix::set_adaptive_scale_enabled,
             commands::mix::get_compositor_capabilities,
+            commands::mix::set_mix_program_spec,
+            commands::mix::push_mix_layer_frame,
+            commands::mix::clear_mix_program,
             commands::mix::set_mix_layer_stack,
             commands::mix::resolve_youtube_stream,
             commands::feedback::load_scene_feedback,

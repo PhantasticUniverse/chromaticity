@@ -615,7 +615,8 @@ const MAX_CACHED_MULTIPASS_SIZES: usize = 3;
 /// One armed scene: its source, compiled pipelines and feedback history.
 /// The engine holds the live scene in [`GpuPreviewEngine::current`] and,
 /// during a crossfade only, the outgoing one in [`Fade::outgoing`].
-struct SceneSlot {
+/// The Mix program thread also owns up to four independent slots.
+pub(crate) struct SceneSlot {
     state: GpuRenderState,
     cached_pass: Option<CachedSinglePass>,
     cached_multipass_sources: Option<CachedMultipassSources>,
@@ -640,13 +641,13 @@ impl SceneSlot {
         }
     }
 
-    fn is_active(&self) -> bool {
+    pub(crate) fn is_active(&self) -> bool {
         matches!(self.state, GpuRenderState::Active { .. })
     }
 
     /// Read `<scene_dir>/main.glsl` (and its `PASSES`) into a fresh slot:
     /// active, idle when there is no `main.glsl`, or an error.
-    fn load(scene_id: String, scene_dir: &Path) -> Self {
+    pub(crate) fn load(scene_id: String, scene_dir: &Path) -> Self {
         let shader_path = scene_dir.join("main.glsl");
         if !shader_path.is_file() {
             return Self::with_state(GpuRenderState::Idle);
@@ -760,6 +761,12 @@ impl GpuPreviewEngine {
         self.fade = None;
         self.current.cached_multipass_sources = None;
         self.current.cached_multipass.clear();
+    }
+
+    /// Packaged Tauri `resource_dir`, if installed.
+    #[must_use]
+    pub fn resource_dir(&self) -> Option<&Path> {
+        self.resource_dir.as_deref()
     }
 
     /// Apply the scene-media slot to the renderer's `chroma_Media` input.
@@ -1299,6 +1306,44 @@ impl GpuPreviewEngine {
             }
         }
     }
+}
+
+/// Render `slot` into its offscreen texture and hand `&wgpu::Texture` to
+/// `visit` (zero readback, no Meta pass). Used by the Mix program thread to
+/// drive up to four independent scene layers on a shared [`MultipassRenderer`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_slot_visit<R>(
+    slot: &mut SceneSlot,
+    renderer: &MultipassRenderer,
+    resource_dir: Option<&Path>,
+    size: (u32, u32),
+    elapsed_secs: f32,
+    frame: u64,
+    audio: &AudioUniformSnapshot,
+    controls: [f32; 16],
+    bpm_override: &BpmOverrideState,
+    envelopes: &SynAudioEnvelopes,
+    visit: impl FnOnce(&chromaticity_render::wgpu::Texture) -> R,
+) -> Result<R, String> {
+    let mut no_meta = None;
+    render_slot(
+        slot,
+        renderer,
+        resource_dir,
+        &mut no_meta,
+        size,
+        elapsed_secs,
+        frame,
+        audio,
+        controls,
+        bpm_override,
+        envelopes,
+        false,
+        |target, r, _| {
+            let tex = target.texture(r)?;
+            Ok(visit(tex))
+        },
+    )
 }
 
 /// Render one frame of `slot` (the body every render entry point shares):
