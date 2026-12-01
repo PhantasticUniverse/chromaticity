@@ -369,6 +369,9 @@ SPDX-FileCopyrightText: 2026 Chromaticity
             }
           : null,
         mirror: st?.enabled ? st.mirror : null,
+        vignette: st?.enabled ? st.vignette : 0,
+        chromatic_aberration: st?.enabled ? Math.min(1, st.chromaticAberration / 14) : 0,
+        scanlines: st?.enabled ? st.scanlines : 0,
         audio_link: al?.enabled
           ? {
               target: al.target,
@@ -1792,6 +1795,30 @@ SPDX-FileCopyrightText: 2026 Chromaticity
             onclick={() => videoMixerStore.setMixMode('studio')}
           >
             Studio Mode
+          </button>
+        </div>
+
+        <div class="mix__collections" aria-label="Scene Collections">
+          <select
+            class="mix__collection-select"
+            aria-label="Scene Collection"
+            data-testid="mix-collection-select"
+            value={videoMixerStore.activeCollectionId}
+            onchange={(e) => videoMixerStore.switchCollection(e.currentTarget.value)}
+          >
+            {#each videoMixerStore.collections as col (col.id)}
+              <option value={col.id}>{col.name}</option>
+            {/each}
+          </select>
+          <button
+            type="button"
+            class="mix__btn"
+            data-testid="mix-collection-save"
+            title="Save current layer stack as a new Mix Scene Collection"
+            onclick={() =>
+              videoMixerStore.createCollection(`Set ${videoMixerStore.collections.length + 1}`)}
+          >
+            + Save Set
           </button>
         </div>
 
@@ -4648,6 +4675,23 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 
   .mix__program-gpu-canvas--ready {
     opacity: 1;
+  }
+
+  .mix__collections {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .mix__collection-select {
+    height: 26px;
+    padding: 0 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--color-line-2);
+    background: var(--color-surface-2);
+    color: var(--color-text-1);
+    font-size: 11px;
+    font-weight: 500;
   }
 
   .mix__canvas-grid {

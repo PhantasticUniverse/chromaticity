@@ -178,6 +178,14 @@ pub struct ProgramLayerParams {
     /// keying and premultiplication. Protects scene layers and opaque JPEG
     /// sources whose shaders may leave alpha at `0.0`.
     pub opaque: bool,
+    /// Four-way symmetrical quadrant mirror (`MixMirror::Quad`).
+    pub quad_mirror: bool,
+    /// Radial corner darkening (`0.0..=1.0`).
+    pub vignette: f32,
+    /// Horizontal RGB channel split / chromatic aberration (`0.0..=1.0`).
+    pub chromatic_aberration: f32,
+    /// Horizontal CRT scanline modulation (`0.0..=1.0`).
+    pub scanlines: f32,
 }
 
 impl ProgramLayerParams {
@@ -202,6 +210,10 @@ impl Default for ProgramLayerParams {
             luma_key: None,
             grade: None,
             opaque: false,
+            quad_mirror: false,
+            vignette: 0.0,
+            chromatic_aberration: 0.0,
+            scanlines: 0.0,
         }
     }
 }
@@ -249,6 +261,12 @@ pub struct MixLayerSpec {
     pub audio_link: Option<MixAudioLink>,
     /// Treat the source texture as opaque (`alpha = 1.0`) before keying.
     pub opaque: bool,
+    /// Stylize radial vignette (`0.0..=1.0`).
+    pub vignette: f32,
+    /// Stylize chromatic aberration / RGB split (`0.0..=1.0`).
+    pub chromatic_aberration: f32,
+    /// Stylize horizontal scanlines (`0.0..=1.0`).
+    pub scanlines: f32,
 }
 
 impl Default for MixLayerSpec {
@@ -266,6 +284,9 @@ impl Default for MixLayerSpec {
             mirror: MixMirror::None,
             audio_link: None,
             opaque: false,
+            vignette: 0.0,
+            chromatic_aberration: 0.0,
+            scanlines: 0.0,
         }
     }
 }
@@ -392,7 +413,7 @@ impl MixLayerSpec {
         } else {
             0.0
         };
-        let (opacity, boost, audio_hue) = match self.audio_link {
+        let (opacity, boost, audio_hue, audio_rgb_split) = match self.audio_link {
             Some(MixAudioLink {
                 target: MixAudioTarget::Opacity,
                 amount,
@@ -400,16 +421,21 @@ impl MixLayerSpec {
                 (self.opacity * (0.45 + 0.55 * amount * pulse)).clamp(0.0, 1.0),
                 1.0,
                 0.0,
+                0.0,
             ),
             Some(MixAudioLink {
                 target: MixAudioTarget::Scale,
                 amount,
-            }) => (self.opacity, 1.0 + 0.14 * amount * pulse, 0.0),
+            }) => (self.opacity, 1.0 + 0.14 * amount * pulse, 0.0, 0.0),
             Some(MixAudioLink {
                 target: MixAudioTarget::Hue,
                 amount,
-            }) => (self.opacity, 1.0, (amount * 180.0 * pulse).round()),
-            _ => (self.opacity, 1.0, 0.0),
+            }) => (self.opacity, 1.0, (amount * 180.0 * pulse).round(), 0.0),
+            Some(MixAudioLink {
+                target: MixAudioTarget::RgbSplit,
+                amount,
+            }) => (self.opacity, 1.0, 0.0, (amount * pulse).clamp(0.0, 1.0)),
+            _ => (self.opacity, 1.0, 0.0, 0.0),
         };
         let flip_x = if self.mirror == MixMirror::Horizontal {
             -1.0
@@ -480,6 +506,10 @@ impl MixLayerSpec {
             },
             grade,
             opaque: self.opaque,
+            quad_mirror: self.mirror == MixMirror::Quad,
+            vignette: self.vignette.clamp(0.0, 1.0),
+            chromatic_aberration: (self.chromatic_aberration + audio_rgb_split).clamp(0.0, 1.0),
+            scanlines: self.scanlines.clamp(0.0, 1.0),
         }
     }
 }
@@ -731,11 +761,11 @@ impl ProgramCompositor {
     }
 }
 
-/// Bytes of one layer's uniform block (11 `vec4<f32>`).
-const UNIFORM_BYTES: usize = 11 * 16;
+/// Bytes of one layer's uniform block (12 `vec4<f32>`).
+const UNIFORM_BYTES: usize = 12 * 16;
 
 /// Pack one layer's uniforms (see `PROGRAM_WGSL`'s `Layer`).
-fn layer_uniforms(program: (u32, u32), source: (u32, u32), p: &ProgramLayerParams) -> [f32; 44] {
+fn layer_uniforms(program: (u32, u32), source: (u32, u32), p: &ProgramLayerParams) -> [f32; 48] {
     let (pw, ph) = (program.0 as f32, program.1 as f32);
     let (sw, sh) = (source.0.max(1) as f32, source.1.max(1) as f32);
     let cx = pw * 0.5 + p.offset[0] * pw;
@@ -817,7 +847,14 @@ fn layer_uniforms(program: (u32, u32), source: (u32, u32), p: &ProgramLayerParam
         None => ([0.0, 1.0, 1.0, 1.0], [0.0; 4]),
     };
 
-    let rows: [[f32; 4]; 11] = [
+    let fx = [
+        if p.quad_mirror { 1.0 } else { 0.0 },
+        p.vignette.clamp(0.0, 1.0),
+        p.chromatic_aberration.clamp(0.0, 1.0),
+        p.scanlines.clamp(0.0, 1.0),
+    ];
+
+    let rows: [[f32; 4]; 12] = [
         [pw, ph, sw, sh],
         [cx, cy, m00, m01],
         [m10, m11, pw * 0.5, ph * 0.5],
@@ -834,8 +871,9 @@ fn layer_uniforms(program: (u32, u32), source: (u32, u32), p: &ProgramLayerParam
         lk,
         g0,
         g1,
+        fx,
     ];
-    let mut out = [0.0_f32; 44];
+    let mut out = [0.0_f32; 48];
     for (i, row) in rows.iter().enumerate() {
         out[i * 4..i * 4 + 4].copy_from_slice(row);
     }
@@ -855,6 +893,7 @@ struct Layer {
     lk: vec4<f32>,    // threshold, feather, invert, enabled
     g0: vec4<f32>,    // enabled, brightness, contrast, saturate
     g1: vec4<f32>,    // hue (rad), invert, sepia, grayscale
+    fx: vec4<f32>,    // quad_mirror, vignette, chromatic_aberration, scanlines
 };
 
 @group(0) @binding(0) var<uniform> u: Layer;
@@ -930,7 +969,12 @@ fn to_local(q: vec2<f32>) -> vec2<f32> {
 
 fn local_to_source(p: vec2<f32>) -> vec2<f32> {
     let half = u.xf1.zw;
-    return (p + half) / (2.0 * half) * u.dims.zw;
+    var uv = (p + half) / (2.0 * half);
+    if (u.fx.x > 0.5) {
+        // Quad mirror: fold all four quadrants symmetrically onto the full source.
+        uv = vec2<f32>(1.0) - abs(uv * 2.0 - vec2<f32>(1.0));
+    }
+    return uv * u.dims.zw;
 }
 
 // WebKit's filter steps: clamp, then truncate to 8 bits (the tiny bias
@@ -1040,8 +1084,29 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         return vec4<f32>(cb, 1.0);
     }
     var cs = clamp(src.rgb / src.a, vec3<f32>(0.0), vec3<f32>(1.0));
+    if (u.fx.z > 0.001) {
+        // Chromatic aberration / RGB split: shift R right and B left in source px.
+        let ca_px = u.fx.z * 14.0;
+        let sp = local_to_source(p);
+        let sr = bilinear(sp + vec2<f32>(ca_px, 0.0));
+        let sb = bilinear(sp - vec2<f32>(ca_px, 0.0));
+        if (sr.a > 0.0) { cs.r = clamp(sr.r / sr.a, 0.0, 1.0); }
+        if (sb.a > 0.0) { cs.b = clamp(sb.b / sb.a, 0.0, 1.0); }
+    }
     if (u.g0.x > 0.5) {
         cs = grade(cs);
+    }
+    if (u.fx.y > 0.001) {
+        // Radial vignette darkening toward layer corners.
+        let norm_p = p / max(u.xf1.zw, vec2<f32>(1.0));
+        let radial = length(norm_p);
+        let vig = 1.0 - u.fx.y * smoothstep(0.35, 1.35, radial);
+        cs = clamp(cs * vig, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    if (u.fx.w > 0.001) {
+        // Horizontal CRT scanline modulation.
+        let line_dark = 1.0 - u.fx.w * 0.45 * (0.5 + 0.5 * sin(q.y * 3.14159265));
+        cs = clamp(cs * line_dark, vec3<f32>(0.0), vec3<f32>(1.0));
     }
     let alpha = src.a * u.misc.x * coverage;
     let mode = i32(u.misc.y + 0.5);

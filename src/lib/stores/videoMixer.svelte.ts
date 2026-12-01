@@ -549,6 +549,67 @@ function sanitizeFilterPatch(
   }
 }
 
+export interface MixSceneCollection {
+  readonly id: string;
+  readonly name: string;
+  readonly layers: readonly MixLayer[];
+  readonly updatedAt: number;
+}
+
+const COLLECTIONS_STORAGE_KEY = 'chromaticity.mix.collections.v1';
+
+function createDefaultCollections(): MixSceneCollection[] {
+  return [
+    {
+      id: 'col-main-stage',
+      name: 'Main Stage',
+      layers: createSeedLayers(),
+      updatedAt: 0,
+    },
+  ];
+}
+
+function loadPersistedCollections(): MixSceneCollection[] {
+  if (typeof localStorage === 'undefined') return createDefaultCollections();
+  try {
+    const raw = localStorage.getItem(COLLECTIONS_STORAGE_KEY);
+    if (!raw) return createDefaultCollections();
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length === 0) return createDefaultCollections();
+    const valid: MixSceneCollection[] = [];
+    for (const item of parsed) {
+      if (
+        item &&
+        typeof item === 'object' &&
+        typeof (item as { id?: unknown }).id === 'string' &&
+        typeof (item as { name?: unknown }).name === 'string' &&
+        Array.isArray((item as { layers?: unknown }).layers) &&
+        (item as { layers: unknown[] }).layers.length > 0
+      ) {
+        const col = item as MixSceneCollection;
+        valid.push({
+          id: col.id,
+          name: col.name,
+          layers: col.layers.map(cloneLayer),
+          updatedAt: typeof col.updatedAt === 'number' ? col.updatedAt : 0,
+        });
+      }
+    }
+    return valid.length > 0 ? valid : createDefaultCollections();
+  } catch {
+    return createDefaultCollections();
+  }
+}
+
+function persistCollections(collections: readonly MixSceneCollection[]): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(COLLECTIONS_STORAGE_KEY, JSON.stringify(collections));
+  } catch {
+    // Ignore storage quota / private mode failures.
+  }
+}
+
 class VideoMixerStore {
   private nextIdCounter = 1;
   private mixMode = $state<MixMode>('live');
@@ -557,8 +618,13 @@ class VideoMixerStore {
   private activeLayerId = $state<string | null>('layer-webcam-1');
   private transitionSeq = $state<number>(0);
   private audioChannelList = $state<AudioMixerChannel[]>(createSeedAudioChannels());
+  private collectionList = $state<MixSceneCollection[]>(loadPersistedCollections());
+  private currentCollectionId = $state<string>('col-main-stage');
 
   constructor() {
+    if (!this.collectionList.some((c) => c.id === this.currentCollectionId)) {
+      this.currentCollectionId = this.collectionList[0]?.id ?? 'col-main-stage';
+    }
     registerStateMachine('videoMixer', () =>
       untrack(() => ({
         mode: this.mixMode,
@@ -567,8 +633,18 @@ class VideoMixerStore {
         soloActive: this.layerList.some((layer) => layer.solo),
         programLayerCount: this.programLayerList.length,
         transitionCount: this.transitionSeq,
+        collectionCount: this.collectionList.length,
+        activeCollectionId: this.currentCollectionId,
       })),
     );
+  }
+
+  get collections(): readonly MixSceneCollection[] {
+    return this.collectionList;
+  }
+
+  get activeCollectionId(): string {
+    return this.currentCollectionId;
   }
 
   get mode(): MixMode {
@@ -1097,6 +1173,144 @@ class VideoMixerStore {
     );
   }
 
+  /** Save the current layer stack into the active collection (or a renamed copy). */
+  saveCollection(name?: string): MixSceneCollection {
+    const trimmed = name?.trim();
+    const now = Date.now();
+    const snapshot = this.layerList.map(cloneLayer);
+    const existing = this.collectionList.find((c) => c.id === this.currentCollectionId);
+    if (existing && (!trimmed || trimmed === existing.name)) {
+      const updated: MixSceneCollection = {
+        ...existing,
+        layers: snapshot,
+        updatedAt: now,
+      };
+      this.collectionList = this.collectionList.map((c) => (c.id === existing.id ? updated : c));
+      persistCollections(this.collectionList);
+      return updated;
+    }
+    return this.createCollection(trimmed || `Set ${this.collectionList.length + 1}`);
+  }
+
+  /** Clone the current layer stack into a new named scene collection and activate it. */
+  createCollection(name: string): MixSceneCollection {
+    const label = name.trim() || `Set ${this.collectionList.length + 1}`;
+    const id = `col-${Date.now()}-${this.nextIdCounter++}`;
+    const created: MixSceneCollection = {
+      id,
+      name: label,
+      layers: this.layerList.map(cloneLayer),
+      updatedAt: Date.now(),
+    };
+    this.collectionList = [...this.collectionList, created];
+    this.currentCollectionId = id;
+    persistCollections(this.collectionList);
+    return created;
+  }
+
+  /** Switch to another saved scene collection, preserving edits in the outgoing one. */
+  switchCollection(id: string): boolean {
+    if (id === this.currentCollectionId) return true;
+    const target = this.collectionList.find((c) => c.id === id);
+    if (!target) return false;
+    // Persist current edits back into the outgoing collection before switching.
+    const outgoingSnapshot = this.layerList.map(cloneLayer);
+    this.collectionList = this.collectionList.map((c) =>
+      c.id === this.currentCollectionId
+        ? { ...c, layers: outgoingSnapshot, updatedAt: Date.now() }
+        : c,
+    );
+    const loaded = target.layers.map(cloneLayer);
+    this.layerList = loaded;
+    if (this.mixMode === 'live') {
+      this.programLayerList = loaded.map(cloneLayer);
+    }
+    this.activeLayerId = loaded[0]?.id ?? null;
+    this.currentCollectionId = target.id;
+    persistCollections(this.collectionList);
+    return true;
+  }
+
+  /** Delete a saved scene collection (refuses to delete the final remaining collection). */
+  deleteCollection(id: string): boolean {
+    if (this.collectionList.length <= 1) return false;
+    if (!this.collectionList.some((c) => c.id === id)) return false;
+    const next = this.collectionList.filter((c) => c.id !== id);
+    this.collectionList = next;
+    if (this.currentCollectionId === id) {
+      const fallback = next[0];
+      if (fallback) {
+        const loaded = fallback.layers.map(cloneLayer);
+        this.layerList = loaded;
+        if (this.mixMode === 'live') {
+          this.programLayerList = loaded.map(cloneLayer);
+        }
+        this.activeLayerId = loaded[0]?.id ?? null;
+        this.currentCollectionId = fallback.id;
+      }
+    }
+    persistCollections(this.collectionList);
+    return true;
+  }
+
+  /** Serialize a scene collection (defaults to active) to deterministic JSON. */
+  exportCollectionJson(id?: string): string {
+    const targetId = id ?? this.currentCollectionId;
+    const col = this.collectionList.find((c) => c.id === targetId);
+    const payload = col
+      ? {
+          version: 1,
+          name: col.name,
+          layers: targetId === this.currentCollectionId ? this.layerList : col.layers,
+        }
+      : { version: 1, name: 'Main Stage', layers: this.layerList };
+    return JSON.stringify(payload, null, 2);
+  }
+
+  /** Import a validated JSON scene collection and switch to it. Returns `null` on invalid input. */
+  importCollectionJson(raw: string): MixSceneCollection | null {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return null;
+      const obj = parsed as { name?: unknown; layers?: unknown };
+      if (!Array.isArray(obj.layers) || obj.layers.length === 0) return null;
+      const layers: MixLayer[] = [];
+      for (const entry of obj.layers) {
+        if (
+          !entry ||
+          typeof entry !== 'object' ||
+          typeof (entry as { id?: unknown }).id !== 'string' ||
+          typeof (entry as { kind?: unknown }).kind !== 'string'
+        ) {
+          return null;
+        }
+        layers.push(cloneLayer(entry as MixLayer));
+      }
+      const name =
+        typeof obj.name === 'string' && obj.name.trim().length > 0
+          ? obj.name.trim()
+          : `Imported Set ${this.collectionList.length + 1}`;
+      const id = `col-${Date.now()}-${this.nextIdCounter++}`;
+      const created: MixSceneCollection = {
+        id,
+        name,
+        layers,
+        updatedAt: Date.now(),
+      };
+      this.collectionList = [...this.collectionList, created];
+      this.layerList = layers.map(cloneLayer);
+      if (this.mixMode === 'live') {
+        this.programLayerList = layers.map(cloneLayer);
+      }
+      this.activeLayerId = layers[0]?.id ?? null;
+      this.currentCollectionId = id;
+      persistCollections(this.collectionList);
+      return created;
+    } catch {
+      return null;
+    }
+  }
+
   /** Reset compositor to the default 3-layer studio stack and Live mode. */
   reset(): void {
     this.nextIdCounter = 1;
@@ -1106,6 +1320,9 @@ class VideoMixerStore {
     this.activeLayerId = 'layer-webcam-1';
     this.transitionSeq = 0;
     this.audioChannelList = createSeedAudioChannels();
+    this.collectionList = createDefaultCollections();
+    this.currentCollectionId = 'col-main-stage';
+    persistCollections(this.collectionList);
   }
 
   private updateLayer(id: string, updater: (layer: MixLayer) => MixLayer): void {

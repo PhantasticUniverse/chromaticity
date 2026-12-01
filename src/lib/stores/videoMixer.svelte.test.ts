@@ -36,6 +36,8 @@ describe('videoMixerStore', () => {
       soloActive: false,
       programLayerCount: 3,
       transitionCount: 0,
+      collectionCount: 1,
+      activeCollectionId: 'col-main-stage',
     });
   });
 
@@ -315,5 +317,41 @@ describe('videoMixerStore', () => {
     expect(videoMixerStore.layers).toHaveLength(3);
     expect(videoMixerStore.transitionCount).toBe(0);
     expect(videoMixerStore.audioChannels.find((c) => c.id === 'mic')?.muted).toBe(false);
+  });
+
+  it('creates, switches, deletes, and exports/imports Mix Scene Collections cleanly', () => {
+    expect(videoMixerStore.collections).toHaveLength(1);
+    const mainId = videoMixerStore.activeCollectionId;
+
+    const clubSet = videoMixerStore.createCollection('Club Night');
+    expect(videoMixerStore.collections).toHaveLength(2);
+    expect(videoMixerStore.activeCollectionId).toBe(clubSet.id);
+
+    // Add a layer only to Club Night; switching back to Main Stage isolates stacks.
+    videoMixerStore.addLayer('text', 'CLUB LIVE');
+    expect(videoMixerStore.layers).toHaveLength(4);
+
+    expect(videoMixerStore.switchCollection(mainId)).toBe(true);
+    expect(videoMixerStore.layers).toHaveLength(3);
+
+    expect(videoMixerStore.switchCollection(clubSet.id)).toBe(true);
+    expect(videoMixerStore.layers).toHaveLength(4);
+    expect(videoMixerStore.layers[0]?.name).toBe('CLUB LIVE');
+
+    // JSON export/import round-trip & malformed payload rejection.
+    const exported = videoMixerStore.exportCollectionJson(clubSet.id);
+    const imported = videoMixerStore.importCollectionJson(exported);
+    expect(imported).not.toBeNull();
+    expect(imported?.layers).toHaveLength(4);
+    expect(videoMixerStore.importCollectionJson('{invalid')).toBeNull();
+    expect(videoMixerStore.importCollectionJson('{"name":"Empty","layers":[]}')).toBeNull();
+
+    // Delete works until 1 collection remains.
+    expect(videoMixerStore.deleteCollection(clubSet.id)).toBe(true);
+    if (imported) {
+      expect(videoMixerStore.deleteCollection(imported.id)).toBe(true);
+    }
+    expect(videoMixerStore.collections).toHaveLength(1);
+    expect(videoMixerStore.deleteCollection(mainId)).toBe(false);
   });
 });

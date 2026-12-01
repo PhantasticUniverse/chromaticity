@@ -747,3 +747,133 @@ fn program_compositor_cost_1080p_keyed_and_4k_minified() {
         "ProgramCompositor 1280x720 (keyed 1080p + minified 4K @ 0.15x): p50={p50:.2} ms, p95={p95:.2} ms"
     );
 }
+
+#[test]
+fn quad_mirror_and_stylize_fx_render_accurately_on_gpu() {
+    let Ok(renderer) = MultipassRenderer::new() else {
+        return;
+    };
+    let mut compositor = ProgramCompositor::new(&renderer);
+    let (w, h) = (64u32, 64u32);
+
+    // 1. Quad mirror: asymmetric source (top-left red, rest blue) must appear red in all 4 corners.
+    let mut quad_src = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            let px = if x < w / 2 && y < h / 2 {
+                [240, 20, 20, 255]
+            } else {
+                [20, 40, 220, 255]
+            };
+            quad_src[idx..idx + 4].copy_from_slice(&px);
+        }
+    }
+    let quad_tex = upload(&renderer, (w, h), &quad_src);
+    let quad_out = compositor
+        .composite(
+            &renderer,
+            (w, h),
+            &[ProgramLayer {
+                source: &quad_tex,
+                params: MixLayerSpec {
+                    mirror: MixMirror::Quad,
+                    ..MixLayerSpec::default()
+                }
+                .params(0.0),
+            }],
+        )
+        .unwrap();
+    let quad_px = read_texture_rgba8(&renderer, quad_out).unwrap();
+    for (cx, cy) in [(2, 2), (w - 3, 2), (2, h - 3), (w - 3, h - 3)] {
+        let idx = ((cy * w + cx) * 4) as usize;
+        assert!(
+            quad_px[idx] > 210 && quad_px[idx + 2] < 60,
+            "corner ({cx},{cy}) should be red under quad mirror, got {:?}",
+            &quad_px[idx..idx + 4]
+        );
+    }
+
+    // 2. Vignette: white source darkens at corners while staying bright at center.
+    let white_src = vec![240u8; (w * h * 4) as usize];
+    let white_tex = upload(&renderer, (w, h), &white_src);
+    let vig_out = compositor
+        .composite(
+            &renderer,
+            (w, h),
+            &[ProgramLayer {
+                source: &white_tex,
+                params: MixLayerSpec {
+                    vignette: 0.9,
+                    ..MixLayerSpec::default()
+                }
+                .params(0.0),
+            }],
+        )
+        .unwrap();
+    let vig_px = read_texture_rgba8(&renderer, vig_out).unwrap();
+    let center_r = vig_px[(((h / 2) * w + (w / 2)) * 4) as usize];
+    let corner_r = vig_px[0];
+    assert!(
+        center_r > 220 && corner_r < 80,
+        "vignette center={center_r}, corner={corner_r}"
+    );
+
+    // 3. Scanlines: white source alternates row brightness.
+    let scan_out = compositor
+        .composite(
+            &renderer,
+            (w, h),
+            &[ProgramLayer {
+                source: &white_tex,
+                params: MixLayerSpec {
+                    scanlines: 1.0,
+                    ..MixLayerSpec::default()
+                }
+                .params(0.0),
+            }],
+        )
+        .unwrap();
+    let scan_px = read_texture_rgba8(&renderer, scan_out).unwrap();
+    let row0 = scan_px[((10 * w + 32) * 4) as usize];
+    let row1 = scan_px[((11 * w + 32) * 4) as usize];
+    assert!(
+        row0.abs_diff(row1) > 40,
+        "scanlines should modulate adjacent rows: row0={row0}, row1={row1}"
+    );
+
+    // 4. Chromatic aberration (via audio_link RgbSplit): vertical white stripe splits R and B.
+    let mut stripe_src = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            let v = if (28..36).contains(&x) { 255 } else { 0 };
+            stripe_src[idx..idx + 4].copy_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let stripe_tex = upload(&renderer, (w, h), &stripe_src);
+    let ca_out = compositor
+        .composite(
+            &renderer,
+            (w, h),
+            &[ProgramLayer {
+                source: &stripe_tex,
+                params: MixLayerSpec {
+                    audio_link: Some(MixAudioLink {
+                        target: MixAudioTarget::RgbSplit,
+                        amount: 1.0,
+                    }),
+                    ..MixLayerSpec::default()
+                }
+                .params(0.8),
+            }],
+        )
+        .unwrap();
+    let ca_px = read_texture_rgba8(&renderer, ca_out).unwrap();
+    let left_edge = &ca_px[((32 * w + 24) * 4) as usize..((32 * w + 24) * 4 + 4) as usize];
+    let right_edge = &ca_px[((32 * w + 40) * 4) as usize..((32 * w + 40) * 4 + 4) as usize];
+    assert!(
+        left_edge[0] > 180 && left_edge[2] < 40 && right_edge[2] > 180 && right_edge[0] < 40,
+        "expected R shifted left and B shifted right: left={left_edge:?}, right={right_edge:?}"
+    );
+}

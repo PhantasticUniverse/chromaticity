@@ -15,8 +15,8 @@ pick up the next item.
 | 2a | Live `chroma_Media` GPU texture upload | Done | Engine `MediaInput` at bind group 1 (`engine/render/src/media_input.rs`); shell ingest `push_scene_media_frame` / `clear_scene_media` (`app/shell/src/commands/media.rs`) synced on the render path; native media prelude in `app/shell/src/render.rs`; import bridge samples it (`syn_compat.rs`); webview producer `src/lib/stores/sceneMedia.svelte.ts` driven by the Perform MediaStrip; example `examples/media-mirror.chroma`. |
 | 1 | Native `wgpu` stage swapchain + GPU meta post-pass | In progress | Replaces readback + CPU `apply_meta_color_pass` + IPC Canvas2D blit. `MultipassRenderer::instance()` already exposed for surfaces. Split into slices below. |
 | 3 | Real audio in local REC/replay + 4-bus `BroadcastMixer` | Done (slices 3a–3e) | Re-surveyed 2026-11-29; slices and deferred items below. |
-| 4 | GPU crossfades, Syphon/Spout/NDI, native compositor in Mix | In progress | Re-surveyed 2026-11-29; slices below. |
-| 5 | Mix production features + fixture cleanup | Open | Scene collections, per-layer capture, scene-scoped presets, >16 controls. Scope copied from the handoff; not re-checked. |
+| 4 | GPU crossfades, Syphon/Spout/NDI, native compositor in Mix | Done (4a, 4b, 4c-1..4c-5) | All 4c slices + quad mirror & stylize GPU FX complete; see below. |
+| 5 | Mix production features + fixture cleanup | In progress | Scene collections (`videoMixerStore` + `Mix.svelte`) and GPU quad mirror/vignette/chromatic aberration/scanlines landed; remaining: per-layer capture selector, scene-scoped presets, >16 controls. |
 
 ## Platform verification policy (AO decision 2026-11-29)
 

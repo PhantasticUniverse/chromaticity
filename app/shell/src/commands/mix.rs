@@ -1349,6 +1349,12 @@ pub struct MixProgramLayerDto {
     #[serde(default)]
     pub mirror: Option<String>,
     #[serde(default)]
+    pub vignette: f32,
+    #[serde(default)]
+    pub chromatic_aberration: f32,
+    #[serde(default)]
+    pub scanlines: f32,
+    #[serde(default)]
     pub audio_link: Option<MixAudioLinkDto>,
     #[serde(default)]
     pub text_content: Option<String>,
@@ -1512,6 +1518,9 @@ fn dto_to_program_layer_input(
             mirror,
             audio_link,
             opaque: false,
+            vignette: dto.vignette.clamp(0.0, 1.0),
+            chromatic_aberration: dto.chromatic_aberration.clamp(0.0, 1.0),
+            scanlines: dto.scanlines.clamp(0.0, 1.0),
         },
         audio_source,
     }

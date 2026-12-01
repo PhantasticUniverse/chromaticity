@@ -151,6 +151,9 @@ export interface MixProgramLayerDto {
   readonly luma_key: MixLumaKeyDto | null;
   readonly color_grade: MixColorGradeDto | null;
   readonly mirror: string | null;
+  readonly vignette?: number;
+  readonly chromatic_aberration?: number;
+  readonly scanlines?: number;
   readonly audio_link: MixAudioLinkDto | null;
   readonly text_content?: string | null;
   readonly text_color?: string | null;
