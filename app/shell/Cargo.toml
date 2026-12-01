@@ -60,9 +60,11 @@ workspace-hack = { version = "0.0.0", path = "../../workspace-hack" }
 # Objective-C binding stack; the command handlers themselves carry a
 # matching `#[cfg(target_os = "macos")]` per-fn gate with a non-macOS
 # arm that returns the platform-unavailable error.
-# zune-jpeg (MIT OR Apache-2.0 OR Zlib, pure Rust) decodes the Mix program
-# frames the webview sends for the native stage output (milestone 4b).
+# zune-jpeg (MIT OR Apache-2.0 OR Zlib, pure Rust) decodes Mix bridge JPEGs (4b/4c-2).
 zune-jpeg = "0.4"
+# jpeg-encoder (MIT OR Apache-2.0, pure Rust, zero transitive deps) encodes
+# Rust program frames for recorder, replay ring, stream, and Mix monitor (4c-3).
+jpeg-encoder = "0.6"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 chromaticity-syphon-adapter = { version = "0.0.0", path = "../../integrations/syphon-adapter" }

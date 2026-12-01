@@ -8,6 +8,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import {
     clearMixProgram,
     getGpuCostTelemetry,
+    getMixProgramFrame,
     packRgbaBridgeFrame,
     pushMixLayerFrame,
     setAdaptiveScaleEnabled,
@@ -219,7 +220,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     return programMirrorChannel;
   }
 
-  let localRecordingActive = false;
+  let localRecordingActive = $state(false);
   let recorderPushInFlight = false;
   let lastReplayRingPushAt = 0;
 
@@ -264,7 +265,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           // Ignore transient bitmap capture errors on unmounted canvases.
         });
     }
-    const shouldPushRecorder = localRecordingActive || now - lastReplayRingPushAt >= 100;
+    const shouldPushRecorder =
+      !nativeProgramActive && (localRecordingActive || now - lastReplayRingPushAt >= 100);
     const shouldPushProgram = nativeOutputLive && !nativeProgramActive;
     if (
       (shouldPushRecorder || shouldPushProgram) &&
@@ -302,8 +304,11 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   /** The stage output window is open and drawn natively, so it shows the
    *  program frames Mix sends; followed once a second. */
   let nativeOutputLive = $state(false);
-  /** True once `setMixProgramSpec` activates the 4c-2 shell GPU program thread. */
+  /** True once `setMixProgramSpec` activates the 4c-2/4c-3 shell GPU program thread. */
   let nativeProgramActive = false;
+  let nativeProgramLive = $state(false);
+  let programGpuCanvasEl = $state<HTMLCanvasElement | null>(null);
+  let programGpuFrameReady = $state(false);
   /** Layer IDs rendered natively as `.chroma` scenes in Rust (skip bridge push). */
   let nativeSceneLayerIds = new Set<string>();
   let bridgeScratchCanvas: HTMLCanvasElement | null = null;
@@ -468,11 +473,14 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }
 
   $effect(() => {
-    const live = nativeOutputLive;
+    const live =
+      nativeOutputLive || localRecordingActive || liveBroadcastStore.isLive || isStudioMode;
     const sourceLayers = isStudioMode ? videoMixerStore.programLayers : videoMixerStore.layers;
     if (!live) {
       if (nativeProgramActive) {
         nativeProgramActive = false;
+        nativeProgramLive = false;
+        programGpuFrameReady = false;
         nativeSceneLayerIds = new Set();
         lastSyncedProgramJson = '';
         void clearMixProgram();
@@ -484,15 +492,82 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     if (serialized === lastSyncedProgramJson && nativeProgramActive) return;
     lastSyncedProgramJson = serialized;
     void setMixProgramSpec(dtos).then((nativeIds) => {
-      if (disposed || !nativeOutputLive) return;
+      if (disposed) return;
+      const stillLive =
+        nativeOutputLive || localRecordingActive || liveBroadcastStore.isLive || isStudioMode;
+      if (!stillLive) return;
       if (nativeIds !== null) {
         nativeProgramActive = true;
+        nativeProgramLive = true;
         nativeSceneLayerIds = new Set(nativeIds);
       } else {
         nativeProgramActive = false;
+        nativeProgramLive = false;
+        programGpuFrameReady = false;
         nativeSceneLayerIds = new Set();
       }
     });
+  });
+
+  // Milestone 4c-3: when Studio Mode is active and the shell GPU program thread
+  // is running, poll its JPEG frames and render them onto the Program monitor
+  // canvas so the operator sees the exact Rust compositor output.
+  $effect(() => {
+    if (!isStudioMode || !nativeProgramLive || typeof requestAnimationFrame !== 'function') {
+      programGpuFrameReady = false;
+      return;
+    }
+    let active = true;
+    let rafId: number | null = null;
+    let inFlight = false;
+    let lastSeq: number | null = null;
+    let lastPollAt = 0;
+
+    const step = (now: number): void => {
+      if (!active || disposed) return;
+      if (!inFlight && now - lastPollAt >= 33) {
+        lastPollAt = now;
+        inFlight = true;
+        void getMixProgramFrame(lastSeq)
+          .then(async (frame) => {
+            if (!active || disposed || frame === null) return;
+            lastSeq = frame.seq;
+            const canvas = programGpuCanvasEl;
+            if (!canvas || typeof createImageBitmap !== 'function') return;
+            const copy = new Uint8Array(frame.jpeg.byteLength);
+            copy.set(frame.jpeg);
+            const bitmap = await createImageBitmap(new Blob([copy], { type: 'image/jpeg' }));
+            if (!active || disposed) {
+              bitmap.close();
+              return;
+            }
+            if (canvas.width !== frame.width) canvas.width = frame.width;
+            if (canvas.height !== frame.height) canvas.height = frame.height;
+            const ctx = canvas.getContext('2d');
+            if (ctx) {
+              ctx.drawImage(bitmap, 0, 0, frame.width, frame.height);
+              programGpuFrameReady = true;
+            }
+            bitmap.close();
+          })
+          .catch(() => {
+            // Non-fatal: keep DOM monitor visible until next frame succeeds.
+          })
+          .finally(() => {
+            inFlight = false;
+          });
+      }
+      rafId = requestAnimationFrame(step);
+    };
+
+    rafId = requestAnimationFrame(step);
+    return () => {
+      active = false;
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+      }
+      programGpuFrameReady = false;
+    };
   });
 
   $effect(() => {
@@ -828,7 +903,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           pulse,
           isTextLayer ? programLayerText(layer, layerEl?.textContent) : undefined,
         );
-        if (nativeOutputLive && nativeProgramActive && !nativeSceneLayerIds.has(layer.id)) {
+        if (nativeProgramActive && !nativeSceneLayerIds.has(layer.id)) {
           pushBridgeLayerFrame(layer, layerEl, width, height);
         }
       }
@@ -856,7 +931,9 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         const width = liveState.status.width || DEFAULT_BROADCAST_WIDTH;
         const height = liveState.status.height || DEFAULT_BROADCAST_HEIGHT;
         const canvas = compositeStageToCanvas(width, height);
-        if (canvas !== null && typeof canvas.toBlob === 'function') {
+        // Milestone 4c-3: when the shell GPU program thread is active, it feeds
+        // `twitch_stream` directly at 30 fps even while the window is minimised.
+        if (!nativeProgramActive && canvas !== null && typeof canvas.toBlob === 'function') {
           framePushInFlight = true;
           try {
             canvas.toBlob(
@@ -1015,6 +1092,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     // Closing Mix sends the native output back to the scene, even when it
     // is set to hold the last Mix frame.
     nativeProgramActive = false;
+    nativeProgramLive = false;
+    programGpuFrameReady = false;
     nativeSceneLayerIds = new Set();
     lastSyncedProgramJson = '';
     void clearMixProgram();
@@ -2363,6 +2442,13 @@ SPDX-FileCopyrightText: 2026 Chromaticity
               aria-label="Studio Program Output"
               bind:this={programCanvasEl}
             >
+              <canvas
+                class="mix__program-gpu-canvas"
+                class:mix__program-gpu-canvas--ready={programGpuFrameReady}
+                bind:this={programGpuCanvasEl}
+                data-testid="mix-program-gpu-canvas"
+                aria-hidden="true"
+              ></canvas>
               <div class="mix__canvas-grid" aria-hidden="true"></div>
               {#each [...programLayers].reverse() as layer, revIndex (layer.id)}
                 {#if videoMixerStore.isLayerRendered(layer, programLayers)}
@@ -4530,6 +4616,22 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 
   .mix__canvas--program {
     border-color: rgba(255, 77, 94, 0.55);
+  }
+
+  .mix__program-gpu-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    pointer-events: none;
+    z-index: 50;
+    opacity: 0;
+    transition: opacity 120ms ease;
+  }
+
+  .mix__program-gpu-canvas--ready {
+    opacity: 1;
   }
 
   .mix__canvas-grid {

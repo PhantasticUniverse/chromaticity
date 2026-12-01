@@ -551,6 +551,13 @@ impl TwitchStreamProcess {
             .map_or("offline", |s| s.state().label())
     }
 
+    /// Returns `true` while a live stream is accepting video frames (either
+    /// paced program-mix or direct stdin channel).
+    #[must_use]
+    pub fn is_accepting_frames(&self) -> bool {
+        self.frame_tx.is_some() || self.paced.is_some() || self.paced_pending.is_some()
+    }
+
     /// Closes the frame channel (causing the writer thread to close `ffmpeg` stdin),
     /// waits briefly for graceful RTMP `FCUnpublish` shutdown, then kills and reaps.
     ///

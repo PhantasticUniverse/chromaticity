@@ -590,7 +590,7 @@ What changes in the design:
 | ----- | ----- | ------ |
 | 4c-1 | Engine: cached GPU program compositor (texture layers, transform, crop, mirror, opacity, blends / keys, colour grade), tested against golden Canvas2D frames. | Done — see below |
 | 4c-2 | Shell: program thread and clock; Mix sends its layer spec; library scene layers render in Rust; other kinds bridge as webview layer frames; the native output draws the program texture. | Done — see below |
-| 4c-3 | Recorder and stream take the Rust program; the Mix program monitor shows it. | Open |
+| 4c-3 | Recorder and stream take the Rust program; the Mix program monitor shows it. | Done — see below |
 | 4c-4 | Native media: video files and YouTube via ffmpeg rawvideo, images, text (cosmic-text). | Open |
 | 4c-5 | Native live inputs: webcam (nokhwa), screen (ScreenCaptureKit); original scenes replace the five procedural stand-ins. | Open |
 | later | Zero-copy IOSurface import (exemption crate and ADR), HAP GPU upload, linear 16-bit compositing, stylize filters. | Open |
@@ -696,8 +696,43 @@ What changes in the design:
   `cargo clippy --workspace --all-targets -- -D warnings`, `evidence-tag-lint`,
   `syn-prefix-lint`, `cargo hakari verify`, and the full frontend suite.
 - **Unverified:** end-to-end minimised-window soak test in the packaged desktop
-  app on macOS; Vulkan / DX12 paths. Recorder, stream, and the Mix program
-  monitor remain on the webview Canvas2D path until 4c-3.
+  app on macOS; Vulkan / DX12 paths.
+
+### 4c-3 result
+
+- **On-demand single GPU readback + JPEG fan-out (`app/shell/src/program_thread.rs`):**
+  - Added reusable `MAP_READ` staging buffer on `ProgramWorker` and pure-Rust
+    `jpeg-encoder = "0.6"` (`MIT OR Apache-2.0`, zero transitive deps,
+    `ColorType::Rgba` direct encode at quality 82).
+  - Each 30 Hz tick checks whether any CPU consumer is active (`recording_active`,
+    `streaming_active`, `monitor_active` within a 1 s poll window, or 10 fps
+    `replay_due`). When active, one readback + one JPEG encode fans out in-process
+    to `commands::recorder::push_recorder_jpeg_frame_impl` (feeding both the
+    paced MP4 recorder and the 15 s rolling replay ring),
+    `commands::stream::push_stream_frame_impl` (feeding `TwitchStreamProcess`
+    directly at 30 fps even when the main window is minimised), and
+    `AppState::program_jpeg` (`ProgramJpegOutput`).
+  - Zero GPU→CPU readback occurs when only native stage output is open and no
+    replay/recording/stream/monitor tick is due.
+- **Mix program monitor (`app/shell/src/commands/mix.rs`, `src/lib/ipc/mix.ts`,
+  `src/lib/views/Mix.svelte`):**
+  - Added raw-binary `get_mix_program_frame(since_seq)` IPC returning a 16-byte
+    LE header `[seq u64][width u32][height u32]` + JPEG bytes (or empty when
+    unchanged).
+  - `Mix.svelte` activates the shell GPU program thread whenever any of
+    `nativeOutputLive`, `localRecordingActive`, `liveBroadcastStore.isLive`, or
+    `isStudioMode` is true; skips redundant webview JPEG pushes to recorder,
+    stream, and native output while active; and renders the Rust GPU program
+    onto `[data-testid="mix-program-gpu-canvas"]` inside Studio Mode's Program
+    monitor.
+- **Verified locally (Metal):** `cargo test -p chromaticity-app --lib` (includes
+  `worker_encodes_valid_jpeg_and_program_jpeg_output_tracks_monitor_polls`
+  verifying GPU readback → JPEG encode → `zune-jpeg` decode pixel parity and
+  monitor poll-window tracking), `cargo clippy --workspace --all-targets -- -D warnings`,
+  `evidence-tag-lint`, `syn-prefix-lint`, `cargo hakari verify`, and the full
+  frontend suite.
+- **Unverified:** live end-to-end minimised-window recording/Twitch stream soak
+  in the packaged macOS desktop app; Vulkan / DX12 paths.
 
 Deferred, recorded here: simultaneous mic + system capture (one source
 today); a separate Media bus (the macOS tap already captures the app's

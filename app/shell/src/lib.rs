@@ -574,6 +574,7 @@ pub fn run() -> Result<(), tauri::Error> {
             commands::mix::set_mix_program_spec,
             commands::mix::push_mix_layer_frame,
             commands::mix::clear_mix_program,
+            commands::mix::get_mix_program_frame,
             commands::mix::set_mix_layer_stack,
             commands::mix::resolve_youtube_stream,
             commands::feedback::load_scene_feedback,

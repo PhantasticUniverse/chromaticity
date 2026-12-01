@@ -1524,6 +1524,28 @@ pub fn clear_mix_program(state: State<'_, AppState>) {
     crate::program_thread::clear(&state);
 }
 
+/// Poll the latest JPEG-encoded Rust Mix program frame for the Mix program
+/// monitor (milestone 4c-3).
+///
+/// Returns an empty binary response when no newer frame than `since_seq` is
+/// available; otherwise returns a 16-byte little-endian header
+/// `[seq u64][width u32][height u32]` followed by the raw JPEG bytes.
+#[tauri::command]
+pub fn get_mix_program_frame(
+    state: State<'_, AppState>,
+    since_seq: Option<u64>,
+) -> tauri::ipc::Response {
+    let Some((seq, (w, h), jpeg)) = state.program_jpeg.poll(since_seq, Instant::now()) else {
+        return tauri::ipc::Response::new(Vec::new());
+    };
+    let mut buf = Vec::with_capacity(16 + jpeg.len());
+    buf.extend_from_slice(&seq.to_le_bytes());
+    buf.extend_from_slice(&w.to_le_bytes());
+    buf.extend_from_slice(&h.to_le_bytes());
+    buf.extend_from_slice(&jpeg);
+    tauri::ipc::Response::new(buf)
+}
+
 #[cfg(test)]
 #[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod mix_ipc_tests {

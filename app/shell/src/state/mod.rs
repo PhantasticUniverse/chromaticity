@@ -465,6 +465,8 @@ pub struct AppState {
     pub program_mailboxes: crate::program_thread::ProgramBridgeMailboxes,
     /// Zero-copy latest composited program GPU texture for native output (milestone 4c-2).
     pub program_output: crate::program_thread::ProgramTextureOutput,
+    /// Latest JPEG-encoded Mix program frame for the Mix program monitor (milestone 4c-3).
+    pub program_jpeg: crate::program_thread::ProgramJpegOutput,
     /// Frames the webview preview received per second (top-bar FPS).
     pub preview_rate: Mutex<crate::frame_stats::RateMeter>,
     /// Frames the stage output showed per second (top-bar FPS while live).
@@ -618,6 +620,7 @@ impl AppState {
             program_spec: Mutex::new(Vec::new()),
             program_mailboxes: crate::program_thread::ProgramBridgeMailboxes::default(),
             program_output: crate::program_thread::ProgramTextureOutput::default(),
+            program_jpeg: crate::program_thread::ProgramJpegOutput::default(),
             preview_rate: Mutex::new(crate::frame_stats::RateMeter::default()),
             output_rate: Mutex::new(crate::frame_stats::RateMeter::default()),
             clock_sync: Mutex::new(chromaticity_runtime::clock_sync::ClockSyncCoordinator::new()),

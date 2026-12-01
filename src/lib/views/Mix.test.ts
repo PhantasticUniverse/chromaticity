@@ -33,6 +33,7 @@ vi.mock('../ipc/mix', () => ({
   setMixProgramSpec: vi.fn().mockResolvedValue(null),
   pushMixLayerFrame: vi.fn().mockResolvedValue(null),
   clearMixProgram: vi.fn().mockResolvedValue(undefined),
+  getMixProgramFrame: vi.fn().mockResolvedValue(null),
   packRgbaBridgeFrame: vi.fn(() => new Uint8Array()),
 }));
 

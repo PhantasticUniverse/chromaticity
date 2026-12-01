@@ -71,6 +71,17 @@ pub const MAX_BRIDGE_DIM: u32 = 1920;
 /// Largest accepted bridge payload size in bytes (1920 * 1080 * 4 + 12 header).
 pub const MAX_BRIDGE_PAYLOAD_BYTES: usize = (1920 * 1080 * 4) + 12;
 
+/// JPEG quality for recorder, replay ring, stream, and Mix program monitor (4c-3).
+pub const PROGRAM_JPEG_QUALITY: u8 = 82;
+
+/// Minimum interval between replay-ring pushes when neither recording nor
+/// streaming is active (10 fps, matching Mix's previous webview cadence).
+const REPLAY_RING_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long after a `get_mix_program_frame` poll the program thread keeps
+/// producing JPEGs for the Mix program monitor.
+const MONITOR_ACTIVE_WINDOW: Duration = Duration::from_secs(1);
+
 /// 4-byte magic prefix for raw RGBA8 bridge layer payloads:
 /// `[b'R', b'G', b'B', b'A'][width u32 LE][height u32 LE][rgba bytes...]`.
 const RGBA_MAGIC: [u8; 4] = *b"RGBA";
@@ -296,6 +307,76 @@ impl ProgramTextureOutput {
     }
 }
 
+/// Sequence, pixel size, and JPEG bytes of one encoded Mix program frame.
+pub type EncodedProgramFrame = (u64, (u32, u32), Arc<Vec<u8>>);
+
+/// Latest JPEG-encoded Mix program frame shared with the Mix program monitor
+/// (`get_mix_program_frame`, milestone 4c-3).
+#[derive(Debug, Default)]
+pub struct ProgramJpegOutput {
+    latest: Mutex<Option<EncodedProgramFrame>>,
+    last_polled_at: Mutex<Option<Instant>>,
+}
+
+impl ProgramJpegOutput {
+    /// Store the latest encoded JPEG frame for `seq`.
+    pub fn publish(&self, seq: u64, size: (u32, u32), jpeg: Arc<Vec<u8>>) {
+        let mut guard = match self.latest.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *guard = Some((seq, size, jpeg));
+    }
+
+    /// Record a monitor poll at `now` and return the newest frame only when its
+    /// sequence differs from `since_seq`.
+    #[must_use]
+    pub fn poll(&self, since_seq: Option<u64>, now: Instant) -> Option<EncodedProgramFrame> {
+        {
+            let mut polled = match self.last_polled_at.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            *polled = Some(now);
+        }
+        let guard = match self.latest.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let (seq, size, jpeg) = guard.as_ref()?;
+        if since_seq == Some(*seq) {
+            return None;
+        }
+        Some((*seq, *size, Arc::clone(jpeg)))
+    }
+
+    /// Return `true` if a program monitor polled within [`MONITOR_ACTIVE_WINDOW`].
+    #[must_use]
+    pub fn has_recent_reader(&self, now: Instant) -> bool {
+        let polled = match self.last_polled_at.lock() {
+            Ok(g) => *g,
+            Err(p) => *p.into_inner(),
+        };
+        polled.is_some_and(|t| now.saturating_duration_since(t) <= MONITOR_ACTIVE_WINDOW)
+    }
+
+    /// Forget the cached JPEG frame and reader timestamp.
+    pub fn clear(&self) {
+        {
+            let mut guard = match self.latest.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            *guard = None;
+        }
+        let mut polled = match self.last_polled_at.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *polled = None;
+    }
+}
+
 /// Running handle for the Mix program compositor thread.
 pub struct ProgramThreadHandle {
     stop: Arc<AtomicBool>,
@@ -366,6 +447,7 @@ pub fn clear(state: &AppState) {
     }
     state.program_mailboxes.clear();
     state.program_output.clear();
+    state.program_jpeg.clear();
 }
 
 fn start_if_needed(app: &AppHandle) -> Result<(), String> {
@@ -438,6 +520,8 @@ struct ProgramWorker {
     compositor: ProgramCompositor,
     out_buffers: [Arc<wgpu::Texture>; 2],
     out_index: usize,
+    readback_buf: wgpu::Buffer,
+    readback_bpr: u32,
     scene_layers: HashMap<String, CachedSceneLayer>,
     bridge_textures: HashMap<String, CachedBridgeTexture>,
     envelopes: SynAudioEnvelopeBank,
@@ -466,12 +550,23 @@ impl ProgramWorker {
                 view_formats: &[],
             }))
         };
+        let unpadded_bpr = PROGRAM_SIZE.0 * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let readback_bpr = unpadded_bpr.div_ceil(align) * align;
+        let readback_buf = renderer.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("chromaticity-shell mix program readback"),
+            size: u64::from(readback_bpr) * u64::from(PROGRAM_SIZE.1),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
         Self {
             out_buffers: [
                 make_out("chromaticity-shell mix program out a"),
                 make_out("chromaticity-shell mix program out b"),
             ],
             out_index: 0,
+            readback_buf,
+            readback_bpr,
             compositor,
             renderer,
             resource_dir,
@@ -678,6 +773,69 @@ impl ProgramWorker {
         copy_texture(&self.renderer, finished, &dst, PROGRAM_SIZE);
         Ok(dst)
     }
+
+    /// Read back `tex` (`PROGRAM_SIZE`, `Rgba8Unorm`) into the reusable staging
+    /// buffer and encode it to a baseline JPEG for recorder, replay ring,
+    /// stream, and Mix program monitor consumers (milestone 4c-3).
+    fn encode_jpeg(&self, tex: &wgpu::Texture, quality: u8) -> Result<Vec<u8>, String> {
+        let (w, h) = PROGRAM_SIZE;
+        let mut encoder =
+            self.renderer
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("chromaticity-shell mix program readback"),
+                });
+        encoder.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.readback_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.readback_bpr),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.renderer
+            .queue()
+            .submit(std::iter::once(encoder.finish()));
+
+        let slice = self.readback_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.renderer.device().poll(wgpu::PollType::wait());
+        rx.recv()
+            .map_err(|err| format!("program readback channel failed: {err}"))?
+            .map_err(|err| format!("program readback map failed: {err}"))?;
+
+        let mapped = slice.get_mapped_range();
+        let unpadded_bpr = (w * 4) as usize;
+        let padded_bpr = self.readback_bpr as usize;
+        let mut jpeg = Vec::with_capacity(96 * 1024);
+        let encode_res = if padded_bpr == unpadded_bpr {
+            let enc = jpeg_encoder::Encoder::new(&mut jpeg, quality);
+            enc.encode(&mapped, w as u16, h as u16, jpeg_encoder::ColorType::Rgba)
+        } else {
+            let mut tight = Vec::with_capacity(unpadded_bpr * h as usize);
+            for row in 0..(h as usize) {
+                let start = row * padded_bpr;
+                tight.extend_from_slice(&mapped[start..start + unpadded_bpr]);
+            }
+            let enc = jpeg_encoder::Encoder::new(&mut jpeg, quality);
+            enc.encode(&tight, w as u16, h as u16, jpeg_encoder::ColorType::Rgba)
+        };
+        drop(mapped);
+        self.readback_buf.unmap();
+        encode_res.map_err(|err| format!("program jpeg encode failed: {err}"))?;
+        Ok(jpeg)
+    }
 }
 
 fn create_layer_texture(device: &wgpu::Device, size: (u32, u32), label: &str) -> wgpu::Texture {
@@ -761,6 +919,9 @@ fn run_loop(
     let mut worker = ProgramWorker::new(renderer, resource_dir);
     let mut next_tick = Instant::now();
     let mut window_start = Instant::now();
+    let mut last_replay_push = Instant::now()
+        .checked_sub(REPLAY_RING_INTERVAL)
+        .unwrap_or_else(Instant::now);
     let mut frames = 0u32;
     let mut missed_ticks = 0u32;
     let mut tick_cost = Durations::default();
@@ -790,6 +951,7 @@ fn run_loop(
         };
         if layers.is_empty() {
             state.program_output.clear();
+            state.program_jpeg.clear();
             continue;
         }
 
@@ -810,11 +972,48 @@ fn run_loop(
             &inputs.bpm_override,
             |scene_id| crate::commands::osc::resolve_scene_dir(&state, scene_id),
         );
-        tick_cost.push(tick_start.elapsed());
 
         match rendered {
             Ok(tex) => {
-                state.program_output.publish(tex);
+                let seq = state.program_output.publish(Arc::clone(&tex));
+                let recording_active = match state.recorder_output_file.lock() {
+                    Ok(g) => g.is_some(),
+                    Err(p) => p.into_inner().is_some(),
+                };
+                let streaming_active = match state.twitch_stream.lock() {
+                    Ok(g) => g.is_accepting_frames(),
+                    Err(p) => p.into_inner().is_accepting_frames(),
+                };
+                let monitor_active = state.program_jpeg.has_recent_reader(tick_start);
+                let replay_due =
+                    tick_start.saturating_duration_since(last_replay_push) >= REPLAY_RING_INTERVAL;
+
+                if recording_active || streaming_active || monitor_active || replay_due {
+                    match worker.encode_jpeg(&tex, PROGRAM_JPEG_QUALITY) {
+                        Ok(jpeg_bytes) => {
+                            let jpeg = Arc::new(jpeg_bytes);
+                            state
+                                .program_jpeg
+                                .publish(seq, PROGRAM_SIZE, Arc::clone(&jpeg));
+                            if recording_active || replay_due {
+                                last_replay_push = tick_start;
+                                let _ = crate::commands::recorder::push_recorder_jpeg_frame_impl(
+                                    &state, &jpeg,
+                                );
+                            }
+                            if streaming_active {
+                                let _ =
+                                    crate::commands::stream::push_stream_frame_impl(&state, &jpeg);
+                            }
+                        }
+                        Err(err) => {
+                            if errors == 0 {
+                                eprintln!("[chromaticity-shell] mix program jpeg: {err}");
+                            }
+                            errors += 1;
+                        }
+                    }
+                }
                 frames += 1;
             }
             Err(err) => {
@@ -824,6 +1023,7 @@ fn run_loop(
                 errors += 1;
             }
         }
+        tick_cost.push(tick_start.elapsed());
 
         let elapsed = window_start.elapsed();
         if elapsed >= REPORT_EVERY {
@@ -842,6 +1042,7 @@ fn run_loop(
     }
 
     state.program_output.clear();
+    state.program_jpeg.clear();
 }
 
 #[cfg(test)]
@@ -859,9 +1060,9 @@ mod tests {
     use chromaticity_render::{MixLayerSpec, MultipassRenderer, wgpu};
 
     use super::{
-        AudioLinkSource, BRIDGE_FRESH_FOR, BridgeFrame, MAX_SCENE_LAYERS, PROGRAM_SIZE,
-        ProgramBridgeMailboxes, ProgramLayerInput, ProgramTextureOutput, ProgramWorker,
-        parse_bridge_payload,
+        AudioLinkSource, BRIDGE_FRESH_FOR, BridgeFrame, MAX_SCENE_LAYERS, MONITOR_ACTIVE_WINDOW,
+        PROGRAM_JPEG_QUALITY, PROGRAM_SIZE, ProgramBridgeMailboxes, ProgramJpegOutput,
+        ProgramLayerInput, ProgramTextureOutput, ProgramWorker, parse_bridge_payload,
     };
     use crate::render::BpmOverrideState;
 
@@ -1083,5 +1284,72 @@ mod tests {
         assert_eq!(worker.scene_layers.len(), MAX_SCENE_LAYERS);
         let px = read_center_pixel(&renderer, &tex);
         assert_eq!(px[3], 255, "opaque scene output must have alpha 255");
+    }
+
+    #[test]
+    fn worker_encodes_valid_jpeg_and_program_jpeg_output_tracks_monitor_polls() {
+        let Ok(renderer) = MultipassRenderer::new() else {
+            return;
+        };
+        let mut worker = ProgramWorker::new(renderer.share_device(), None);
+        let mailboxes = ProgramBridgeMailboxes::default();
+        let t0 = Instant::now();
+        let frame = parse_bridge_payload(&rgba_payload(4, 4, [30, 220, 60, 255])).unwrap();
+        mailboxes.push("green-layer".into(), frame, t0);
+
+        let layers = vec![ProgramLayerInput {
+            id: "green-layer".into(),
+            scene_id: None,
+            spec: MixLayerSpec::default(),
+            audio_source: None,
+        }];
+        let audio = AudioUniformSnapshot::default();
+        let bpm = BpmOverrideState::default();
+        let tex = worker
+            .render_tick(
+                &layers,
+                &mailboxes,
+                false,
+                t0,
+                0.2,
+                &audio,
+                [0.5; 16],
+                &bpm,
+                |_| None,
+            )
+            .unwrap();
+
+        let jpeg = worker.encode_jpeg(&tex, PROGRAM_JPEG_QUALITY).unwrap();
+        assert!(jpeg.len() > 100);
+        assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+        assert_eq!(&jpeg[jpeg.len() - 2..], &[0xFF, 0xD9]);
+
+        // Decode back via zune-jpeg and confirm center pixel is green.
+        let (decoded_size, rgba) = crate::program_feed::decode_rgba(&jpeg).unwrap();
+        assert_eq!(decoded_size, PROGRAM_SIZE);
+        let center_idx =
+            ((PROGRAM_SIZE.1 / 2) * PROGRAM_SIZE.0 + (PROGRAM_SIZE.0 / 2)) as usize * 4;
+        assert!(
+            rgba[center_idx + 1] > 200 && rgba[center_idx] < 60,
+            "decoded center={:?}",
+            &rgba[center_idx..center_idx + 4]
+        );
+
+        // Verify ProgramJpegOutput poll & reader window tracking.
+        let out = ProgramJpegOutput::default();
+        assert!(!out.has_recent_reader(t0));
+        out.publish(7, PROGRAM_SIZE, Arc::new(jpeg));
+        let first = out.poll(None, t0);
+        assert_eq!(
+            first.as_ref().map(|(s, sz, _)| (*s, *sz)),
+            Some((7, PROGRAM_SIZE))
+        );
+        assert!(out.has_recent_reader(t0));
+        // Same seq returns None (no redundant transfer).
+        assert!(out.poll(Some(7), t0).is_none());
+        // After MONITOR_ACTIVE_WINDOW expires, reader is no longer active.
+        assert!(!out.has_recent_reader(t0 + MONITOR_ACTIVE_WINDOW + Duration::from_millis(50)));
+        out.clear();
+        assert!(out.poll(None, t0).is_none());
     }
 }

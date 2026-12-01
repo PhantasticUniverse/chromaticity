@@ -221,3 +221,37 @@ export async function clearMixProgram(): Promise<void> {
     // Non-fatal outside Tauri.
   }
 }
+
+/** One decoded header + JPEG payload returned by `get_mix_program_frame`. */
+export interface MixProgramFrame {
+  readonly seq: number;
+  readonly width: number;
+  readonly height: number;
+  readonly jpeg: Uint8Array;
+}
+
+/**
+ * Poll the latest JPEG-encoded Rust Mix program frame for the Mix program
+ * monitor (milestone 4c-3). Returns `null` outside Tauri or when no frame newer
+ * than `sinceSeq` is ready.
+ */
+export async function getMixProgramFrame(
+  sinceSeq?: number | null,
+): Promise<MixProgramFrame | null> {
+  if (!isTauri()) return null;
+  try {
+    const raw = await invoke<ArrayBuffer | Uint8Array>('get_mix_program_frame', {
+      sinceSeq: sinceSeq ?? null,
+    });
+    const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+    if (bytes.byteLength <= 16) return null;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, 16);
+    const seq = Number(view.getBigUint64(0, true));
+    const width = view.getUint32(8, true);
+    const height = view.getUint32(12, true);
+    const jpeg = bytes.subarray(16);
+    return { seq, width, height, jpeg };
+  } catch {
+    return null;
+  }
+}
