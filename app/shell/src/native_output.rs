@@ -49,6 +49,16 @@ pub struct NativeOutputHandle {
 }
 
 impl NativeOutputHandle {
+    /// Deterministic lowercase lifecycle state label for diagnostics (`inspect_state_machines`).
+    #[must_use]
+    pub fn state_name(&self) -> &'static str {
+        if self.stop.load(Ordering::Relaxed) {
+            "stopping"
+        } else {
+            "running"
+        }
+    }
+
     /// Ask the loop to stop; the thread is joined off the calling thread so
     /// a caller on the main thread never waits on a vsync.
     pub fn stop(mut self) {

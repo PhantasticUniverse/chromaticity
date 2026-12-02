@@ -932,6 +932,29 @@ impl AppState {
             };
             guard.state_name()
         };
+        let native_output = {
+            let guard = match self.native_output.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.as_ref().map_or("idle", |h| h.state_name())
+        };
+        let mix_program_thread = {
+            let guard = match self.program_thread.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.as_ref().map_or("idle", |h| h.state_name())
+        };
+        let mix_program_layers = {
+            let guard = match self.program_spec.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.len()
+        };
+        let mix_program_mailboxes = self.program_mailboxes.len();
+        let mix_program_texture_ready = self.program_output.latest().is_some();
         serde_json::json!({
             "runtime": runtime,
             "loaded_scene": loaded_scene,
@@ -940,6 +963,11 @@ impl AppState {
             "entitlement": entitlement,
             "recorder": recorder,
             "twitch_stream": twitch_stream,
+            "native_output": native_output,
+            "mix_program_thread": mix_program_thread,
+            "mix_program_layers": mix_program_layers,
+            "mix_program_mailboxes": mix_program_mailboxes,
+            "mix_program_texture_ready": mix_program_texture_ready,
             "midi_learn": midi_learn,
             "midi_perf_listeners": midi_perf_listeners,
             "osc_sender": osc_sender,
@@ -1368,6 +1396,11 @@ mod app_state_pins {
         );
         assert_eq!(initial["crash_resume"], "none");
         assert_eq!(initial["settings_path_installed"], false);
+        assert_eq!(initial["native_output"], "idle");
+        assert_eq!(initial["mix_program_thread"], "idle");
+        assert_eq!(initial["mix_program_layers"], 0);
+        assert_eq!(initial["mix_program_mailboxes"], 0);
+        assert_eq!(initial["mix_program_texture_ready"], false);
 
         // Transition runtime -> running, settings_path -> installed,
         // crash_resume -> recovered, loaded_scene -> demo-kaleido,

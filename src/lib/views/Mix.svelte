@@ -6,13 +6,11 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import { onDestroy, onMount } from 'svelte';
 
   import {
-    clearMixProgram,
     getGpuCostTelemetry,
     getMixProgramFrame,
     packRgbaBridgeFrame,
     pushMixLayerFrame,
     setAdaptiveScaleEnabled,
-    setMixProgramSpec,
     stageMixMediaFile,
     type GpuCostTelemetryDto,
     type MixProgramLayerDto,
@@ -40,6 +38,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   } from '../stores/liveBroadcast.svelte';
   import { liveMediaStore } from '../stores/liveMedia.svelte';
   import { loadedSceneStore } from '../stores/loadedScene.svelte';
+  import { mixProgramStore } from '../stores/mixProgram.svelte';
   import {
     BLEND_MODE_OPTIONS,
     DEFAULT_SHADER_SCENE_ID,
@@ -267,8 +266,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         });
     }
     const shouldPushRecorder =
-      !nativeProgramActive && (localRecordingActive || now - lastReplayRingPushAt >= 100);
-    const shouldPushProgram = nativeOutputLive && !nativeProgramActive;
+      !mixProgramStore.isActive && (localRecordingActive || now - lastReplayRingPushAt >= 100);
+    const shouldPushProgram = nativeOutputLive && !mixProgramStore.isActive;
     if (
       (shouldPushRecorder || shouldPushProgram) &&
       !recorderPushInFlight &&
@@ -305,17 +304,10 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   /** The stage output window is open and drawn natively, so it shows the
    *  program frames Mix sends; followed once a second. */
   let nativeOutputLive = $state(false);
-  /** True once `setMixProgramSpec` activates the 4c-2/4c-3 shell GPU program thread. */
-  let nativeProgramActive = false;
-  let nativeProgramLive = $state(false);
   let programGpuCanvasEl = $state<HTMLCanvasElement | null>(null);
-  let programGpuFrameReady = $state(false);
   let stagedLocalMediaPath = $state<string | null>(null);
-  /** Layer IDs rendered natively as `.chroma` scenes in Rust (skip bridge push). */
-  let nativeSceneLayerIds = new Set<string>();
   let bridgeScratchCanvas: HTMLCanvasElement | null = null;
   const bridgePushInFlight: Record<string, boolean> = {};
-  let lastSyncedProgramJson = '';
 
   function serializeMixProgramLayers(sourceLayers: readonly MixLayer[]): MixProgramLayerDto[] {
     const out: MixProgramLayerDto[] = [];
@@ -485,48 +477,23 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }
 
   $effect(() => {
-    const live =
-      nativeOutputLive || localRecordingActive || liveBroadcastStore.isLive || isStudioMode;
+    const consumers = {
+      nativeOutput: nativeOutputLive,
+      recording: localRecordingActive,
+      streaming: liveBroadcastStore.isLive,
+      studioMonitor: isStudioMode,
+    };
     const sourceLayers = isStudioMode ? videoMixerStore.programLayers : videoMixerStore.layers;
-    if (!live) {
-      if (nativeProgramActive) {
-        nativeProgramActive = false;
-        nativeProgramLive = false;
-        programGpuFrameReady = false;
-        nativeSceneLayerIds = new Set();
-        lastSyncedProgramJson = '';
-        void clearMixProgram();
-      }
-      return;
-    }
     const dtos = serializeMixProgramLayers(sourceLayers);
-    const serialized = JSON.stringify(dtos);
-    if (serialized === lastSyncedProgramJson && nativeProgramActive) return;
-    lastSyncedProgramJson = serialized;
-    void setMixProgramSpec(dtos).then((nativeIds) => {
-      if (disposed) return;
-      const stillLive =
-        nativeOutputLive || localRecordingActive || liveBroadcastStore.isLive || isStudioMode;
-      if (!stillLive) return;
-      if (nativeIds !== null) {
-        nativeProgramActive = true;
-        nativeProgramLive = true;
-        nativeSceneLayerIds = new Set(nativeIds);
-      } else {
-        nativeProgramActive = false;
-        nativeProgramLive = false;
-        programGpuFrameReady = false;
-        nativeSceneLayerIds = new Set();
-      }
-    });
+    mixProgramStore.sync(consumers, dtos);
   });
 
   // Milestone 4c-3: when Studio Mode is active and the shell GPU program thread
   // is running, poll its JPEG frames and render them onto the Program monitor
   // canvas so the operator sees the exact Rust compositor output.
   $effect(() => {
-    if (!isStudioMode || !nativeProgramLive || typeof requestAnimationFrame !== 'function') {
-      programGpuFrameReady = false;
+    if (!isStudioMode || !mixProgramStore.isActive || typeof requestAnimationFrame !== 'function') {
+      mixProgramStore.clearMonitorFrameReady();
       return;
     }
     let active = true;
@@ -558,7 +525,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
             const ctx = canvas.getContext('2d');
             if (ctx) {
               ctx.drawImage(bitmap, 0, 0, frame.width, frame.height);
-              programGpuFrameReady = true;
+              mixProgramStore.markMonitorFramePainted(frame.seq);
             }
             bitmap.close();
           })
@@ -578,7 +545,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       if (rafId !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(rafId);
       }
-      programGpuFrameReady = false;
+      mixProgramStore.clearMonitorFrameReady();
     };
   });
 
@@ -922,7 +889,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           pulse,
           isTextLayer ? programLayerText(layer, layerEl?.textContent) : undefined,
         );
-        if (nativeProgramActive && !nativeSceneLayerIds.has(layer.id)) {
+        if (mixProgramStore.isActive && !mixProgramStore.isLayerNative(layer.id)) {
           pushBridgeLayerFrame(layer, layerEl, width, height);
         }
       }
@@ -952,7 +919,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         const canvas = compositeStageToCanvas(width, height);
         // Milestone 4c-3: when the shell GPU program thread is active, it feeds
         // `twitch_stream` directly at 30 fps even while the window is minimised.
-        if (!nativeProgramActive && canvas !== null && typeof canvas.toBlob === 'function') {
+        if (!mixProgramStore.isActive && canvas !== null && typeof canvas.toBlob === 'function') {
           framePushInFlight = true;
           try {
             canvas.toBlob(
@@ -1110,12 +1077,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     }
     // Closing Mix sends the native output back to the scene, even when it
     // is set to hold the last Mix frame.
-    nativeProgramActive = false;
-    nativeProgramLive = false;
-    programGpuFrameReady = false;
-    nativeSceneLayerIds = new Set();
-    lastSyncedProgramJson = '';
-    void clearMixProgram();
+    mixProgramStore.clear();
     void clearProgramFrame();
     if (bridgeScratchCanvas !== null) {
       bridgeScratchCanvas.width = 0;
@@ -2475,8 +2437,9 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           <div class="mix__monitor-frame" data-testid="mix-program-monitor">
             <div class="mix__monitor-bar">
               <span class="mix__tally mix__tally--program">PROGRAM · ON AIR</span>
-              <span class="mix__monitor-readout">
-                Cuts: {videoMixerStore.transitionCount} · {programLayers.length} layers
+              <span class="mix__monitor-readout" data-testid="mix-program-engine-badge">
+                {mixProgramStore.hudBadgeLabel} · Cuts: {videoMixerStore.transitionCount} · {programLayers.length}
+                layers
               </span>
             </div>
 
@@ -2487,7 +2450,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
             >
               <canvas
                 class="mix__program-gpu-canvas"
-                class:mix__program-gpu-canvas--ready={programGpuFrameReady}
+                class:mix__program-gpu-canvas--ready={mixProgramStore.isMonitorFrameReady}
                 bind:this={programGpuCanvasEl}
                 data-testid="mix-program-gpu-canvas"
                 aria-hidden="true"

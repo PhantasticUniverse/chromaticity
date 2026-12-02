@@ -284,6 +284,22 @@ impl ProgramBridgeMailboxes {
         };
         guard.clear();
     }
+
+    /// Number of active per-layer bridge mailboxes currently populated.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        let guard = match self.slots.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.len()
+    }
+
+    /// Return `true` when no bridge mailboxes are populated.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// Zero-copy latest composited program texture published by the program thread
@@ -404,6 +420,16 @@ pub struct ProgramThreadHandle {
 }
 
 impl ProgramThreadHandle {
+    /// Deterministic lowercase lifecycle state label for diagnostics (`inspect_state_machines`).
+    #[must_use]
+    pub fn state_name(&self) -> &'static str {
+        if self.stop.load(Ordering::Relaxed) {
+            "stopping"
+        } else {
+            "running"
+        }
+    }
+
     /// Signal the program thread to exit and join it asynchronously off the
     /// calling thread so IPC/main-thread callers never stall.
     pub fn stop(mut self) {
