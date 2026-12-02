@@ -115,6 +115,12 @@ development. Highlights since initial scaffolding:
   Visualizer Window controls and redacted JSON Support Bundle export in
   Settings, wired real preview pause and PNG screenshot download in Author, and
   honestly badged planned Spout/NDI and playlist automation controls.
+- Milestone 5b live-show & broadcast parity: scene-scoped disk preset banks
+  (`PresetStoreV2` with legacy v1 migration) hydrated on scene load, 32 shader
+  control channels (`chroma_Ctrl0..7`), stereo pan and noise-gate/compressor
+  flags on broadcast mixer buses, 10 Hz live backend `BroadcastMixer` meters
+  in Mix, per-layer webcam index sync, and Studio Mode GPU dissolve (`Fade ->
+  Program` + manual T-bar).
 - OSC sender allowlist and rate limits (ADR-013 §2–3): **Allowed senders** in
   the OSC view takes addresses or CIDR blocks and drops datagrams from anyone
   else; each OSC address is limited to 100 msg/s and the adapter to 1000 msg/s.

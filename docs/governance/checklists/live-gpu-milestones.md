@@ -824,6 +824,29 @@ What changes in the design:
   `webcamIndex`, and honestly badged planned Spout/NDI and playlist automation
   controls.
 
+### Milestone 5b — Live-Show & Broadcast Parity (`f52d353`, `5cd0b52`, Studio Mode T-bar)
+
+- **Scene-scoped disk presets (`f52d353`):** Upgraded `presets.json` in
+  `app/shell/src/commands/preset.rs` to versioned `PresetStoreV2` with
+  per-scene preset banks hydrated automatically on `load_scene` while
+  preserving backward-compatible loading of legacy v1 global presets.
+- **32 shader control channels (`f52d353`):** Lifted the hardcoded 16-control
+  ceiling to `MAX_SHADER_CONTROLS = 32` (`chroma_Ctrl0..7`) across `render.rs`,
+  `syn_compat.rs`, `commands/render.rs`, and `program_thread.rs`.
+- **Live Mix audio meters, dynamics IPC & camera index (`5cd0b52`):** Exposed
+  stereo `pan`, `gate_enabled`, and `compressor_enabled` on
+  `BroadcastBusStatusDto` / `set_broadcast_bus_config`, wired 10 Hz real
+  backend `BroadcastMixer` meters into `Mix.svelte`, and synced selected webcam
+  device index to `MixLayer.webcamIndex` for native `nokhwa` capture.
+- **Mix Studio Mode GPU dissolve & manual T-bar:** Added `transitionProgress` /
+  `blendedProgramLayers` in `videoMixerStore` plus a 600 ms `Fade -> Program`
+  button and manual T-bar slider in `Mix.svelte` feeding `ProgramCompositor`.
+- **Track 2 (Syphon M4d) readiness note:** Confirmed empirically that this host
+  uses `/Library/Developer/CommandLineTools` without full Xcode (`xcodebuild`),
+  and `/Library/Frameworks/Syphon.framework` is not installed; building/linking
+  `Syphon.framework` requires Xcode or a prebuilt framework at
+  `SYPHON_FRAMEWORK_PATH`.
+
 Deferred, recorded here: simultaneous mic + system capture (one source
 today); a separate Media bus (the macOS tap already captures the app's
 own webview audio, so it would double); Mix meters from the backend
