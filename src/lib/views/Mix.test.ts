@@ -139,8 +139,11 @@ describe('Mix view', () => {
     const bus = (id: string, gain_db: number, muted: boolean) => ({
       id,
       gain_db,
+      pan: 0,
       muted,
       solo: false,
+      gate_enabled: false,
+      compressor_enabled: false,
       rms_left: 0,
       rms_right: 0,
       peak_left: 0,

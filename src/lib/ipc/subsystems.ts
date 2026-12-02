@@ -6,8 +6,11 @@ import { invoke } from '@tauri-apps/api/core';
 export interface BroadcastBusStatusDto {
   readonly id: string;
   readonly gain_db: number;
+  readonly pan: number;
   readonly muted: boolean;
   readonly solo: boolean;
+  readonly gate_enabled: boolean;
+  readonly compressor_enabled: boolean;
   readonly rms_left: number;
   readonly rms_right: number;
   readonly peak_left: number;
@@ -62,12 +65,20 @@ export async function setBroadcastBusConfig(
   gainDb: number,
   muted: boolean,
   solo: boolean,
+  options?: {
+    readonly pan?: number;
+    readonly gateEnabled?: boolean;
+    readonly compressorEnabled?: boolean;
+  },
 ): Promise<BroadcastMixerStatusDto> {
   return invoke<BroadcastMixerStatusDto>('set_broadcast_bus_config', {
     busId,
     gainDb,
     muted,
     solo,
+    pan: options?.pan ?? null,
+    gateEnabled: options?.gateEnabled ?? null,
+    compressorEnabled: options?.compressorEnabled ?? null,
   });
 }
 

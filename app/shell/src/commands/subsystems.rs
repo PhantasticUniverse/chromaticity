@@ -12,7 +12,7 @@
 #![forbid(unsafe_code)]
 
 use crate::state::AppState;
-use chromaticity_audio::mixer::{BusConfig, BusId};
+use chromaticity_audio::mixer::{BusConfig, BusId, DynamicsConfig};
 use chromaticity_runtime::cue_runner::{CueRunnerState, FootswitchAction};
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -22,8 +22,11 @@ use tauri::State;
 pub struct BroadcastBusStatusDto {
     pub id: String,
     pub gain_db: f32,
+    pub pan: f32,
     pub muted: bool,
     pub solo: bool,
+    pub gate_enabled: bool,
+    pub compressor_enabled: bool,
     pub rms_left: f32,
     pub rms_right: f32,
     pub peak_left: f32,
@@ -104,8 +107,11 @@ fn build_mixer_status(app: &AppState) -> BroadcastMixerStatusDto {
             BroadcastBusStatusDto {
                 id: label.to_string(),
                 gain_db: cfg.gain_db,
+                pan: cfg.pan,
                 muted: cfg.muted,
                 solo: cfg.solo,
+                gate_enabled: cfg.dynamics.is_some_and(|d| d.gate_enabled),
+                compressor_enabled: cfg.dynamics.is_some_and(|d| d.compressor_enabled),
                 rms_left: meter.left_rms,
                 rms_right: meter.right_rms,
                 peak_left: meter.left_peak,
@@ -165,14 +171,19 @@ pub fn get_broadcast_mixer_status(
     Ok(build_mixer_status(app_state.inner()))
 }
 
-/// Update gain, mute, and solo state on one broadcast audio mixer bus.
+/// Update gain, mute, solo, and optional pan / dynamics flags on one broadcast
+/// audio mixer bus.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn set_broadcast_bus_config(
     app_state: State<'_, AppState>,
     bus_id: String,
     gain_db: f32,
     muted: bool,
     solo: bool,
+    pan: Option<f32>,
+    gate_enabled: Option<bool>,
+    compressor_enabled: Option<bool>,
 ) -> Result<BroadcastMixerStatusDto, String> {
     let parsed = parse_bus_id(&bus_id)?;
     {
@@ -184,6 +195,29 @@ pub fn set_broadcast_bus_config(
         cfg.gain_db = gain_db;
         cfg.muted = muted;
         cfg.solo = solo;
+        if let Some(p) = pan {
+            if p.is_finite() {
+                cfg.pan = p.clamp(-1.0, 1.0);
+            }
+        }
+        if gate_enabled.is_some() || compressor_enabled.is_some() {
+            let mut dyn_cfg = cfg.dynamics.unwrap_or_else(|| DynamicsConfig {
+                gate_enabled: false,
+                compressor_enabled: false,
+                ..DynamicsConfig::default()
+            });
+            if let Some(g) = gate_enabled {
+                dyn_cfg.gate_enabled = g;
+            }
+            if let Some(c) = compressor_enabled {
+                dyn_cfg.compressor_enabled = c;
+            }
+            cfg.dynamics = if dyn_cfg.gate_enabled || dyn_cfg.compressor_enabled {
+                Some(dyn_cfg.sanitized())
+            } else {
+                None
+            };
+        }
         mixer.configure_bus(parsed, cfg);
     }
     Ok(build_mixer_status(app_state.inner()))

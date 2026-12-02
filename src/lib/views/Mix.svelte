@@ -1247,6 +1247,35 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   let lastMeterTickMs = 0;
   let meterRafId: number | null = null;
 
+  /** Real per-bus peak/RMS amplitudes polled from Rust `BroadcastMixer` (10 Hz). */
+  let backendBusMeters = $state<Record<string, number> | null>(null);
+
+  $effect(() => {
+    let active = true;
+    const pollMeters = (): void => {
+      void getBroadcastMixerStatus()
+        .then((status) => {
+          if (!active) return;
+          const next: Record<string, number> = {};
+          for (const bus of status.buses) {
+            const rms = Math.max(bus.rms_left, bus.rms_right);
+            const peak = Math.max(bus.peak_left, bus.peak_right);
+            next[bus.id] = Math.max(rms, peak * 0.85);
+          }
+          backendBusMeters = next;
+        })
+        .catch(() => {
+          // Browser-only preview without Tauri backend.
+        });
+    };
+    pollMeters();
+    const timer = setInterval(pollMeters, 100);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  });
+
   function rawChannelMeterTarget(channel: {
     readonly id: string;
     readonly gain: number;
@@ -1256,14 +1285,14 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }): number {
     const anySolo = videoMixerStore.audioChannels.some((ch) => ch.solo);
     if (channel.muted || (anySolo && !channel.solo)) return 0;
+    if (backendBusMeters !== null && channel.id in backendBusMeters) {
+      return linearToMeterRatio(backendBusMeters[channel.id]);
+    }
     const snap = liveAudioSnap;
     if (snap && channel.id === 'master') {
       const amp = Math.max(snap.rms, snap.peak * 0.85) * channel.gain;
       return linearToMeterRatio(amp);
     }
-    // Mic, YouTube/Media, and Alerts do not yet have dedicated capture
-    // analysers; return 0 honestly instead of mirroring Master or fabricating
-    // synthetic bars.
     return 0;
   }
 
@@ -1307,8 +1336,10 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   $effect(() => {
     const _snap = liveAudioSnap;
     const _channels = videoMixerStore.audioChannels;
+    const _backend = backendBusMeters;
     void _snap;
     void _channels;
+    void _backend;
     const now = typeof performance !== 'undefined' ? performance.now() : 0;
     if (meterRafId === null) {
       stepAllMeters(now);
@@ -1843,8 +1874,16 @@ SPDX-FileCopyrightText: 2026 Chromaticity
               data-testid="mix-camera-select"
               value={liveMediaStore.selectedCameraId}
               onchange={(e) => {
-                const nextId = (e.currentTarget as HTMLSelectElement).value;
+                const selectEl = e.currentTarget as HTMLSelectElement;
+                const nextId = selectEl.value;
                 liveMediaStore.setSelectedCameraId(nextId);
+                if (selectedLayer?.kind === 'webcam') {
+                  const camIdx = Math.max(
+                    0,
+                    liveMediaStore.videoDevices.findIndex((cam) => cam.deviceId === nextId),
+                  );
+                  videoMixerStore.setLayerWebcamIndex(selectedLayer.id, camIdx);
+                }
                 if (webcamStream !== null) {
                   void liveMediaStore.startWebcam(nextId);
                 }
