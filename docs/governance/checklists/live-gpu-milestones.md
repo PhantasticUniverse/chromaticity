@@ -805,6 +805,25 @@ What changes in the design:
 - **Unverified:** physical webcam hardware capture and macOS TCC screen-capture
   permission flow inside a packaged `.app` bundle; Vulkan / DX12 paths.
 
+### Post-5a Wave 5 audit & state-machine hardening (`510e56b`, `4fd7397`, `a6ade59`)
+
+- Replaced view-local async flags in `Mix.svelte` and `Author.svelte` with
+  explicit registered Svelte 5 state machines (`mixProgramStore`,
+  `stageOutputStatusStore`, `authorWorkspaceStore` — 31 frontend state machines
+  total) and added a live `GPU NATIVE / GPU SYNC / WEBVIEW FALLBACK / STANDBY`
+  badge to Mix Studio Mode's Program monitor.
+- Widened `AppState::inspect_state_machines_snapshot()` to 26 deterministic
+  fields covering every shell subsystem (`native_output`, `mix_program_*`,
+  `adaptive_scale_*`, `scene_media`, `broadcast_mixer_hz`, `clock_sync_source`,
+  `dmx_non_zero_channels`, `cue_runner`, `data_ingest_sources`,
+  `observability_events`) and backed `list_camera_devices` with `nokhwa::query`
+  plus safe adapter fallback.
+- Wired live Visualizer Window buttons and redacted JSON Support Bundle export
+  in `Settings.svelte`, wired preview `paused` + PNG screenshot capture in
+  `Author.svelte`, moved Mix staged local media paths to a per-layer map with
+  `webcamIndex`, and honestly badged planned Spout/NDI and playlist automation
+  controls.
+
 Deferred, recorded here: simultaneous mic + system capture (one source
 today); a separate Media bus (the macOS tap already captures the app's
 own webview audio, so it would double); Mix meters from the backend
@@ -821,7 +840,7 @@ mixer instead of the frontend snapshot.
   recently used consumer's history.
 - `CachedMultipass` allocates a readback buffer per call and exposes no
   final-texture accessor yet; milestone 1 (native swapchain) needs one.
-- Feedback is verified with a synthetic trail scene; all 26 bundled scenes
+- Feedback is verified with a synthetic trail scene; all 31 bundled scenes
   declare `"PASSES": []`. Whether `import_syn_scene` carries `PERSISTENT`
   through to the imported `scene.json` has not been checked.
 

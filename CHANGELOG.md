@@ -48,10 +48,10 @@ development. Highlights since initial scaffolding:
 - Experimental native output (Settings → Graphics → Native output, off by
   default): the stage output window is drawn straight from the GPU, with no
   frame readback or IPC copy, at the display's refresh rate and Retina size.
-  The Mix program feed is not shown in this mode yet. The output window has
-  no controls of its own in this mode: a fullscreen toggle next to LIVE OUT
-  in the top bar (or Ctrl-Cmd-F on the focused output) handles fullscreen.
-  The pointer is hidden over the output while it is fullscreen.
+  The output window has no controls of its own in this mode: a fullscreen
+  toggle next to LIVE OUT in the top bar (or Ctrl-Cmd-F on the focused output)
+  handles fullscreen. The pointer is hidden over the output while it is
+  fullscreen.
 - Local recordings (REC) carry audio: the program mix from the broadcast
   mixer, recorded with the video on one clock (H.264 + AAC in fragmented
   MP4). The mixer is now fed the live input's real audio, resampled to
@@ -94,6 +94,27 @@ development. Highlights since initial scaffolding:
   before the single frame readback instead of a CPU loop after it (13.5 ms →
   under 0.1 ms extra at 1280×720 on the dev Mac). Output matches the previous
   CPU pass within one 8-bit step per channel.
+- Native Rust GPU Mix compositor (`ProgramCompositor` + 30 Hz `ProgramWorker`
+  with macOS App Nap guard, zero `unsafe`): composites up to 16 layers
+  (up to 4 concurrent `.chroma` shaders, `cosmic-text` overlays, `image`
+  PNG/JPEG/WebP/GIF, `ffmpeg` local video & YouTube streams, `nokhwa` webcam,
+  and macOS `avfoundation` screen capture) directly on the GPU, handing off
+  zero-copy textures to native stage output and fanning out a single on-demand
+  JPEG readback to REC, 15 s rolling replay, Twitch RTMP stream, and Studio
+  Mode's Program monitor even when the main window is minimised.
+- GPU Quad Mirror & Stylize FX (`vignette`, `chromatic_aberration`,
+  `scanlines`, and audio-linked RGB split) in `ProgramCompositor`, plus
+  `localStorage`-persisted Mix Scene Collections with JSON import/export.
+- 31 Metal-verified bundled `.chroma` scenes (replacing all 5 Mix procedural
+  stand-ins with original audio-reactive shaders) and a complete visual catalog
+  in `docs/reference/scenes-and-shaders.md`.
+- Explicit state machines & diagnostics upgrades: registered `mixProgramStore`,
+  `stageOutputStatusStore`, and `authorWorkspaceStore` (31 frontend state
+  machines total), widened `inspect_state_machines` to 26 shell telemetry
+  fields, backed `list_camera_devices` with `nokhwa::query`, wired live
+  Visualizer Window controls and redacted JSON Support Bundle export in
+  Settings, wired real preview pause and PNG screenshot download in Author, and
+  honestly badged planned Spout/NDI and playlist automation controls.
 - OSC sender allowlist and rate limits (ADR-013 §2–3): **Allowed senders** in
   the OSC view takes addresses or CIDR blocks and drops datagrams from anyone
   else; each OSC address is limited to 100 msg/s and the adapter to 1000 msg/s.
