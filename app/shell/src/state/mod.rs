@@ -955,6 +955,70 @@ impl AppState {
         };
         let mix_program_mailboxes = self.program_mailboxes.len();
         let mix_program_texture_ready = self.program_output.latest().is_some();
+        let adaptive_scale_enabled = self
+            .adaptive_scale_enabled
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let adaptive_scale_tier = {
+            let guard = match self.adaptive_scale.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.tier().label()
+        };
+        let scene_media = {
+            let guard = match self.scene_media.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if guard.frame.is_some() {
+                "active"
+            } else {
+                "empty"
+            }
+        };
+        let broadcast_mixer_hz = {
+            let guard = match self.broadcast_mixer.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.sample_rate_hz()
+        };
+        let clock_sync_source = {
+            let guard = match self.clock_sync.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let elapsed_ms = self.started_at.elapsed().as_millis() as u64;
+            format!("{:?}", guard.resolve(elapsed_ms).source)
+        };
+        let dmx_non_zero_channels = {
+            let guard = match self.dmx_universe.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.channels().iter().filter(|&&v| v > 0).count()
+        };
+        let cue_runner = {
+            let guard = match self.cue_runner.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            match guard.state() {
+                chromaticity_runtime::cue_runner::CueRunnerState::Empty => "empty",
+                chromaticity_runtime::cue_runner::CueRunnerState::Ready { .. } => "ready",
+                chromaticity_runtime::cue_runner::CueRunnerState::Transitioning { .. } => {
+                    "transitioning"
+                }
+            }
+        };
+        let data_ingest_sources = {
+            let guard = match self.data_ingest.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.sources().len()
+        };
+        let observability_events = self.observability_emitter.len();
         serde_json::json!({
             "runtime": runtime,
             "loaded_scene": loaded_scene,
@@ -968,6 +1032,15 @@ impl AppState {
             "mix_program_layers": mix_program_layers,
             "mix_program_mailboxes": mix_program_mailboxes,
             "mix_program_texture_ready": mix_program_texture_ready,
+            "adaptive_scale_enabled": adaptive_scale_enabled,
+            "adaptive_scale_tier": adaptive_scale_tier,
+            "scene_media": scene_media,
+            "broadcast_mixer_hz": broadcast_mixer_hz,
+            "clock_sync_source": clock_sync_source,
+            "dmx_non_zero_channels": dmx_non_zero_channels,
+            "cue_runner": cue_runner,
+            "data_ingest_sources": data_ingest_sources,
+            "observability_events": observability_events,
             "midi_learn": midi_learn,
             "midi_perf_listeners": midi_perf_listeners,
             "osc_sender": osc_sender,
@@ -1401,6 +1474,15 @@ mod app_state_pins {
         assert_eq!(initial["mix_program_layers"], 0);
         assert_eq!(initial["mix_program_mailboxes"], 0);
         assert_eq!(initial["mix_program_texture_ready"], false);
+        assert_eq!(initial["adaptive_scale_enabled"], true);
+        assert!(initial["adaptive_scale_tier"].is_string());
+        assert_eq!(initial["scene_media"], "empty");
+        assert_eq!(initial["broadcast_mixer_hz"], 48_000);
+        assert!(initial["clock_sync_source"].is_string());
+        assert_eq!(initial["dmx_non_zero_channels"], 0);
+        assert_eq!(initial["cue_runner"], "empty");
+        assert_eq!(initial["data_ingest_sources"], 0);
+        assert_eq!(initial["observability_events"], 0);
 
         // Transition runtime -> running, settings_path -> installed,
         // crash_resume -> recovered, loaded_scene -> demo-kaleido,

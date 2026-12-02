@@ -37,32 +37,56 @@
 //! enumeration follows the per-platform unsafe-binding follow-up PRs).
 
 use chromaticity_camera_adapter::{CameraAdapter, NokhwaInputAdapter};
-use chromaticity_ui_bridge::CameraDevicePayload;
+use chromaticity_ui_bridge::{CameraDeviceKindPayload, CameraDevicePayload};
+
+fn classify_camera_kind(display_name: &str) -> CameraDeviceKindPayload {
+    let lower = display_name.to_ascii_lowercase();
+    if lower.contains("continuity") || lower.contains("iphone") || lower.contains("ipad") {
+        CameraDeviceKindPayload::Continuity
+    } else if lower.contains("virtual")
+        || lower.contains("obs")
+        || lower.contains("ndi")
+        || lower.contains("snap")
+        || lower.contains("epoccam")
+    {
+        CameraDeviceKindPayload::Virtual
+    } else if lower.contains("facetime")
+        || lower.contains("built-in")
+        || lower.contains("integrated")
+        || lower.contains("macbook")
+    {
+        CameraDeviceKindPayload::BuiltIn
+    } else {
+        CameraDeviceKindPayload::External
+    }
+}
 
 /// Enumerate available camera devices.
 ///
-/// Returns one [`CameraDevicePayload`] per device surfaced by the
-/// platform-default [`NokhwaInputAdapter`]. The current implementation
-/// returns an empty vec (the adapter scaffold's documented stub posture)
-/// until the per-platform nokhwa enumeration arms land in follow-up
-/// policy-scoped PRs — see the module-level prose for the narrowing
-/// rationale. The frontend store treats an empty vec as the "no cameras
-/// available" empty-state branch with the permission-grant guidance
-/// copy.
-///
-/// Errors surface as `Err(String)` so the frontend store can render an
-/// operator-facing error banner without leaking adapter internals; the
-/// stub path never errors today.
-///
-/// Sync (not `async`) per the project's existing Tauri command shape —
-/// the underlying [`CameraAdapter::enumerate`] call is a non-blocking
-/// stub today and per ADR-005 will remain a fast adapter-side method
-/// once the per-platform backends wire (the heavy lifting lives on the
-/// per-frame poll path, not the device-list path). Tauri 2 dispatches
-/// sync commands on a worker pool, so this does not block the UI
-/// thread.
+/// Queries the platform camera backend via `nokhwa::query(ApiBackend::Auto)`
+/// so Mix and Sources see real connected cameras (matching Milestone 4c-5's
+/// `NativeWebcamCapture`). Falls back cleanly to [`NokhwaInputAdapter::enumerate`]
+/// if the platform backend cannot be queried (e.g. headless CI or denied
+/// camera permissions) so the frontend can render its empty/permission state
+/// without crashing.
 #[tauri::command]
 pub fn list_camera_devices() -> Result<Vec<CameraDevicePayload>, String> {
+    if let Ok(cameras) = nokhwa::query(nokhwa::utils::ApiBackend::Auto) {
+        let payloads: Vec<CameraDevicePayload> = cameras
+            .into_iter()
+            .map(|info| {
+                let display_name = info.human_name();
+                let kind = classify_camera_kind(&display_name);
+                CameraDevicePayload {
+                    device_id: info.index().to_string(),
+                    display_name,
+                    kind,
+                }
+            })
+            .collect();
+        return Ok(payloads);
+    }
+
     let adapter = NokhwaInputAdapter::new();
     let summaries = adapter
         .enumerate()
@@ -76,24 +100,40 @@ pub fn list_camera_devices() -> Result<Vec<CameraDevicePayload>, String> {
 #[cfg(test)]
 #[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod tests {
-    //! Evidence: EV-INTEGRATION-MATRIX (T1) — pins the empty-vec stub
-    //! posture documented in the module-level prose for the camera
-    //! arm: with the per-platform enumeration arms not yet wired, the
-    //! command surface returns an empty vec rather than erroring, so
-    //! the frontend's "no cameras found" empty-state branch fires.
+    //! Evidence: EV-INTEGRATION-MATRIX (T1) — verifies camera enumeration via
+    //! nokhwa with safe fallback and deterministic device-kind classification.
 
     use super::*;
 
     #[test]
-    fn list_camera_devices_returns_empty_vec_under_scaffold_stub() {
-        // The Phase-2-PR-1 NokhwaInputAdapter scaffold documents an
-        // empty enumeration as the contract until the per-platform
-        // backends wire end-to-end. The IPC handler must surface that
-        // verbatim — no error injection, no fabricated device.
-        let result = list_camera_devices().expect("stub must not error");
-        assert!(
-            result.is_empty(),
-            "expected empty vec under scaffold stub, got {result:?}",
+    fn list_camera_devices_succeeds_without_panicking() {
+        let result = list_camera_devices().expect("camera enumeration must not error");
+        for dev in &result {
+            assert!(!dev.device_id.is_empty(), "device_id must be non-empty");
+            assert!(
+                !dev.display_name.is_empty(),
+                "display_name must be non-empty"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_camera_kind_maps_common_camera_names() {
+        assert_eq!(
+            classify_camera_kind("FaceTime HD Camera"),
+            CameraDeviceKindPayload::BuiltIn
+        );
+        assert_eq!(
+            classify_camera_kind("OBS Virtual Camera"),
+            CameraDeviceKindPayload::Virtual
+        );
+        assert_eq!(
+            classify_camera_kind("iPhone Continuity Camera"),
+            CameraDeviceKindPayload::Continuity
+        );
+        assert_eq!(
+            classify_camera_kind("Logitech C920"),
+            CameraDeviceKindPayload::External
         );
     }
 }
