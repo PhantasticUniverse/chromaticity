@@ -45,6 +45,65 @@ struct PresetSnapshotDisk {
 
 type PresetBankDisk = BTreeMap<u32, PresetSnapshotDisk>;
 
+/// Versioned preset persistence container supporting both legacy global
+/// presets (`global`) and scene-scoped preset banks (`scenes[scene_id]`).
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+struct PresetStoreV2 {
+    version: u32,
+    #[serde(default)]
+    global: PresetBankDisk,
+    #[serde(default)]
+    scenes: BTreeMap<String, PresetBankDisk>,
+}
+
+fn load_preset_store(path: &Path) -> PresetStoreV2 {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return PresetStoreV2 {
+            version: 2,
+            ..Default::default()
+        };
+    };
+    if let Ok(v2) = serde_json::from_str::<PresetStoreV2>(&raw) {
+        if v2.version >= 2 {
+            return v2;
+        }
+    }
+    let global = serde_json::from_str::<PresetBankDisk>(&raw).unwrap_or_default();
+    PresetStoreV2 {
+        version: 2,
+        global,
+        scenes: BTreeMap::new(),
+    }
+}
+
+fn active_scene_key(app: &AppState) -> Option<String> {
+    let guard = match app.loaded_scene.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    guard.as_ref().and_then(|rec| {
+        rec.path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    })
+}
+
+fn write_preset_store(data_dir: &Path, store: &PresetStoreV2) {
+    let path = data_dir.join(PRESETS_FILENAME);
+    if let Err(err) = std::fs::create_dir_all(data_dir) {
+        eprintln!("[chromaticity][preset] create_dir_all failed: {err}");
+        return;
+    }
+    if let Ok(json) = serde_json::to_string_pretty(store) {
+        let tmp = data_dir.join(format!(".{PRESETS_FILENAME}.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, json.as_bytes()).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
 fn persist_preset_snapshot(app: &AppState, data_dir: &Path, id: u32) {
     let snapshot: PresetSnapshotDisk = {
         let state = match app.state.lock() {
@@ -65,34 +124,20 @@ fn persist_preset_snapshot(app: &AppState, data_dir: &Path, id: u32) {
     };
 
     let path = data_dir.join(PRESETS_FILENAME);
-    if let Err(err) = std::fs::create_dir_all(data_dir) {
-        eprintln!("[chromaticity][preset] create_dir_all failed: {err}");
-        return;
+    let mut store = load_preset_store(&path);
+    if let Some(scene_key) = active_scene_key(app) {
+        store
+            .scenes
+            .entry(scene_key)
+            .or_default()
+            .insert(id, snapshot);
+    } else {
+        store.global.insert(id, snapshot);
     }
-    let mut bank: PresetBankDisk = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
-    bank.insert(id, snapshot);
-    if let Ok(json) = serde_json::to_string_pretty(&bank) {
-        let tmp = data_dir.join(format!(".{PRESETS_FILENAME}.{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, json.as_bytes()).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
-    }
+    write_preset_store(data_dir, &store);
 }
 
-/// Hydrate previously persisted preset control snapshots (both scalar and 2D XY)
-/// from `<data_dir>/presets.json` into canonical [`AppState::state`] on startup,
-/// isolating each preset so keys never leak across preset slots.
-pub fn hydrate_presets_from_disk(app: &AppState, data_dir: &Path) {
-    let path = data_dir.join(PRESETS_FILENAME);
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return;
-    };
-    let Ok(bank) = serde_json::from_str::<PresetBankDisk>(&raw) else {
-        return;
-    };
+fn hydrate_bank_into_state(app: &AppState, bank: PresetBankDisk) {
     if bank.is_empty() {
         return;
     }
@@ -204,6 +249,31 @@ pub fn hydrate_presets_from_disk(app: &AppState, data_dir: &Path) {
                 &mut state,
             );
         }
+    }
+}
+
+/// Hydrate previously persisted preset control snapshots (both scalar and 2D XY)
+/// from `<data_dir>/presets.json` into canonical [`AppState::state`] on startup,
+/// isolating each preset so keys never leak across preset slots.
+pub fn hydrate_presets_from_disk(app: &AppState, data_dir: &Path) {
+    let store = load_preset_store(&data_dir.join(PRESETS_FILENAME));
+    if let Some(scene_key) = active_scene_key(app) {
+        if let Some(scene_bank) = store.scenes.get(&scene_key) {
+            hydrate_bank_into_state(app, scene_bank.clone());
+            return;
+        }
+    }
+    hydrate_bank_into_state(app, store.global);
+}
+
+/// Hydrate the scene-scoped preset bank for `scene_id` from `<data_dir>/presets.json`,
+/// falling back to the global bank when no scene-specific presets exist yet.
+pub fn hydrate_scene_presets_from_disk(app: &AppState, data_dir: &Path, scene_id: &str) {
+    let store = load_preset_store(&data_dir.join(PRESETS_FILENAME));
+    if let Some(scene_bank) = store.scenes.get(scene_id) {
+        hydrate_bank_into_state(app, scene_bank.clone());
+    } else if !store.global.is_empty() {
+        hydrate_bank_into_state(app, store.global);
     }
 }
 
@@ -419,6 +489,131 @@ mod tests {
             let xy = st.xy_control_value(ControlId(2)).unwrap();
             assert!(xy[0].abs() < 1e-5 && xy[1].abs() < 1e-5);
         }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn scene_scoped_presets_isolate_banks_per_scene_and_migrate_legacy_v1() {
+        use super::{
+            hydrate_presets_from_disk, hydrate_scene_presets_from_disk, persist_preset_snapshot,
+        };
+        use crate::state::LoadedSceneRecord;
+        use chromaticity_runtime::{ControlId, ControlValue};
+        use chromaticity_scene::loader::load_chroma_dir;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "chromaticity-preset-scene-scope-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        let scene_a_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../resources/scenes/library/demo-kaleido.chroma");
+        let scene_b_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../resources/scenes/library/demo-spectrum.chroma");
+        let scene_a = load_chroma_dir(&scene_a_path).unwrap();
+        let scene_b = load_chroma_dir(&scene_b_path).unwrap();
+
+        // Save preset 1 for scene A with control 0 = 0.91.
+        let app_a = AppState::new();
+        *app_a.loaded_scene.lock().unwrap() = Some(LoadedSceneRecord {
+            scene: scene_a,
+            path: scene_a_path,
+        });
+        {
+            let mut st = app_a.state.lock().unwrap();
+            app_a
+                .bus
+                .dispatch_and_commit_into(
+                    Command::ControlSet {
+                        id: ControlId(0),
+                        value: ControlValue(0.91),
+                    },
+                    &mut st,
+                )
+                .unwrap();
+        }
+        save_preset_impl(&app_a, 1).unwrap();
+        persist_preset_snapshot(&app_a, &tmp_dir, 1);
+
+        // Save preset 1 for scene B with control 0 = 0.14.
+        let app_b = AppState::new();
+        *app_b.loaded_scene.lock().unwrap() = Some(LoadedSceneRecord {
+            scene: scene_b,
+            path: scene_b_path,
+        });
+        {
+            let mut st = app_b.state.lock().unwrap();
+            app_b
+                .bus
+                .dispatch_and_commit_into(
+                    Command::ControlSet {
+                        id: ControlId(0),
+                        value: ControlValue(0.14),
+                    },
+                    &mut st,
+                )
+                .unwrap();
+        }
+        save_preset_impl(&app_b, 1).unwrap();
+        persist_preset_snapshot(&app_b, &tmp_dir, 1);
+
+        // Hydrate scene A -> recall preset 1 -> must get 0.91.
+        let fresh_a = AppState::new();
+        hydrate_scene_presets_from_disk(&fresh_a, &tmp_dir, "demo-kaleido");
+        recall_preset_impl(&fresh_a, 1).unwrap();
+        assert!(
+            (fresh_a
+                .state
+                .lock()
+                .unwrap()
+                .control_value(ControlId(0))
+                .unwrap()
+                .0
+                - 0.91)
+                .abs()
+                < 1e-5
+        );
+
+        // Hydrate scene B -> recall preset 1 -> must get 0.14.
+        let fresh_b = AppState::new();
+        hydrate_scene_presets_from_disk(&fresh_b, &tmp_dir, "demo-spectrum");
+        recall_preset_impl(&fresh_b, 1).unwrap();
+        assert!(
+            (fresh_b
+                .state
+                .lock()
+                .unwrap()
+                .control_value(ControlId(0))
+                .unwrap()
+                .0
+                - 0.14)
+                .abs()
+                < 1e-5
+        );
+
+        // Legacy v1 flat map must still hydrate into global bank without loss.
+        std::fs::write(
+            tmp_dir.join("presets.json"),
+            r#"{"1":{"scalars":{"0":0.63},"xy":{}}}"#,
+        )
+        .unwrap();
+        let legacy = AppState::new();
+        hydrate_presets_from_disk(&legacy, &tmp_dir);
+        recall_preset_impl(&legacy, 1).unwrap();
+        assert!(
+            (legacy
+                .state
+                .lock()
+                .unwrap()
+                .control_value(ControlId(0))
+                .unwrap()
+                .0
+                - 0.63)
+                .abs()
+                < 1e-5
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

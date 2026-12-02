@@ -109,7 +109,7 @@ pub(crate) struct FrameInputs {
     pub elapsed_secs: f32,
     pub frame: u64,
     pub audio: AudioUniformSnapshot,
-    pub controls: [f32; 16],
+    pub controls: crate::render::ShaderControls,
     pub meta: MetaColorConfig,
     pub bpm_override: crate::render::BpmOverrideState,
 }
@@ -132,7 +132,7 @@ pub(crate) fn gather_frame_inputs(app_state: &AppState) -> FrameInputs {
             .latest_audio_snapshot()
             .copied()
             .unwrap_or_else(AudioUniformSnapshot::default);
-        let mut controls = [0.5_f32; 16];
+        let mut controls = [0.5_f32; crate::render::MAX_SHADER_CONTROLS];
         for (i, slot) in controls.iter_mut().enumerate() {
             if let Some(val) = state_guard.control_value(ControlId(i as u32)) {
                 *slot = val.0;
@@ -384,7 +384,14 @@ pub fn compile_and_preview_shader(
         Err(p) => p.into_inner(),
     };
     gpu.set_inline_shader(scene_id, fragment_glsl);
-    let _ = gpu.render_frame(16, 16, 0.0, 0, &AudioUniformSnapshot::default(), [0.5; 16])?;
+    let _ = gpu.render_frame(
+        16,
+        16,
+        0.0,
+        0,
+        &AudioUniformSnapshot::default(),
+        [0.5; crate::render::MAX_SHADER_CONTROLS],
+    )?;
     Ok(gpu.status())
 }
 
@@ -431,7 +438,7 @@ pub fn render_scene_thumbnail_impl(
         THUMBNAIL_ELAPSED_SECS,
         THUMBNAIL_FRAME_INDEX,
         &preview_audio,
-        [0.5; 16],
+        [0.5; crate::render::MAX_SHADER_CONTROLS],
     )
 }
 

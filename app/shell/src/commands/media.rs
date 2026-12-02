@@ -194,7 +194,14 @@ void main() { fragColor = _textureMedia(uv) + 0.0 * chroma_Time; }
         engine.sync_media(snap_seq, frame.as_deref()).expect("sync");
         let audio = chromaticity_audio::AudioUniformSnapshot::default();
         let bytes = engine
-            .render_frame(16, 16, 0.0, 1, &audio, [0.5; 16])
+            .render_frame(
+                16,
+                16,
+                0.0,
+                1,
+                &audio,
+                [0.5; crate::render::MAX_SHADER_CONTROLS],
+            )
             .expect("render");
         assert_eq!(&bytes[0..4], &[10, 20, 30, 255]);
 
@@ -206,7 +213,14 @@ void main() { fragColor = _textureMedia(uv) + 0.0 * chroma_Time; }
             .sync_media(snap_seq, frame.as_deref())
             .expect("clear");
         let bytes = engine
-            .render_frame(16, 16, 0.0, 2, &audio, [0.5; 16])
+            .render_frame(
+                16,
+                16,
+                0.0,
+                2,
+                &audio,
+                [0.5; crate::render::MAX_SHADER_CONTROLS],
+            )
             .expect("render");
         assert_eq!(&bytes[0..4], &[0, 0, 0, 255]);
     }

@@ -177,11 +177,21 @@ fn loaded_scene_impl(app: &AppState) -> Result<Option<LoadedScenePayload>, Strin
 /// view binding.
 #[tauri::command]
 pub fn load_scene(
+    app: tauri::AppHandle,
     app_state: State<'_, AppState>,
     path: String,
     fade_ms: Option<u32>,
 ) -> Result<LoadedScenePayload, String> {
-    load_scene_impl(app_state.inner(), path, fade_ms)
+    use tauri::Manager;
+    let payload = load_scene_impl(app_state.inner(), path, fade_ms)?;
+    if let Ok(dir) = app.path().app_data_dir() {
+        crate::commands::preset::hydrate_scene_presets_from_disk(
+            app_state.inner(),
+            &dir,
+            &payload.id,
+        );
+    }
+    Ok(payload)
 }
 
 /// Longest scene crossfade `load_scene` accepts (30 s).

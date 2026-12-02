@@ -615,6 +615,13 @@ const MAX_CACHED_MULTIPASS_SIZES: usize = 3;
 /// One armed scene: its source, compiled pipelines and feedback history.
 /// The engine holds the live scene in [`GpuPreviewEngine::current`] and,
 /// during a crossfade only, the outgoing one in [`Fade::outgoing`].
+/// Number of scalar shader control slots exposed across `chroma_Ctrl0..7`
+/// (8 `vec4` uniforms = 32 independent float channels).
+pub const MAX_SHADER_CONTROLS: usize = 32;
+
+/// Fixed-size array of shader control values passed to every GPU frame render.
+pub type ShaderControls = [f32; MAX_SHADER_CONTROLS];
+
 /// The Mix program thread also owns up to four independent slots.
 pub(crate) struct SceneSlot {
     state: GpuRenderState,
@@ -626,7 +633,7 @@ pub(crate) struct SceneSlot {
     multipass_frame_index: u32,
     /// Controls of the last frame this slot rendered (frozen into the
     /// outgoing scene when a crossfade starts).
-    last_controls: [f32; 16],
+    last_controls: ShaderControls,
 }
 
 impl SceneSlot {
@@ -637,7 +644,7 @@ impl SceneSlot {
             cached_multipass_sources: None,
             cached_multipass: Vec::new(),
             multipass_frame_index: 0,
-            last_controls: [0.5; 16],
+            last_controls: [0.5; MAX_SHADER_CONTROLS],
         }
     }
 
@@ -681,7 +688,7 @@ struct Fade {
     start_secs: Option<f32>,
     /// The outgoing scene keeps the controls it last rendered with: the
     /// global controls and the script host now belong to the new scene.
-    frozen_controls: [f32; 16],
+    frozen_controls: ShaderControls,
 }
 
 /// Long-lived GPU preview engine owned by [`crate::state::AppState`].
@@ -969,7 +976,7 @@ impl GpuPreviewEngine {
         elapsed_secs: f32,
         frame: u64,
         audio: &AudioUniformSnapshot,
-        controls: [f32; 16],
+        controls: ShaderControls,
     ) -> Result<Vec<u8>, String> {
         self.render_frame_with_bpm(
             width,
@@ -1005,7 +1012,7 @@ impl GpuPreviewEngine {
         elapsed_secs: f32,
         frame: u64,
         audio: &AudioUniformSnapshot,
-        controls: [f32; 16],
+        controls: ShaderControls,
         bpm_override: &BpmOverrideState,
     ) -> Result<Vec<u8>, String> {
         self.render_frame_with_meta(
@@ -1031,7 +1038,7 @@ impl GpuPreviewEngine {
         elapsed_secs: f32,
         frame: u64,
         audio: &AudioUniformSnapshot,
-        controls: [f32; 16],
+        controls: ShaderControls,
         bpm_override: &BpmOverrideState,
         meta: &MetaColorConfig,
     ) -> Result<Vec<u8>, String> {
@@ -1066,7 +1073,7 @@ impl GpuPreviewEngine {
         elapsed_secs: f32,
         frame: u64,
         audio: &AudioUniformSnapshot,
-        controls: [f32; 16],
+        controls: ShaderControls,
         bpm_override: &BpmOverrideState,
         visit: impl FnOnce(&MultipassRenderer, &chromaticity_render::wgpu::Texture) -> R,
     ) -> Result<R, String> {
@@ -1101,7 +1108,7 @@ impl GpuPreviewEngine {
         elapsed_secs: f32,
         frame: u64,
         audio: &AudioUniformSnapshot,
-        controls: [f32; 16],
+        controls: ShaderControls,
         bpm_override: &BpmOverrideState,
         records_frame_time: bool,
         finish: impl FnOnce(
@@ -1320,7 +1327,7 @@ pub(crate) fn render_slot_visit<R>(
     elapsed_secs: f32,
     frame: u64,
     audio: &AudioUniformSnapshot,
-    controls: [f32; 16],
+    controls: ShaderControls,
     bpm_override: &BpmOverrideState,
     envelopes: &SynAudioEnvelopes,
     visit: impl FnOnce(&chromaticity_render::wgpu::Texture) -> R,
@@ -1363,7 +1370,7 @@ fn render_slot<R>(
     elapsed_secs: f32,
     frame: u64,
     audio: &AudioUniformSnapshot,
-    controls: [f32; 16],
+    controls: ShaderControls,
     bpm_override: &BpmOverrideState,
     envelopes: &SynAudioEnvelopes,
     records_frame_time: bool,
@@ -1693,7 +1700,7 @@ pub fn build_standard_uniforms(
     elapsed_secs: f32,
     frame: u64,
     audio: &AudioUniformSnapshot,
-    controls: [f32; 16],
+    controls: ShaderControls,
 ) -> Vec<UniformInput> {
     build_standard_uniforms_with_bpm(
         target_size,
@@ -1714,7 +1721,7 @@ pub fn build_standard_uniforms_with_bpm(
     elapsed_secs: f32,
     frame: u64,
     audio: &AudioUniformSnapshot,
-    controls: [f32; 16],
+    controls: ShaderControls,
     bpm_override: &BpmOverrideState,
 ) -> Vec<UniformInput> {
     let w = target_size.0 as f32;
@@ -1767,6 +1774,22 @@ pub fn build_standard_uniforms_with_bpm(
         UniformInput {
             name: "chroma_Ctrl3".to_string(),
             value: UniformValue::Vec4([controls[12], controls[13], controls[14], controls[15]]),
+        },
+        UniformInput {
+            name: "chroma_Ctrl4".to_string(),
+            value: UniformValue::Vec4([controls[16], controls[17], controls[18], controls[19]]),
+        },
+        UniformInput {
+            name: "chroma_Ctrl5".to_string(),
+            value: UniformValue::Vec4([controls[20], controls[21], controls[22], controls[23]]),
+        },
+        UniformInput {
+            name: "chroma_Ctrl6".to_string(),
+            value: UniformValue::Vec4([controls[24], controls[25], controls[26], controls[27]]),
+        },
+        UniformInput {
+            name: "chroma_Ctrl7".to_string(),
+            value: UniformValue::Vec4([controls[28], controls[29], controls[30], controls[31]]),
         },
     ]
 }
@@ -1834,7 +1857,7 @@ pub fn build_standard_spec(
     elapsed_secs: f32,
     frame: u64,
     audio: &AudioUniformSnapshot,
-    controls: [f32; 16],
+    controls: ShaderControls,
 ) -> MultipassSpec {
     let uniforms = build_standard_uniforms(target_size, elapsed_secs, frame, audio, controls);
 
@@ -1890,7 +1913,14 @@ void main() {
         assert_eq!(engine.state_name(), "idle");
         assert!(
             engine
-                .render_frame(32, 32, 0.0, 1, &AudioUniformSnapshot::default(), [0.5; 16])
+                .render_frame(
+                    32,
+                    32,
+                    0.0,
+                    1,
+                    &AudioUniformSnapshot::default(),
+                    [0.5; MAX_SHADER_CONTROLS]
+                )
                 .is_err()
         );
 
@@ -1904,7 +1934,7 @@ void main() {
                 1.25,
                 10,
                 &AudioUniformSnapshot::default(),
-                [0.5; 16],
+                [0.5; MAX_SHADER_CONTROLS],
             )
             .expect("inline shader should render via wgpu");
         assert_eq!(bytes.len(), 32 * 32 * 4);
@@ -1921,7 +1951,7 @@ void main() {
                 1.26,
                 11,
                 &AudioUniformSnapshot::default(),
-                [0.75; 16],
+                [0.75; MAX_SHADER_CONTROLS],
             )
             .expect("cached pipeline should handle resize and uniform update");
         assert_eq!(bytes2.len(), 64 * 36 * 4);
@@ -1936,7 +1966,7 @@ void main() {
             1.26,
             11,
             &AudioUniformSnapshot::default(),
-            [0.75; 16],
+            [0.75; MAX_SHADER_CONTROLS],
         );
         let reference = renderer.render(&spec).expect("reference multipass render");
         assert_eq!(
@@ -1949,7 +1979,14 @@ void main() {
     fn invalid_shader_transitions_to_error_state_without_panicking() {
         let mut engine = GpuPreviewEngine::new();
         engine.set_inline_shader("broken".into(), "not valid glsl".into());
-        let err = engine.render_frame(16, 16, 0.0, 1, &AudioUniformSnapshot::default(), [0.5; 16]);
+        let err = engine.render_frame(
+            16,
+            16,
+            0.0,
+            1,
+            &AudioUniformSnapshot::default(),
+            [0.5; MAX_SHADER_CONTROLS],
+        );
         assert!(err.is_err());
         assert_eq!(engine.state_name(), "error");
         assert!(engine.status().error.is_some());
@@ -2009,7 +2046,7 @@ void main() {
             engine.set_scene(id.clone(), &dir);
             assert_eq!(engine.state_name(), "active", "scene {id} should arm");
             let bytes = engine
-                .render_frame(w, h, 2.5, 150, &audio, [0.5; 16])
+                .render_frame(w, h, 2.5, 150, &audio, [0.5; MAX_SHADER_CONTROLS])
                 .unwrap_or_else(|e| panic!("shader {id} failed to compile/render: {e}"));
             assert_eq!(bytes.len(), (w * h * 4) as usize);
             assert!(
@@ -2024,7 +2061,14 @@ void main() {
                 for i in 0..samples {
                     let t0 = Instant::now();
                     let _ = engine
-                        .render_frame(w, h, 2.5 + (i as f32) * 0.016, 151 + i, &audio, [0.5; 16])
+                        .render_frame(
+                            w,
+                            h,
+                            2.5 + (i as f32) * 0.016,
+                            151 + i,
+                            &audio,
+                            [0.5; MAX_SHADER_CONTROLS],
+                        )
                         .unwrap_or_else(|e| panic!("bench frame failed for {id}: {e}"));
                     total_ms += t0.elapsed().as_secs_f64() * 1000.0;
                 }
@@ -2102,8 +2146,14 @@ void main() {
             bpm: 95.0,
             ..AudioUniformSnapshot::default()
         };
-        let uniforms =
-            build_standard_uniforms_with_bpm((64, 36), 2.0, 120, &audio, [0.5; 16], &manual);
+        let uniforms = build_standard_uniforms_with_bpm(
+            (64, 36),
+            2.0,
+            120,
+            &audio,
+            [0.5; MAX_SHADER_CONTROLS],
+            &manual,
+        );
         let bpm_vec = uniforms
             .iter()
             .find(|u| u.name == "chroma_BPM")
@@ -2136,8 +2186,14 @@ void main() {
             bpm: 140.0,
             ..AudioUniformSnapshot::default()
         };
-        let uniforms =
-            build_standard_uniforms_with_bpm((64, 36), 4.0, 240, &audio, [0.5; 16], &off);
+        let uniforms = build_standard_uniforms_with_bpm(
+            (64, 36),
+            4.0,
+            240,
+            &audio,
+            [0.5; MAX_SHADER_CONTROLS],
+            &off,
+        );
         let bpm_vec = uniforms
             .iter()
             .find(|u| u.name == "chroma_BPM")
@@ -2237,7 +2293,7 @@ void main() {
                 "{folder} script.js failed to arm: {:?}",
                 script_host.status().error
             );
-            let mut controls = [0.5_f32; 16];
+            let mut controls = [0.5_f32; MAX_SHADER_CONTROLS];
             for step in 0..30u64 {
                 let peak = if step == 10 { 0.92 } else { 0.25 };
                 let audio = AudioUniformSnapshot {
@@ -2334,7 +2390,7 @@ void main() {
             );
             engine.set_scene(id.clone(), scene_dir);
             let bytes = engine
-                .render_frame(160, 90, 1.5, 90, &audio, [0.5; 16])
+                .render_frame(160, 90, 1.5, 90, &audio, [0.5; MAX_SHADER_CONTROLS])
                 .unwrap_or_else(|e| panic!("bundled scene {id} failed Metal compile/render: {e}"));
             assert_eq!(bytes.len(), 160 * 90 * 4);
             assert!(
@@ -2383,7 +2439,7 @@ void main() {
                     .to_string();
                 engine.set_scene(id.clone(), &scene_dir);
                 let rgba = engine
-                    .render_frame(w, h, 2.4, 144, &audio, [0.5; 16])
+                    .render_frame(w, h, 2.4, 144, &audio, [0.5; MAX_SHADER_CONTROLS])
                     .unwrap_or_else(|e| panic!("render {id} failed: {e}"));
                 let img = image::RgbaImage::from_raw(w, h, rgba).expect("rgba image");
                 let png_path = docs_img_dir.join(format!("{id}.png"));
@@ -2448,7 +2504,7 @@ void main() {
             ..AudioUniformSnapshot::default()
         };
         let bytes = engine
-            .render_frame(160, 90, 1.0, 60, &audio, [0.5; 16])
+            .render_frame(160, 90, 1.0, 60, &audio, [0.5; MAX_SHADER_CONTROLS])
             .expect("SSF helper prelude + AudioEnv shader must compile and render on Metal");
         assert_eq!(bytes.len(), 160 * 90 * 4);
         assert!(
@@ -2524,7 +2580,14 @@ void main() {
         let mut engine = GpuPreviewEngine::new();
         engine.set_scene("multipass-test".into(), &tmp_dir);
         let bytes = engine
-            .render_frame(160, 90, 1.0, 1, &AudioUniformSnapshot::default(), [0.5; 16])
+            .render_frame(
+                160,
+                90,
+                1.0,
+                1,
+                &AudioUniformSnapshot::default(),
+                [0.5; MAX_SHADER_CONTROLS],
+            )
             .expect("multipass scene must compile and render on Metal");
         assert_eq!(bytes.len(), 160 * 90 * 4);
         assert!(
@@ -2559,7 +2622,7 @@ void main() {
     }
 
     fn frame_at(engine: &mut GpuPreviewEngine, size: (u32, u32), t: f32, ctrl0: f32) -> [u8; 4] {
-        let mut controls = [0.5_f32; 16];
+        let mut controls = [0.5_f32; MAX_SHADER_CONTROLS];
         controls[0] = ctrl0;
         let bytes = engine
             .render_frame_with_bpm(
@@ -2624,7 +2687,7 @@ void main() {
         let audio = AudioUniformSnapshot::default();
         let bpm = BpmOverrideState::default();
         engine
-            .render_frame_with_bpm(w, h, 2.0, 1, &audio, [0.5; 16], &bpm)
+            .render_frame_with_bpm(w, h, 2.0, 1, &audio, [0.5; MAX_SHADER_CONTROLS], &bpm)
             .unwrap();
         engine
             .set_scene_with_fade(
@@ -2635,7 +2698,15 @@ void main() {
             .unwrap();
         for (i, t) in [3.0_f32, 3.2, 3.4, 3.6, 3.8, 4.0].iter().enumerate() {
             let bytes = engine
-                .render_frame_with_bpm(w, h, *t, 2 + i as u64, &audio, [0.5; 16], &bpm)
+                .render_frame_with_bpm(
+                    w,
+                    h,
+                    *t,
+                    2 + i as u64,
+                    &audio,
+                    [0.5; MAX_SHADER_CONTROLS],
+                    &bpm,
+                )
                 .unwrap();
             let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
             ppm.extend(bytes.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]));
@@ -2736,13 +2807,22 @@ void main() {
                 1.0,
                 1,
                 &audio,
-                [0.5; 16],
+                [0.5; MAX_SHADER_CONTROLS],
                 &bpm,
                 &MetaColorConfig::default(),
             )
             .expect("plain frame");
         let gpu = engine
-            .render_frame_with_meta(w, h, 1.0, 1, &audio, [0.5; 16], &bpm, &meta)
+            .render_frame_with_meta(
+                w,
+                h,
+                1.0,
+                1,
+                &audio,
+                [0.5; MAX_SHADER_CONTROLS],
+                &bpm,
+                &meta,
+            )
             .expect("meta frame");
         let mut cpu = plain.clone();
         chromaticity_render::apply_meta_color_pass(&mut cpu, w, h, &meta);
@@ -2871,7 +2951,16 @@ void main() {
         let bpm = BpmOverrideState::default();
         for (name, meta) in configs {
             let gpu = engine
-                .render_frame_with_meta(w, h, 2.5, 150, &audio, [0.5; 16], &bpm, &meta)
+                .render_frame_with_meta(
+                    w,
+                    h,
+                    2.5,
+                    150,
+                    &audio,
+                    [0.5; MAX_SHADER_CONTROLS],
+                    &bpm,
+                    &meta,
+                )
                 .expect("render");
             let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
             ppm.extend(gpu.chunks_exact(4).flat_map(|px| [px[0], px[1], px[2]]));
@@ -2911,7 +3000,7 @@ void main() {
                         i as f32 / 60.0,
                         i,
                         &audio,
-                        [0.5; 16],
+                        [0.5; MAX_SHADER_CONTROLS],
                         &bpm,
                         |r, _| {
                             let _ = r.device().poll(chromaticity_render::wgpu::PollType::Wait);
@@ -2958,7 +3047,14 @@ void main() {
 
         let mut engine = GpuPreviewEngine::new();
         engine.set_scene("multipass-inc-err".into(), &tmp_dir);
-        let err = engine.render_frame(32, 32, 0.0, 1, &AudioUniformSnapshot::default(), [0.5; 16]);
+        let err = engine.render_frame(
+            32,
+            32,
+            0.0,
+            1,
+            &AudioUniformSnapshot::default(),
+            [0.5; MAX_SHADER_CONTROLS],
+        );
         assert!(err.is_err());
         assert_eq!(engine.state_name(), "error");
         assert!(engine.status().error.is_some());
@@ -3034,7 +3130,14 @@ void main() {
         let mut engine = GpuPreviewEngine::new();
         engine.set_scene("multipass-feedback".into(), &tmp_dir);
         let bytes1 = engine
-            .render_frame(32, 32, 0.0, 1, &AudioUniformSnapshot::default(), [0.5; 16])
+            .render_frame(
+                32,
+                32,
+                0.0,
+                1,
+                &AudioUniformSnapshot::default(),
+                [0.5; MAX_SHADER_CONTROLS],
+            )
             .expect("feedback multipass frame 1 must render");
         assert!(engine.current.cached_multipass_sources.is_some());
         assert_eq!(engine.current.multipass_frame_index, 1);
@@ -3052,7 +3155,7 @@ void main() {
                 0.016,
                 2,
                 &AudioUniformSnapshot::default(),
-                [0.5; 16],
+                [0.5; MAX_SHADER_CONTROLS],
             )
             .expect("feedback multipass frame 2 must reuse cached sources");
         assert_eq!(engine.current.multipass_frame_index, 2);
@@ -3075,7 +3178,7 @@ void main() {
                 0.032,
                 3,
                 &AudioUniformSnapshot::default(),
-                [0.5; 16],
+                [0.5; MAX_SHADER_CONTROLS],
             )
             .expect("second-size multipass frame must render");
         assert!(
@@ -3091,7 +3194,7 @@ void main() {
                 0.048,
                 4,
                 &AudioUniformSnapshot::default(),
-                [0.5; 16],
+                [0.5; MAX_SHADER_CONTROLS],
             )
             .expect("feedback multipass frame 3 must render");
         assert_eq!(
@@ -3109,7 +3212,7 @@ void main() {
                 0.064,
                 5,
                 &AudioUniformSnapshot::default(),
-                [0.5; 16],
+                [0.5; MAX_SHADER_CONTROLS],
             )
             .expect("re-armed scene must render");
         assert_eq!(
@@ -3160,7 +3263,14 @@ void main() {{ {body} }}
             engine.set_inline_shader("media".into(), native_media_shader(body));
             engine.sync_media(1, Some(&media_frame())).expect("sync");
             let bytes = engine
-                .render_frame(2, 2, 0.0, 1, &AudioUniformSnapshot::default(), [0.5; 16])
+                .render_frame(
+                    2,
+                    2,
+                    0.0,
+                    1,
+                    &AudioUniformSnapshot::default(),
+                    [0.5; MAX_SHADER_CONTROLS],
+                )
                 .expect("native media shader renders");
             // MIN_PREVIEW_DIM clamps 2x2 up to 16x16: sample the quadrant
             // centres instead of exact texels.
@@ -3187,7 +3297,14 @@ void main() {{ {body} }}
         );
         let render = |engine: &mut GpuPreviewEngine| {
             engine
-                .render_frame(16, 16, 0.0, 1, &AudioUniformSnapshot::default(), [0.5; 16])
+                .render_frame(
+                    16,
+                    16,
+                    0.0,
+                    1,
+                    &AudioUniformSnapshot::default(),
+                    [0.5; MAX_SHADER_CONTROLS],
+                )
                 .expect("renders")
         };
         assert_eq!(
@@ -3223,7 +3340,14 @@ void main() {{ {body} }}
         engine.set_inline_shader("own-helper".into(), own);
         engine.sync_media(1, Some(&media_frame())).expect("sync");
         let bytes = engine
-            .render_frame(16, 16, 0.0, 1, &AudioUniformSnapshot::default(), [0.5; 16])
+            .render_frame(
+                16,
+                16,
+                0.0,
+                1,
+                &AudioUniformSnapshot::default(),
+                [0.5; MAX_SHADER_CONTROLS],
+            )
             .expect("shader with its own _loadMedia still compiles");
         assert_eq!(&bytes[0..4], &[64, 128, 191, 255]);
         // Calls alone are not definitions.

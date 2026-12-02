@@ -32,6 +32,10 @@ layout(set = 0, binding = 0, std140) uniform ChromaUniforms {
     vec4 chroma_Ctrl1;
     vec4 chroma_Ctrl2;
     vec4 chroma_Ctrl3;
+    vec4 chroma_Ctrl4;
+    vec4 chroma_Ctrl5;
+    vec4 chroma_Ctrl6;
+    vec4 chroma_Ctrl7;
     vec4 chroma_AudioEnv0;
     vec4 chroma_AudioEnv1;
     vec4 chroma_AudioEnv2;
@@ -109,7 +113,7 @@ vec4 _chroma_sample_media(vec2 uv, float lod) {
 "#;
 
 fn ctrl_channel_expr(slot: usize) -> Option<&'static str> {
-    const SLOTS: [&str; 16] = [
+    const SLOTS: [&str; 32] = [
         "chroma_Ctrl0.x",
         "chroma_Ctrl0.y",
         "chroma_Ctrl0.z",
@@ -126,6 +130,22 @@ fn ctrl_channel_expr(slot: usize) -> Option<&'static str> {
         "chroma_Ctrl3.y",
         "chroma_Ctrl3.z",
         "chroma_Ctrl3.w",
+        "chroma_Ctrl4.x",
+        "chroma_Ctrl4.y",
+        "chroma_Ctrl4.z",
+        "chroma_Ctrl4.w",
+        "chroma_Ctrl5.x",
+        "chroma_Ctrl5.y",
+        "chroma_Ctrl5.z",
+        "chroma_Ctrl5.w",
+        "chroma_Ctrl6.x",
+        "chroma_Ctrl6.y",
+        "chroma_Ctrl6.z",
+        "chroma_Ctrl6.w",
+        "chroma_Ctrl7.x",
+        "chroma_Ctrl7.y",
+        "chroma_Ctrl7.z",
+        "chroma_Ctrl7.w",
     ];
     SLOTS.get(slot).copied()
 }
@@ -345,7 +365,14 @@ vec4 renderMain() {
             ..AudioUniformSnapshot::default()
         };
         let bytes = engine
-            .render_frame(160, 90, 1.5, 90, &audio, [0.9; 16])
+            .render_frame(
+                160,
+                90,
+                1.5,
+                90,
+                &audio,
+                [0.9; crate::render::MAX_SHADER_CONTROLS],
+            )
             .expect("imported .synScene must compile and render live on Metal");
         assert_eq!(bytes.len(), 160 * 90 * 4);
         assert!(
@@ -464,7 +491,14 @@ vec4 renderMain() {
         engine.set_scene(report.slug.clone(), &report.output_dir);
         let audio = AudioUniformSnapshot::default();
         let inactive = engine
-            .render_frame(16, 16, 0.0, 1, &audio, [0.5; 16])
+            .render_frame(
+                16,
+                16,
+                0.0,
+                1,
+                &audio,
+                [0.5; crate::render::MAX_SHADER_CONTROLS],
+            )
             .expect("imported media scene renders without media");
         assert_eq!(
             &inactive[0..4],
@@ -484,7 +518,14 @@ vec4 renderMain() {
         };
         engine.sync_media(1, Some(&frame)).expect("sync");
         let bytes = engine
-            .render_frame(16, 16, 0.016, 2, &audio, [0.5; 16])
+            .render_frame(
+                16,
+                16,
+                0.016,
+                2,
+                &audio,
+                [0.5; crate::render::MAX_SHADER_CONTROLS],
+            )
             .expect("imported media scene renders with media");
         let px = |x: usize, y: usize| bytes[(y * 16 + x) * 4..(y * 16 + x) * 4 + 4].to_vec();
         // Left half: _loadMedia() upright, alpha = syn_MediaActive.

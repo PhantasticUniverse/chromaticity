@@ -674,7 +674,7 @@ impl ProgramWorker {
         now: Instant,
         elapsed_secs: f32,
         audio: &AudioUniformSnapshot,
-        controls: [f32; 16],
+        controls: crate::render::ShaderControls,
         bpm_override: &crate::render::BpmOverrideState,
         mut resolve_scene: impl FnMut(&str) -> Option<PathBuf>,
     ) -> Result<Arc<wgpu::Texture>, String> {
@@ -1456,7 +1456,7 @@ mod tests {
                 t0,
                 0.1,
                 &audio,
-                [0.5; 16],
+                [0.5; crate::render::MAX_SHADER_CONTROLS],
                 &bpm,
                 |_| None,
             )
@@ -1474,7 +1474,7 @@ mod tests {
                 t_stale,
                 2.0,
                 &audio,
-                [0.5; 16],
+                [0.5; crate::render::MAX_SHADER_CONTROLS],
                 &bpm,
                 |_| None,
             )
@@ -1491,7 +1491,7 @@ mod tests {
                 t_stale,
                 2.1,
                 &audio,
-                [0.5; 16],
+                [0.5; crate::render::MAX_SHADER_CONTROLS],
                 &bpm,
                 |_| None,
             )
@@ -1542,7 +1542,7 @@ mod tests {
                 Instant::now(),
                 1.0,
                 &audio,
-                [0.5; 16],
+                [0.5; crate::render::MAX_SHADER_CONTROLS],
                 &bpm,
                 |_| Some(scene_dir.clone()),
             )
@@ -1581,7 +1581,7 @@ mod tests {
                 t0,
                 0.2,
                 &audio,
-                [0.5; 16],
+                [0.5; crate::render::MAX_SHADER_CONTROLS],
                 &bpm,
                 |_| None,
             )
