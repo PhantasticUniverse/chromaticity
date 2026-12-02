@@ -354,4 +354,26 @@ describe('videoMixerStore', () => {
     expect(videoMixerStore.collections).toHaveLength(1);
     expect(videoMixerStore.deleteCollection(mainId)).toBe(false);
   });
+
+  it('blends outgoing Program and incoming Preview stacks across Studio Mode T-bar dissolve', () => {
+    videoMixerStore.setMixMode('studio');
+    const initialTransitions = videoMixerStore.transitionCount;
+    videoMixerStore.addLayer('text', 'INCOMING');
+    expect(videoMixerStore.programLayers).toHaveLength(3);
+    expect(videoMixerStore.layers).toHaveLength(4);
+
+    // Mid-dissolve at t = 0.5 composites outgoing (0.5x) underneath incoming (0.5x).
+    videoMixerStore.setTransitionProgress(0.5);
+    expect(videoMixerStore.transitionProgress).toBe(0.5);
+    const blended = videoMixerStore.blendedProgramLayers;
+    expect(blended).toHaveLength(7);
+    expect(blended[0]?.id.startsWith('out:')).toBe(true);
+    expect(blended[3]?.id.startsWith('in:')).toBe(true);
+
+    // Reaching 1.0 commits Preview -> Program and resets T-bar to 0.
+    videoMixerStore.setTransitionProgress(1);
+    expect(videoMixerStore.transitionProgress).toBe(0);
+    expect(videoMixerStore.transitionCount).toBe(initialTransitions + 1);
+    expect(videoMixerStore.programLayers).toHaveLength(4);
+  });
 });

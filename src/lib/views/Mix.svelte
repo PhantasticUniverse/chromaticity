@@ -486,7 +486,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       streaming: liveBroadcastStore.isLive,
       studioMonitor: isStudioMode,
     };
-    const sourceLayers = isStudioMode ? videoMixerStore.programLayers : videoMixerStore.layers;
+    const sourceLayers = videoMixerStore.blendedProgramLayers;
     const dtos = serializeMixProgramLayers(sourceLayers);
     mixProgramStore.sync(consumers, dtos);
   });
@@ -1285,8 +1285,9 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }): number {
     const anySolo = videoMixerStore.audioChannels.some((ch) => ch.solo);
     if (channel.muted || (anySolo && !channel.solo)) return 0;
-    if (backendBusMeters !== null && channel.id in backendBusMeters) {
-      return linearToMeterRatio(backendBusMeters[channel.id]);
+    const backendLevel = backendBusMeters?.[channel.id];
+    if (backendLevel !== undefined) {
+      return linearToMeterRatio(backendLevel);
     }
     const snap = liveAudioSnap;
     if (snap && channel.id === 'master') {
@@ -1560,6 +1561,35 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       snapGuideX = false;
       snapGuideY = false;
     }
+  }
+
+  let fadeTransitionRafId: number | null = null;
+
+  function triggerStudioFade(durationMs = 600): void {
+    if (!isStudioMode) return;
+    if (fadeTransitionRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(fadeTransitionRafId);
+      fadeTransitionRafId = null;
+    }
+    if (typeof requestAnimationFrame !== 'function') {
+      videoMixerStore.cutToProgram();
+      return;
+    }
+    const startAt = performance.now();
+    const step = (now: number): void => {
+      if (disposed || !isStudioMode) {
+        fadeTransitionRafId = null;
+        return;
+      }
+      const t = Math.min(1, (now - startAt) / durationMs);
+      videoMixerStore.setTransitionProgress(t);
+      if (t < 1) {
+        fadeTransitionRafId = requestAnimationFrame(step);
+      } else {
+        fadeTransitionRafId = null;
+      }
+    };
+    fadeTransitionRafId = requestAnimationFrame(step);
   }
 
   function parseNumericInput(event: Event): number {
@@ -1838,6 +1868,26 @@ SPDX-FileCopyrightText: 2026 Chromaticity
             >
               Transition → Program
             </button>
+            <button
+              type="button"
+              class="mix__btn"
+              data-testid="mix-fade-btn"
+              title="Smoothly dissolve Preview into Program over 600 ms"
+              onclick={() => triggerStudioFade(600)}
+            >
+              Fade → Program
+            </button>
+            <input
+              type="range"
+              min="0"
+              max="1"
+              step="0.01"
+              class="mix__tbar"
+              aria-label="Studio transition T-bar"
+              data-testid="mix-tbar"
+              value={String(videoMixerStore.transitionProgress)}
+              oninput={(e) => videoMixerStore.setTransitionProgress(parseNumericInput(e))}
+            />
           {/if}
 
           <button

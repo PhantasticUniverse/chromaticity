@@ -618,6 +618,7 @@ class VideoMixerStore {
   private programLayerList = $state<MixLayer[]>(createSeedLayers());
   private activeLayerId = $state<string | null>('layer-webcam-1');
   private transitionSeq = $state<number>(0);
+  private transitionMix = $state<number>(0);
   private audioChannelList = $state<AudioMixerChannel[]>(createSeedAudioChannels());
   private collectionList = $state<MixSceneCollection[]>(loadPersistedCollections());
   private currentCollectionId = $state<string>('col-main-stage');
@@ -658,6 +659,38 @@ class VideoMixerStore {
 
   get programLayers(): readonly MixLayer[] {
     return this.mixMode === 'studio' ? this.programLayerList : this.layerList;
+  }
+
+  /** Studio Mode T-bar dissolve position in `[0, 1]` (`0` = Program, `1` = Preview). */
+  get transitionProgress(): number {
+    return this.transitionMix;
+  }
+
+  /**
+   * Effective Program layer stack fed to the GPU compositor.
+   * During a Studio Mode dissolve/T-bar scrub (`0 < transitionProgress < 1`),
+   * composites the outgoing Program stack scaled by `(1 - t)` underneath the
+   * incoming Preview stack scaled by `t`.
+   */
+  get blendedProgramLayers(): readonly MixLayer[] {
+    if (this.mixMode !== 'studio' || this.transitionMix <= 0.001) {
+      return this.programLayers;
+    }
+    if (this.transitionMix >= 0.999) {
+      return this.layerList;
+    }
+    const t = this.transitionMix;
+    const outgoing = this.programLayerList.map((layer) => ({
+      ...layer,
+      id: `out:${layer.id}`,
+      opacity: roundTo(layer.opacity * (1 - t), 3),
+    }));
+    const incoming = this.layerList.map((layer) => ({
+      ...layer,
+      id: `in:${layer.id}`,
+      opacity: roundTo(layer.opacity * t, 3),
+    }));
+    return [...outgoing, ...incoming];
   }
 
   get selectedLayerId(): string | null {
@@ -1131,13 +1164,26 @@ class VideoMixerStore {
     if (mode === 'studio') {
       this.programLayerList = this.layerList.map(cloneLayer);
     }
+    this.transitionMix = 0;
     this.mixMode = mode;
   }
 
   /** Commit the current Preview stack to Program output. */
   cutToProgram(): void {
     this.programLayerList = this.layerList.map(cloneLayer);
+    this.transitionMix = 0;
     this.transitionSeq += 1;
+  }
+
+  /** Scrub the Studio Mode T-bar (`0..1`). Commits `cutToProgram()` at `>= 1`. */
+  setTransitionProgress(progress: number): void {
+    if (this.mixMode !== 'studio') return;
+    const clamped = clamp(progress, 0, 1, 0);
+    if (clamped >= 0.999) {
+      this.cutToProgram();
+      return;
+    }
+    this.transitionMix = roundTo(clamped, 3);
   }
 
   setAudioGain(id: AudioChannelId, gain: number): void {
