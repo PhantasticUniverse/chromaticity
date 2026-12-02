@@ -115,6 +115,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     /** Which window this canvas feeds, for the FPS readout (`output` on the
      *  stage output window). */
     frameConsumer?: GpuFrameConsumer;
+    /** When true, freezes the preview on its most recent rendered frame. */
+    paused?: boolean;
   };
 
   let {
@@ -129,6 +131,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     maxHeight = 270,
     scenePath,
     frameConsumer = 'preview',
+    paused = false,
   }: Props = $props();
 
   let canvas: HTMLCanvasElement | undefined = $state();
@@ -418,7 +421,12 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         useGpu: gpuLive && gpuActive,
         capW: maxWidth,
         capH: maxHeight,
+        isPaused: paused,
       }));
+      if (frame.isPaused) {
+        raf = requestAnimationFrame(loop);
+        return;
+      }
       resize(frame.dpr);
 
       if (frame.useGpu && typeof ImageData !== 'undefined') {

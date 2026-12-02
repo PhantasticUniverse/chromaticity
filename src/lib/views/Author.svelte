@@ -63,6 +63,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import { readSceneFiles, writeSceneFile, type EditableSceneFileName } from '../ipc/author';
   import { clearSceneThumbnailCache, compileAndPreviewShader } from '../ipc/render';
   import SceneDiff from '../SceneDiff.svelte';
+  import { authorWorkspaceStore } from '../stores/authorWorkspace.svelte';
   import { loadedSceneStore } from '../stores/loadedScene.svelte';
   import Fader from '../widgets/Fader.svelte';
   import {
@@ -89,17 +90,38 @@ SPDX-FileCopyrightText: 2026 Chromaticity
    * `flash` overlay on the preview tile (gated on
    * `prefers-reduced-motion: reduce`). */
   let hudVisible = $state<boolean>(true);
-  let paused = $state<boolean>(false);
+  const paused = $derived(authorWorkspaceStore.paused);
+  let previewContainerEl = $state<HTMLDivElement | null>(null);
   let flash = $state<boolean>(false);
   let flashTimer: ReturnType<typeof setTimeout> | null = null;
 
   function togglePaused(): void {
-    paused = !paused;
+    authorWorkspaceStore.togglePaused();
   }
   function toggleHud(): void {
     hudVisible = !hudVisible;
   }
   function triggerScreenshot(): void {
+    // Capture a real PNG from the preview canvas when available.
+    const canvas = previewContainerEl?.querySelector('canvas');
+    if (
+      canvas &&
+      typeof canvas.toDataURL === 'function' &&
+      typeof document !== 'undefined' &&
+      typeof navigator !== 'undefined' &&
+      !navigator.userAgent.includes('jsdom')
+    ) {
+      try {
+        const dataUrl = canvas.toDataURL('image/png');
+        const link = document.createElement('a');
+        link.href = dataUrl;
+        link.download = `chromaticity-${activeSceneId.replace(/[^a-z0-9-_]/gi, '_')}.png`;
+        link.click();
+        appendDiagnostic('ok', 'capture', `Saved preview PNG (${link.download})`);
+      } catch {
+        // Canvas capture unavailable in headless/tainted context.
+      }
+    }
     const reduceMotion =
       typeof window !== 'undefined' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -187,9 +209,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     readonly message: string;
   }
 
-  let liveCompileDiagnostic = $state<{ level: 'ok' | 'warn'; tag: string; message: string } | null>(
-    null,
-  );
+  const liveCompileDiagnostic = $derived(authorWorkspaceStore.compileDiagnostic);
   let diagnosticRows = $state<AuthorDiagnosticRow[]>([]);
   let nextDiagnosticId = 1;
   let promptCopied = $state<boolean>(false);
@@ -209,7 +229,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 
   function clearDiagnostics(): void {
     diagnosticRows = [];
-    liveCompileDiagnostic = null;
+    authorWorkspaceStore.clearCompileDiagnostic();
   }
 
   function toDiskFileName(file: AuthorFileTab): EditableSceneFileName | null {
@@ -220,22 +240,29 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }
 
   // Hydrate editor buffers from disk when a real `.chroma` scene is loaded in Tauri.
-  let diskHydrateSeq = 0;
   $effect(() => {
     const scenePath = activeScenePath;
     if (!scenePath) return;
-    const seq = ++diskHydrateSeq;
-    void readSceneFiles(scenePath).then((bundle) => {
-      if (!bundle || seq !== diskHydrateSeq) return;
-      const nextBuffers: Record<AuthorFileTab, string> = {
-        'main.glsl': bundle.main_glsl ?? AUTHOR_FILE_SOURCES['main.glsl'],
-        'script.js': bundle.script_js ?? AUTHOR_FILE_SOURCES['script.js'],
-        'config.json': bundle.scene_json ?? AUTHOR_FILE_SOURCES['config.json'],
-        'readme.md': AUTHOR_FILE_SOURCES['readme.md'],
-      };
-      buffers = nextBuffers;
-      saved = { ...nextBuffers };
-    });
+    const seq = authorWorkspaceStore.beginHydrate(scenePath);
+    void readSceneFiles(scenePath)
+      .then((bundle) => {
+        if (!bundle || !authorWorkspaceStore.completeHydrate(seq, scenePath)) return;
+        const nextBuffers: Record<AuthorFileTab, string> = {
+          'main.glsl': bundle.main_glsl ?? AUTHOR_FILE_SOURCES['main.glsl'],
+          'script.js': bundle.script_js ?? AUTHOR_FILE_SOURCES['script.js'],
+          'config.json': bundle.scene_json ?? AUTHOR_FILE_SOURCES['config.json'],
+          'readme.md': AUTHOR_FILE_SOURCES['readme.md'],
+        };
+        buffers = nextBuffers;
+        saved = { ...nextBuffers };
+      })
+      .catch((err: unknown) => {
+        authorWorkspaceStore.failHydrate(
+          seq,
+          scenePath,
+          err instanceof Error ? err.message : String(err),
+        );
+      });
   });
 
   $effect(() => {
@@ -246,23 +273,19 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 
   function runLiveGpuCompile(sceneId: string, glslSource: string): void {
     // Live-compile main.glsl through `naga` + `wgpu` when running inside Tauri.
+    authorWorkspaceStore.beginCompile(sceneId);
     void compileAndPreviewShader(sceneId, glslSource)
       .then((status) => {
-        liveCompileDiagnostic = {
-          level: 'ok',
-          tag: 'wgpu',
-          message: `Compiled & rendered (${status.last_frame_ms.toFixed(1)} ms)`,
-        };
+        authorWorkspaceStore.completeCompile(sceneId, status.last_frame_ms);
       })
       .catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
         // Ignore no-Tauri-runtime errors in browser/Vitest mode.
-        if (msg.includes('__TAURI') || msg.includes('invoke')) return;
-        liveCompileDiagnostic = {
-          level: 'warn',
-          tag: 'naga',
-          message: msg,
-        };
+        if (msg.includes('__TAURI') || msg.includes('invoke')) {
+          authorWorkspaceStore.clearCompileDiagnostic();
+          return;
+        }
+        authorWorkspaceStore.failCompile(sceneId, msg);
       });
   }
 
@@ -672,12 +695,13 @@ SPDX-FileCopyrightText: 2026 Chromaticity
          feedback in this tile is symbolic for the slice. The
          W28 PR2 paused / screenshot-flash chrome still applies
          over the canvas. -->
-    <div class="au-author__preview">
+    <div class="au-author__preview" bind:this={previewContainerEl}>
       <SceneCanvas
         kind={sceneKindFromMetadata({ title: AUTHOR_SCENE_META.title })}
         seed={sceneSeedFromMetadata({ id: AUTHOR_SCENE_META.title })}
         audio
         gpuLive
+        {paused}
         ariaLabel={`Live scene preview · ${AUTHOR_SCENE_META.title}`}
       />
       <span class="au-author__preview-label mono">{AUTHOR_SCENE_META.title}</span>

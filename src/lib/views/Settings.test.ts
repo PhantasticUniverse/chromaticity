@@ -346,12 +346,11 @@ describe('Settings view', () => {
     // Resolution preset enumerates all bundle fixture entries.
     const preset = within(graphics).getByLabelText('Render Resolution') as HTMLSelectElement;
     expect(preset.querySelectorAll('option').length).toBe(RESOLUTION_PRESETS.length);
-    // Visualizer Window action buttons are intentionally stub-disabled
-    // pending Phase-3+/4a window IPC.
+    // Visualizer Window action buttons are live-wired to output window IPC.
     const showResizable = within(graphics).getByRole('button', { name: 'Show resizable window' });
     const toggleFullscreen = within(graphics).getByRole('button', { name: 'Toggle fullscreen' });
-    expect(showResizable).toBeDisabled();
-    expect(toggleFullscreen).toBeDisabled();
+    expect(showResizable).not.toBeDisabled();
+    expect(toggleFullscreen).not.toBeDisabled();
   });
 
   it('Graphics / Output Custom Resolution toggle enables the W/H number inputs', async () => {
@@ -667,10 +666,10 @@ describe('Settings view', () => {
     expect(within(diag).getAllByText('—').length).toBeGreaterThanOrEqual(2);
     expect(within(diag).getByText('Offline')).toBeInTheDocument();
     expect(within(diag).getByText('Idle · 0 peers')).toBeInTheDocument();
-    // The two action buttons are stub-disabled pending W15+ work.
+    // Diagnostics action buttons are live-wired (Support Bundle + View Logs).
     const supportBundle = within(diag).getByRole('button', { name: /Generate Support Bundle/ });
     const viewLogs = within(diag).getByRole('button', { name: 'View Logs' });
-    expect(supportBundle).toBeDisabled();
+    expect(supportBundle).not.toBeDisabled();
     expect(viewLogs).not.toBeDisabled();
   });
 

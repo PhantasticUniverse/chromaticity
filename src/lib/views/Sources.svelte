@@ -103,32 +103,21 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     selectedAssetId = id;
   }
 
-  // W22 PR2 Live Sources (Spout / NDI) section state. Connect button only
-  // flips a local fixture flag — real Spout / NDI ingest is Phase-3+/4a.
-  // SvelteSet would be the idiomatic Svelte-5 reactive collection but a
-  // plain `Record<string, boolean>` keeps the consumer surface simpler
-  // here (boolean lookup per row, no membership semantics needed).
-  const connectedLiveSources = $state<Record<string, boolean>>({});
-
-  function liveSourceDisabled(src: LiveSource): boolean {
-    if (!src.available) return true;
-    return src.kind === 'spout' && currentPlatform !== 'win';
+  // Spout & NDI live ingest are planned (Milestone 4e) and not yet wired to a
+  // backend transport. Rows stay honestly disabled rather than pretending to
+  // connect in local state.
+  function liveSourceDisabled(): boolean {
+    return true;
   }
 
   function liveSourceTooltip(src: LiveSource): string {
-    if (!src.available)
+    if (!src.available) {
       return 'Source is offline — start the producer application to advertise it.';
-    if (src.kind === 'spout' && currentPlatform !== 'win') {
-      return 'Spout is Windows-only — use NDI on macOS.';
     }
-    return connectedLiveSources[src.id]
-      ? 'Connected — click to disconnect.'
-      : 'Connect to this live source.';
-  }
-
-  function toggleLiveSource(src: LiveSource): void {
-    if (liveSourceDisabled(src)) return;
-    connectedLiveSources[src.id] = !connectedLiveSources[src.id];
+    if (src.kind === 'spout' && currentPlatform !== 'win') {
+      return 'Spout is Windows-only — live Spout/NDI ingest is planned.';
+    }
+    return `${src.kind.toUpperCase()} live ingest is planned and not yet available.`;
   }
 
   // Camera section. Lists the cameras the app's live capture can open:
@@ -563,14 +552,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 
       <ul class="sources__live-list">
         {#each LIVE_SOURCES as src (src.id)}
-          {@const disabled = liveSourceDisabled(src)}
-          {@const connected = connectedLiveSources[src.id] === true}
-          <li
-            class="sources__live-row"
-            class:disabled
-            class:connected
-            title={liveSourceTooltip(src)}
-          >
+          {@const disabled = liveSourceDisabled()}
+          <li class="sources__live-row" class:disabled title={liveSourceTooltip(src)}>
             <span class="sources__live-glyph" aria-hidden="true">
               <Icon name={src.kind === 'spout' ? 'flash' : 'link'} size={14} />
             </span>
@@ -593,20 +576,11 @@ SPDX-FileCopyrightText: 2026 Chromaticity
             >
               {src.availability === 'win' ? 'WIN' : 'CROSS-PLATFORM'}
             </span>
-            <button
-              type="button"
-              class="sources__live-action"
-              class:sources__live-action--connected={connected}
-              {disabled}
-              onclick={() => toggleLiveSource(src)}
-              aria-pressed={connected}
-            >
+            <button type="button" class="sources__live-action" {disabled}>
               {#if !src.available}
                 Unavailable
-              {:else if connected}
-                Disconnect
               {:else}
-                Connect
+                Planned
               {/if}
             </button>
           </li>

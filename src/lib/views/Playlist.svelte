@@ -421,17 +421,26 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       </form>
 
       <section class="playlist-view__toggles" aria-label="Playlist settings">
-        <label class="playlist-view__toggle">
-          <input type="checkbox" bind:checked={autoAdvance} />
-          <span>auto advance</span>
+        <label
+          class="playlist-view__toggle"
+          title="Planned — playlist auto-advance automation is not wired yet"
+        >
+          <input type="checkbox" bind:checked={autoAdvance} disabled />
+          <span>auto advance (planned)</span>
         </label>
-        <label class="playlist-view__toggle">
-          <input type="checkbox" bind:checked={quantizeToBeat} />
-          <span>quantize to beat</span>
+        <label
+          class="playlist-view__toggle"
+          title="Planned — playlist beat-quantized cueing is not wired yet"
+        >
+          <input type="checkbox" bind:checked={quantizeToBeat} disabled />
+          <span>quantize to beat (planned)</span>
         </label>
-        <label class="playlist-view__toggle">
-          <input type="checkbox" bind:checked={loop} />
-          <span>loop</span>
+        <label
+          class="playlist-view__toggle"
+          title="Planned — playlist looping automation is not wired yet"
+        >
+          <input type="checkbox" bind:checked={loop} disabled />
+          <span>loop (planned)</span>
         </label>
       </section>
     {:else}

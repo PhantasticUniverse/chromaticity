@@ -169,6 +169,7 @@ export interface MixLayer {
   readonly sceneId?: string;
   readonly textContent?: string;
   readonly textColor?: string;
+  readonly webcamIndex?: number;
   readonly visible: boolean;
   readonly locked: boolean;
   readonly solo: boolean;
@@ -911,6 +912,14 @@ class VideoMixerStore {
       filters: layer.filters.map((filter) =>
         filter.kind === kind ? { ...filter, enabled: !filter.enabled } : filter,
       ),
+    }));
+  }
+
+  setLayerWebcamIndex(id: string, webcamIndex: number): void {
+    const safeIndex = Math.max(0, Math.floor(Number.isFinite(webcamIndex) ? webcamIndex : 0));
+    this.updateLayer(id, (layer) => ({
+      ...layer,
+      webcamIndex: safeIndex,
     }));
   }
 

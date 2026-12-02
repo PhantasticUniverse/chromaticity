@@ -39,6 +39,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import { liveMediaStore } from '../stores/liveMedia.svelte';
   import { loadedSceneStore } from '../stores/loadedScene.svelte';
   import { mixProgramStore } from '../stores/mixProgram.svelte';
+  import { stageOutputStatusStore } from '../stores/stageOutputStatus.svelte';
   import {
     BLEND_MODE_OPTIONS,
     DEFAULT_SHADER_SCENE_ID,
@@ -103,7 +104,6 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   );
 
   type ResizeCorner = 'nw' | 'ne' | 'sw' | 'se';
-  type ReplayStatus = 'idle' | 'saving' | 'saved' | 'preview';
 
   interface PointerDragState {
     readonly kind: 'move' | 'resize';
@@ -132,8 +132,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   let stageCanvasEl = $state<HTMLDivElement | null>(null);
   let programCanvasEl = $state<HTMLDivElement | null>(null);
   let gpuTelemetry = $state<GpuCostTelemetryDto>(DEFAULT_GPU_TELEMETRY);
-  let adaptivePending = $state(false);
-  let replayStatus = $state<ReplayStatus>('idle');
+  const adaptivePending = $derived(stageOutputStatusStore.isAdaptivePending);
+  const replayStatus = $derived(stageOutputStatusStore.replay);
   let youtubeUrlInput = $state('');
   let youtubeInteractive = $state(false);
   let youtubeVideoEl = $state<HTMLVideoElement | null>(null);
@@ -220,7 +220,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     return programMirrorChannel;
   }
 
-  let localRecordingActive = $state(false);
+  const localRecordingActive = $derived(stageOutputStatusStore.isRecording);
   let recorderPushInFlight = false;
   let lastReplayRingPushAt = 0;
 
@@ -228,12 +228,12 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     let active = true;
     void getRecorderStatus().then((status) => {
       if (active && status) {
-        localRecordingActive = status.is_recording;
+        stageOutputStatusStore.setRecording(status.is_recording);
       }
     });
     const onRecordingChange = (event: Event): void => {
       const custom = event as CustomEvent<{ isRecording?: boolean }>;
-      localRecordingActive = Boolean(custom.detail?.isRecording);
+      stageOutputStatusStore.setRecording(Boolean(custom.detail?.isRecording));
     };
     if (typeof window !== 'undefined') {
       window.addEventListener('chromaticity:recording-change', onRecordingChange);
@@ -302,10 +302,10 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }
 
   /** The stage output window is open and drawn natively, so it shows the
-   *  program frames Mix sends; followed once a second. */
-  let nativeOutputLive = $state(false);
+   *  program frames Mix sends; followed once a second via stageOutputStatusStore. */
+  const nativeOutputLive = $derived(stageOutputStatusStore.isNativeOutputLive);
   let programGpuCanvasEl = $state<HTMLCanvasElement | null>(null);
-  let stagedLocalMediaPath = $state<string | null>(null);
+  let stagedLocalMediaPaths = $state<Record<string, string>>({});
   let bridgeScratchCanvas: HTMLCanvasElement | null = null;
   const bridgePushInFlight: Record<string, boolean> = {};
 
@@ -373,10 +373,13 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           : null,
         text_content: layer.kind === 'text' ? (layer.textContent ?? 'CHROMATICITY') : null,
         text_color: layer.kind === 'text' ? (layer.textColor ?? '#ffffff') : null,
-        media_path: layer.kind === 'media' ? stagedLocalMediaPath : null,
+        media_path:
+          layer.kind === 'media'
+            ? (stagedLocalMediaPaths[layer.id] ?? stagedLocalMediaPaths.__default__ ?? null)
+            : null,
         media_url: layer.kind === 'youtube' ? (youtubeNativeStream?.stream_url ?? null) : null,
         webcam_active: layer.kind === 'webcam' && webcamStream !== null,
-        webcam_index: 0,
+        webcam_index: layer.kind === 'webcam' ? (layer.webcamIndex ?? 0) : 0,
         screen_active: layer.kind === 'screen' && screenStream !== null,
       });
     }
@@ -554,10 +557,12 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     const poll = (): void => {
       void getOutputWindowStatus()
         .then((status) => {
-          if (active) nativeOutputLive = status.open && status.native === true;
+          if (active) {
+            stageOutputStatusStore.setNativeOutputLive(status.open && status.native === true);
+          }
         })
         .catch(() => {
-          if (active) nativeOutputLive = false;
+          if (active) stageOutputStatusStore.setNativeOutputLive(false);
         });
     };
     poll();
@@ -607,7 +612,12 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }
 
   function clearLocalMedia(): void {
-    stagedLocalMediaPath = null;
+    const key = selectedLayer?.kind === 'media' ? selectedLayer.id : '__default__';
+    if (key in stagedLocalMediaPaths) {
+      const next = { ...stagedLocalMediaPaths };
+      delete next[key];
+      stagedLocalMediaPaths = next;
+    }
     liveMediaStore.clearLocalMedia();
   }
 
@@ -615,11 +625,15 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     const input = event.currentTarget as HTMLInputElement;
     const file = input.files?.[0];
     if (!file) return;
+    const targetLayerKey = selectedLayer?.kind === 'media' ? selectedLayer.id : '__default__';
     liveMediaStore.loadLocalMediaFile(file);
-    stagedLocalMediaPath = null;
     void stageMixMediaFile(file).then((staged) => {
-      if (!disposed) {
-        stagedLocalMediaPath = staged;
+      if (!disposed && staged !== null) {
+        stagedLocalMediaPaths = {
+          ...stagedLocalMediaPaths,
+          [targetLayerKey]: staged,
+          __default__: staged,
+        };
       }
     });
   }
@@ -1523,9 +1537,9 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }
 
   async function handleToggleAdaptiveScale(): Promise<void> {
-    if (adaptivePending) return;
+    if (stageOutputStatusStore.isAdaptivePending) return;
     const nextEnabled = !gpuTelemetry.adaptive_enabled;
-    adaptivePending = true;
+    stageOutputStatusStore.setAdaptivePending(true);
     try {
       const updated = await setAdaptiveScaleEnabled(nextEnabled);
       if (disposed) return;
@@ -1539,23 +1553,23 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         };
       }
     } finally {
-      adaptivePending = false;
+      stageOutputStatusStore.setAdaptivePending(false);
     }
   }
 
   async function handleSaveReplay(): Promise<void> {
-    if (replayStatus === 'saving') return;
+    if (stageOutputStatusStore.replay === 'saving') return;
     if (replayFeedbackTimer !== null) {
       clearTimeout(replayFeedbackTimer);
       replayFeedbackTimer = null;
     }
-    replayStatus = 'saving';
+    stageOutputStatusStore.setReplay('saving');
     const result = await saveReplayBuffer();
     if (disposed) return;
-    replayStatus = result !== null ? 'saved' : 'preview';
+    stageOutputStatusStore.setReplay(result !== null ? 'saved' : 'preview');
     replayFeedbackTimer = setTimeout(() => {
       if (!disposed) {
-        replayStatus = 'idle';
+        stageOutputStatusStore.setReplay('idle');
       }
       replayFeedbackTimer = null;
     }, 3000);

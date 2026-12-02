@@ -208,43 +208,24 @@ describe('Sources view', () => {
     expect(spoutRow).not.toBeNull();
     if (spoutRow === null) return;
     expect(spoutRow).toHaveClass('disabled');
-    expect(spoutRow).toHaveAttribute('title', 'Spout is Windows-only — use NDI on macOS.');
+    expect(spoutRow).toHaveAttribute(
+      'title',
+      'Spout is Windows-only — live Spout/NDI ingest is planned.',
+    );
     const action = within(spoutRow as HTMLElement).getByRole('button');
     expect(action).toBeDisabled();
   });
 
-  it('cross-platform NDI rows render an enabled Connect button', () => {
-    // NDI cross-platform rows are unconditionally enabled when
-    // `available: true`, regardless of `currentPlatform`. Under jsdom the
-    // detector resolves to `'mac'` (see header comment), so this also
-    // exercises the macOS branch.
+  it('cross-platform NDI rows honestly render a disabled Planned button until M4e lands', () => {
     const { getByText } = render(Sources);
     const ndiRow = getByText('Studio Camera 1').closest('.sources__live-row');
     expect(ndiRow).not.toBeNull();
     if (ndiRow === null) return;
     const ndiAction = within(ndiRow as HTMLElement).getByRole('button');
-    expect(ndiAction).not.toBeDisabled();
-    expect(ndiAction.textContent?.trim()).toBe('Connect');
+    expect(ndiAction).toBeDisabled();
+    expect(ndiAction.textContent?.trim()).toBe('Planned');
     // The platform chip mirrors the fixture's `availability` field.
     expect(within(ndiRow as HTMLElement).getByText('CROSS-PLATFORM')).toBeInTheDocument();
-  });
-
-  it('toggling a connectable NDI row flips the Connect button to Disconnect', async () => {
-    const { getByText } = render(Sources);
-    const ndiRow = getByText('Studio Camera 1').closest('.sources__live-row');
-    expect(ndiRow).not.toBeNull();
-    if (ndiRow === null) return;
-    const action = within(ndiRow as HTMLElement).getByRole('button');
-    expect(action.textContent?.trim()).toBe('Connect');
-    expect(action).toHaveAttribute('aria-pressed', 'false');
-    await fireEvent.click(action);
-    expect(action.textContent?.trim()).toBe('Disconnect');
-    expect(action).toHaveAttribute('aria-pressed', 'true');
-    expect(ndiRow).toHaveClass('connected');
-    // Click again — disconnects.
-    await fireEvent.click(action);
-    expect(action.textContent?.trim()).toBe('Connect');
-    expect(action).toHaveAttribute('aria-pressed', 'false');
   });
 
   it('unavailable live source renders the Unavailable button and a disabled row', () => {

@@ -39,6 +39,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   // The form fields below read and write the persisted settings store.
   // Runtime application of a few preferences is still subsystem-owned,
   // but the operator document itself survives restart.
+  import { invoke } from '@tauri-apps/api/core';
   import { onDestroy } from 'svelte';
 
   import {
@@ -84,6 +85,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     DISPLAY_AUTO,
     displaySettingForMonitor,
     listOutputMonitors,
+    openOutputWindow,
+    toggleOutputFullscreen,
     type MonitorSummary,
   } from '../ipc/output';
   import { pickFolder } from '../ipc/picker';
@@ -94,11 +97,13 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     setAudioChannelPair,
     type DjDeviceProfilePayload,
   } from '../ipc/showtime';
+  import { inspectAllStateMachines } from '../state/diagnostics';
   import { audioDevicesStore } from '../stores/audioDevices.svelte';
   import { audioSnapshotStore } from '../stores/audioSnapshot.svelte';
   import { consoleStore } from '../stores/console.svelte';
   import { loadedSceneStore } from '../stores/loadedScene.svelte';
   import { midiStore } from '../stores/midiStore.svelte';
+  import { sceneFeedbackStore } from '../stores/sceneFeedback.svelte';
   import { settingsStore } from '../stores/settings.svelte';
   import ThemeSwitcher from '../ThemeSwitcher.svelte';
   import { ControlGroup, Fader, Meter, OutputRoutingTile, TabSegment } from '../widgets';
@@ -1086,14 +1091,22 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         <div class="settings__field">
           <span class="settings__label">Visualizer Window</span>
           <div class="settings__field-row">
-            <button type="button" class="settings__btn settings__btn--ghost" disabled
-              >Show resizable window</button
+            <button
+              type="button"
+              class="settings__btn settings__btn--ghost"
+              onclick={() => {
+                void openOutputWindow({ fullscreen: false }).catch(() => {});
+              }}>Show resizable window</button
             >
-            <button type="button" class="settings__btn settings__btn--ghost" disabled
-              >Toggle fullscreen</button
+            <button
+              type="button"
+              class="settings__btn settings__btn--ghost"
+              onclick={() => {
+                void toggleOutputFullscreen().catch(() => {});
+              }}>Toggle fullscreen</button
             >
             <span class="settings__hint settings__hint--inline">
-              output window controls coming soon
+              opens or toggles the dedicated stage output window
             </span>
           </div>
         </div>
@@ -1855,7 +1868,39 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       <div class="settings__row">
         <button
           type="button"
-          disabled
+          onclick={() => {
+            void (async () => {
+              let shellMachines: Record<string, unknown> | null = null;
+              try {
+                shellMachines = await invoke<Record<string, unknown>>('inspect_state_machines');
+              } catch {
+                shellMachines = null;
+              }
+              const bundle = {
+                generated_at_utc: new Date().toISOString(),
+                frontend_state_machines: inspectAllStateMachines(),
+                shell_state_machines: shellMachines,
+                scene_feedback_digest: sceneFeedbackStore.exportAgentDigest(),
+                console_tail: consoleStore.entries.slice(-100),
+              };
+              if (
+                typeof document !== 'undefined' &&
+                typeof Blob !== 'undefined' &&
+                typeof URL !== 'undefined' &&
+                typeof URL.createObjectURL === 'function'
+              ) {
+                const blob = new Blob([JSON.stringify(bundle, null, 2)], {
+                  type: 'application/json',
+                });
+                const url = URL.createObjectURL(blob);
+                const link = document.createElement('a');
+                link.href = url;
+                link.download = `chromaticity-support-bundle-${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
+                link.click();
+                URL.revokeObjectURL(url);
+              }
+            })();
+          }}
           title="Export logs, scene state, and adapter diagnostics as a support bundle"
         >
           <Icon name="save" size={12} /> Generate Support Bundle
