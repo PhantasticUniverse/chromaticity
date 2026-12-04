@@ -877,3 +877,78 @@ fn quad_mirror_and_stylize_fx_render_accurately_on_gpu() {
         "expected R shifted left and B shifted right: left={left_edge:?}, right={right_edge:?}"
     );
 }
+
+#[test]
+fn blur_and_bloom_render_accurately_on_gpu() {
+    let Ok(renderer) = MultipassRenderer::new() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let (w, h) = (64u32, 64u32);
+    // Bright white 12x12 core in the center on a black background.
+    let mut src = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            let v = if (26..38).contains(&x) && (26..38).contains(&y) {
+                255
+            } else {
+                0
+            };
+            src[idx..idx + 4].copy_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let tex = upload(&renderer, (w, h), &src);
+    let mut compositor = ProgramCompositor::new(&renderer);
+
+    // 1. Gaussian blur via audio_link Blur spreads light onto previously dark border pixels.
+    let blur_out = compositor
+        .composite(
+            &renderer,
+            (w, h),
+            &[ProgramLayer {
+                source: &tex,
+                params: MixLayerSpec {
+                    audio_link: Some(MixAudioLink {
+                        target: MixAudioTarget::Blur,
+                        amount: 0.5,
+                    }),
+                    ..MixLayerSpec::default()
+                }
+                .params(1.0),
+            }],
+        )
+        .unwrap();
+    let blur_px = read_texture_rgba8(&renderer, blur_out).unwrap();
+    let border_blur = blur_px[((32 * w + 22) * 4) as usize];
+    assert!(
+        border_blur > 15,
+        "blur should soften bright core into adjacent dark pixels: border={border_blur}"
+    );
+
+    // 2. Bloom halo via audio_link Glow radiates bright glow beyond the core without dimming center.
+    let bloom_out = compositor
+        .composite(
+            &renderer,
+            (w, h),
+            &[ProgramLayer {
+                source: &tex,
+                params: MixLayerSpec {
+                    audio_link: Some(MixAudioLink {
+                        target: MixAudioTarget::Glow,
+                        amount: 1.0,
+                    }),
+                    ..MixLayerSpec::default()
+                }
+                .params(1.0),
+            }],
+        )
+        .unwrap();
+    let bloom_px = read_texture_rgba8(&renderer, bloom_out).unwrap();
+    let center_bloom = bloom_px[((32 * w + 32) * 4) as usize];
+    let halo_bloom = bloom_px[((32 * w + 18) * 4) as usize];
+    assert!(
+        center_bloom >= 250 && halo_bloom > 10,
+        "bloom should keep core bright and add halo: center={center_bloom}, halo={halo_bloom}"
+    );
+}

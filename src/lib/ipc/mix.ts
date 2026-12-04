@@ -154,6 +154,8 @@ export interface MixProgramLayerDto {
   readonly vignette?: number;
   readonly chromatic_aberration?: number;
   readonly scanlines?: number;
+  readonly blur?: number;
+  readonly bloom?: number;
   readonly audio_link: MixAudioLinkDto | null;
   readonly text_content?: string | null;
   readonly text_color?: string | null;

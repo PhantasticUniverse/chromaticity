@@ -186,6 +186,10 @@ pub struct ProgramLayerParams {
     pub chromatic_aberration: f32,
     /// Horizontal CRT scanline modulation (`0.0..=1.0`).
     pub scanlines: f32,
+    /// Gaussian blur radius in source pixels (`0.0..=24.0`).
+    pub blur: f32,
+    /// Bright-highlight bloom / glow intensity (`0.0..=1.0`).
+    pub bloom: f32,
 }
 
 impl ProgramLayerParams {
@@ -214,6 +218,8 @@ impl Default for ProgramLayerParams {
             vignette: 0.0,
             chromatic_aberration: 0.0,
             scanlines: 0.0,
+            blur: 0.0,
+            bloom: 0.0,
         }
     }
 }
@@ -267,6 +273,10 @@ pub struct MixLayerSpec {
     pub chromatic_aberration: f32,
     /// Stylize horizontal scanlines (`0.0..=1.0`).
     pub scanlines: f32,
+    /// Stylize Gaussian blur radius (`0.0..=24.0` px).
+    pub blur: f32,
+    /// Stylize bright-highlight bloom (`0.0..=1.0`).
+    pub bloom: f32,
 }
 
 impl Default for MixLayerSpec {
@@ -287,6 +297,8 @@ impl Default for MixLayerSpec {
             vignette: 0.0,
             chromatic_aberration: 0.0,
             scanlines: 0.0,
+            blur: 0.0,
+            bloom: 0.0,
         }
     }
 }
@@ -381,11 +393,11 @@ pub enum MixAudioTarget {
     Scale,
     /// Hue rotation.
     Hue,
-    /// Glow (not yet drawn by the native compositor).
+    /// Glow / bloom highlight boost.
     Glow,
-    /// Blur (not yet drawn by the native compositor).
+    /// Gaussian blur radius boost.
     Blur,
-    /// RGB split (not yet drawn by the native compositor).
+    /// RGB split / chromatic aberration boost.
     RgbSplit,
 }
 
@@ -413,30 +425,76 @@ impl MixLayerSpec {
         } else {
             0.0
         };
-        let (opacity, boost, audio_hue, audio_rgb_split) = match self.audio_link {
-            Some(MixAudioLink {
-                target: MixAudioTarget::Opacity,
-                amount,
-            }) => (
-                (self.opacity * (0.45 + 0.55 * amount * pulse)).clamp(0.0, 1.0),
-                1.0,
-                0.0,
-                0.0,
-            ),
-            Some(MixAudioLink {
-                target: MixAudioTarget::Scale,
-                amount,
-            }) => (self.opacity, 1.0 + 0.14 * amount * pulse, 0.0, 0.0),
-            Some(MixAudioLink {
-                target: MixAudioTarget::Hue,
-                amount,
-            }) => (self.opacity, 1.0, (amount * 180.0 * pulse).round(), 0.0),
-            Some(MixAudioLink {
-                target: MixAudioTarget::RgbSplit,
-                amount,
-            }) => (self.opacity, 1.0, 0.0, (amount * pulse).clamp(0.0, 1.0)),
-            _ => (self.opacity, 1.0, 0.0, 0.0),
-        };
+        let (opacity, boost, audio_hue, audio_rgb_split, audio_blur, audio_bloom) =
+            match self.audio_link {
+                Some(MixAudioLink {
+                    target: MixAudioTarget::Opacity,
+                    amount,
+                }) => (
+                    (self.opacity * (0.45 + 0.55 * amount * pulse)).clamp(0.0, 1.0),
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                ),
+                Some(MixAudioLink {
+                    target: MixAudioTarget::Scale,
+                    amount,
+                }) => (
+                    self.opacity,
+                    1.0 + 0.14 * amount * pulse,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                ),
+                Some(MixAudioLink {
+                    target: MixAudioTarget::Hue,
+                    amount,
+                }) => (
+                    self.opacity,
+                    1.0,
+                    (amount * 180.0 * pulse).round(),
+                    0.0,
+                    0.0,
+                    0.0,
+                ),
+                Some(MixAudioLink {
+                    target: MixAudioTarget::RgbSplit,
+                    amount,
+                }) => (
+                    self.opacity,
+                    1.0,
+                    0.0,
+                    (amount * pulse).clamp(0.0, 1.0),
+                    0.0,
+                    0.0,
+                ),
+                Some(MixAudioLink {
+                    target: MixAudioTarget::Blur,
+                    amount,
+                }) => (
+                    self.opacity,
+                    1.0,
+                    0.0,
+                    0.0,
+                    (amount * 12.0 * pulse).clamp(0.0, 24.0),
+                    0.0,
+                ),
+                Some(MixAudioLink {
+                    target: MixAudioTarget::Glow,
+                    amount,
+                }) => (
+                    self.opacity,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    (amount * pulse).clamp(0.0, 1.0),
+                ),
+                None => (self.opacity, 1.0, 0.0, 0.0, 0.0, 0.0),
+            };
         let flip_x = if self.mirror == MixMirror::Horizontal {
             -1.0
         } else {
@@ -510,6 +568,8 @@ impl MixLayerSpec {
             vignette: self.vignette.clamp(0.0, 1.0),
             chromatic_aberration: (self.chromatic_aberration + audio_rgb_split).clamp(0.0, 1.0),
             scanlines: self.scanlines.clamp(0.0, 1.0),
+            blur: (self.blur + audio_blur).clamp(0.0, 24.0),
+            bloom: (self.bloom + audio_bloom).clamp(0.0, 1.0),
         }
     }
 }
@@ -865,7 +925,12 @@ fn layer_uniforms(program: (u32, u32), source: (u32, u32), p: &ProgramLayerParam
             taps,
             if p.opaque { 1.0 } else { 0.0 },
         ],
-        [p.scale[0].abs(), p.scale[1].abs(), 0.0, 0.0],
+        [
+            p.scale[0].abs(),
+            p.scale[1].abs(),
+            p.blur.clamp(0.0, 24.0),
+            p.bloom.clamp(0.0, 1.0),
+        ],
         ck,
         ck2,
         lk,
@@ -887,7 +952,7 @@ struct Layer {
     xf1: vec4<f32>,   // m10, m11, half w, half h
     crop: vec4<f32>,  // x0, y0, x1, y1 (program px)
     misc: vec4<f32>,  // opacity, blend, taps, opaque
-    aa: vec4<f32>,    // |scale x|, |scale y|, -, -
+    aa: vec4<f32>,    // |scale x|, |scale y|, blur px (0..24), bloom (0..1)
     ck: vec4<f32>,    // key cb, key cr, similarity, smoothness
     ck2: vec4<f32>,   // spill, spill channel, enabled, -
     lk: vec4<f32>,    // threshold, feather, invert, enabled
@@ -1084,6 +1149,45 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         return vec4<f32>(cb, 1.0);
     }
     var cs = clamp(src.rgb / src.a, vec3<f32>(0.0), vec3<f32>(1.0));
+    if (u.aa.z > 0.05) {
+        // 9-tap circular Gaussian blur in source texel space.
+        let r = u.aa.z;
+        let sp = local_to_source(p);
+        let d = r * 0.70710678;
+        var bacc = src * 0.25;
+        var wsum = 0.25;
+        let offs = array<vec2<f32>, 8>(
+            vec2<f32>(r, 0.0), vec2<f32>(-r, 0.0), vec2<f32>(0.0, r), vec2<f32>(0.0, -r),
+            vec2<f32>(d, d), vec2<f32>(-d, d), vec2<f32>(d, -d), vec2<f32>(-d, -d)
+        );
+        for (var k = 0; k < 8; k = k + 1) {
+            bacc = bacc + bilinear(sp + offs[k]) * 0.09375;
+            wsum = wsum + 0.09375;
+        }
+        let bsrc = bacc / wsum;
+        if (bsrc.a > 0.0) {
+            cs = clamp(bsrc.rgb / bsrc.a, vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+    }
+    if (u.aa.w > 0.001) {
+        // 8-tap bright-highlight bloom halo.
+        let r = 6.0 + u.aa.w * 10.0;
+        let sp = local_to_source(p);
+        let d = r * 0.70710678;
+        let offs = array<vec2<f32>, 8>(
+            vec2<f32>(r, 0.0), vec2<f32>(-r, 0.0), vec2<f32>(0.0, r), vec2<f32>(0.0, -r),
+            vec2<f32>(d, d), vec2<f32>(-d, d), vec2<f32>(d, -d), vec2<f32>(-d, -d)
+        );
+        var glow = vec3<f32>(0.0);
+        for (var k = 0; k < 8; k = k + 1) {
+            let s = bilinear(sp + offs[k]);
+            if (s.a > 0.0) {
+                let rgb = clamp(s.rgb / s.a, vec3<f32>(0.0), vec3<f32>(1.0));
+                glow = glow + max(rgb - vec3<f32>(0.55), vec3<f32>(0.0));
+            }
+        }
+        cs = clamp(cs + (glow / 8.0) * (u.aa.w * 1.4), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
     if (u.fx.z > 0.001) {
         // Chromatic aberration / RGB split: shift R right and B left in source px.
         let ca_px = u.fx.z * 14.0;

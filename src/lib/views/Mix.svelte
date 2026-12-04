@@ -384,6 +384,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         vignette: st?.enabled ? st.vignette : 0,
         chromatic_aberration: st?.enabled ? Math.min(1, st.chromaticAberration / 14) : 0,
         scanlines: st?.enabled ? st.scanlines : 0,
+        blur: st?.enabled ? st.blur : 0,
+        bloom: st?.enabled ? st.bloom : 0,
         audio_link: al?.enabled
           ? {
               target: al.target,
