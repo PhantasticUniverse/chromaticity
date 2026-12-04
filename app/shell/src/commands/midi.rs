@@ -41,9 +41,9 @@
 //! closure section of `docs/EV-GATE-MODEL-AUDIT-checklist.md`.
 
 use crate::state::AppState;
-use chromaticity_midi_adapter::{list_devices, start_input_listen};
+use chromaticity_midi_adapter::{MidiMessage, list_devices, start_input_listen};
 use chromaticity_ui_bridge::{MidiDevicePayload, MidiLearnEventPayload};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 /// Tauri event name emitted on each MIDI learn-mode capture.
 ///
@@ -177,9 +177,31 @@ pub fn stop_midi_learn(state: State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
+/// Route MIDI System Real-Time clock/transport messages (`0xF8`/`0xFA`/`0xFB`/`0xFC`)
+/// into [`AppState::clock_sync`] (`ClockSyncCoordinator`).
+///
+/// Returns `true` when the message was consumed as a real-time clock/transport
+/// byte so the caller can skip flooding the webview event bus with 24 PPQN ticks.
+pub fn route_midi_clock_to_coordinator(app: &AppState, message: &MidiMessage, now_us: u64) -> bool {
+    let byte = match message {
+        MidiMessage::MidiClock => chromaticity_runtime::clock_sync::MIDI_RT_TIMING_CLOCK,
+        MidiMessage::Start => 0xFA,
+        MidiMessage::Continue => 0xFB,
+        MidiMessage::Stop => 0xFC,
+        _ => return false,
+    };
+    let mut coord = match app.clock_sync.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    coord.ingest_midi_byte_us(byte, now_us)
+}
+
 /// Open persistent background MIDI input listeners on all currently-visible
 /// host MIDI input ports, emitting [`MIDI_PERFORMANCE_EVENT`] for every
-/// incoming CC/Note message so learned bindings control live scenes.
+/// incoming CC/Note message so learned bindings control live scenes, and
+/// routing 24 PPQN MIDI Clock (`0xF8`/`0xFA`/`0xFB`/`0xFC`) straight into
+/// [`AppState::clock_sync`].
 ///
 /// Idempotent: replaces any previously opened performance listener set so
 /// hot-plugged ports can be re-attached cleanly without leaking handles.
@@ -199,6 +221,11 @@ pub fn start_midi_performance_listener(
         let app_for_cb = app.clone();
         let port_id_for_cb = desc.id.clone();
         if let Ok(handle) = start_input_listen(port_index, move |message| {
+            let app_state = app_for_cb.state::<AppState>();
+            let now_us = app_state.started_at.elapsed().as_micros() as u64;
+            if route_midi_clock_to_coordinator(app_state.inner(), &message, now_us) {
+                return;
+            }
             let payload = MidiLearnEventPayload::from_message(port_id_for_cb.clone(), &message);
             let _ = app_for_cb.emit(MIDI_PERFORMANCE_EVENT, &payload);
         }) {
@@ -310,5 +337,45 @@ mod tests {
         // Mirrors the `event_name_constant_matches_consumer_listener`
         // pin in `app/shell/src/state/ipc_emit.rs`.
         assert_eq!(super::MIDI_LEARN_EVENT, "midi_learn_event");
+    }
+
+    #[test]
+    fn midi_clock_0xf8_stream_locks_clock_sync_coordinator_to_120_bpm() {
+        use chromaticity_runtime::clock_sync::ClockSourceKind;
+
+        let app = AppState::new();
+        // 120 BPM = 2 beats/sec = 48 pulses/sec -> 20_833 us per 0xF8 pulse.
+        assert!(super::route_midi_clock_to_coordinator(
+            &app,
+            &MidiMessage::Start,
+            0
+        ));
+        let mut t_us = 0_u64;
+        for _ in 0..32 {
+            assert!(super::route_midi_clock_to_coordinator(
+                &app,
+                &MidiMessage::MidiClock,
+                t_us
+            ));
+            t_us += 20_833;
+        }
+        // Non-clock messages must return false so CC/Note events still emit to UI.
+        assert!(!super::route_midi_clock_to_coordinator(
+            &app,
+            &MidiMessage::ControlChange {
+                channel: 0,
+                controller: 1,
+                value: 64,
+            },
+            t_us
+        ));
+
+        let resolved = app.clock_sync.lock().unwrap().resolve(t_us / 1000);
+        assert_eq!(resolved.source, ClockSourceKind::MidiClock);
+        assert!(
+            (resolved.bpm - 120.0).abs() < 0.5,
+            "expected ~120 BPM from 24 PPQN clock, got {}",
+            resolved.bpm
+        );
     }
 }

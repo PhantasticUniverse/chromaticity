@@ -1302,4 +1302,43 @@ vec4 renderMain() {
         );
         assert_eq!(super::native_name_for_syn("syn_Unknown"), None);
     }
+
+    #[test]
+    fn import_syn_scene_preserves_persistent_multipass_flag() {
+        let root = temp_test_dir("persistent_pass");
+        let src = root.join("trails.synScene");
+        let out_parent = root.join("out");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&out_parent).unwrap();
+
+        let scene_json = r#"{
+            "TITLE": "Trails",
+            "CREDIT": "Test Author",
+            "PASSES": [
+                { "TARGET": "feedbackBuf", "PERSISTENT": true, "FLOAT": true }
+            ]
+        }"#;
+        let main_glsl = r#"
+            vec4 renderMain() {
+                if (PASSINDEX == 0.0) {
+                    return vec4(0.2, 0.4, 0.8, 1.0);
+                }
+                return texture(feedbackBuf, _uv);
+            }
+        "#;
+        std::fs::write(src.join("scene.json"), scene_json).unwrap();
+        std::fs::write(src.join("main.glsl"), main_glsl).unwrap();
+
+        let report = import_syn_scene_to_chroma(&src, &out_parent)
+            .expect("persistent multipass .synScene must import");
+        let raw = std::fs::read_to_string(&report.scene_json_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let passes = parsed["PASSES"].as_array().expect("PASSES array");
+        assert_eq!(passes.len(), 1);
+        assert_eq!(passes[0]["TARGET"], "feedbackBuf");
+        assert_eq!(passes[0]["PERSISTENT"], serde_json::Value::Bool(true));
+        assert_eq!(passes[0]["FLOAT"], serde_json::Value::Bool(true));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

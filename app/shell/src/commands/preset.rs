@@ -334,6 +334,38 @@ pub fn save_preset(
     Ok(())
 }
 
+fn clear_preset_snapshot(app: &AppState, data_dir: &Path, id: u32) -> bool {
+    let path = data_dir.join(PRESETS_FILENAME);
+    let mut store = load_preset_store(&path);
+    let removed = if let Some(scene_key) = active_scene_key(app) {
+        store
+            .scenes
+            .get_mut(&scene_key)
+            .and_then(|bank| bank.remove(&id))
+            .is_some()
+    } else {
+        store.global.remove(&id).is_some()
+    };
+    if removed {
+        write_preset_store(data_dir, &store);
+    }
+    removed
+}
+
+/// Remove a saved preset slot from the active scene's preset bank (or global
+/// bank when no scene is loaded) in `<app_data_dir>/presets.json`.
+#[tauri::command]
+pub fn clear_preset(
+    app: tauri::AppHandle,
+    app_state: State<'_, AppState>,
+    id: u32,
+) -> Result<bool, String> {
+    if let Ok(dir) = app.path().app_data_dir() {
+        return Ok(clear_preset_snapshot(app_state.inner(), &dir, id));
+    }
+    Ok(false)
+}
+
 /// Return the active preset id, or `None` when no preset has been
 /// recalled.
 #[tauri::command]
@@ -614,6 +646,46 @@ mod tests {
                 .abs()
                 < 1e-5
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn clear_preset_snapshot_removes_only_target_scene_slot() {
+        use super::{clear_preset_snapshot, load_preset_store, persist_preset_snapshot};
+        use crate::state::LoadedSceneRecord;
+        use chromaticity_scene::loader::load_chroma_dir;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "chromaticity-preset-clear-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        let scene_a_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../resources/scenes/library/demo-kaleido.chroma");
+        let scene_b_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../resources/scenes/library/demo-spectrum.chroma");
+        let app_a = AppState::new();
+        *app_a.loaded_scene.lock().unwrap() = Some(LoadedSceneRecord {
+            scene: load_chroma_dir(&scene_a_path).unwrap(),
+            path: scene_a_path,
+        });
+        persist_preset_snapshot(&app_a, &tmp_dir, 1);
+
+        let app_b = AppState::new();
+        *app_b.loaded_scene.lock().unwrap() = Some(LoadedSceneRecord {
+            scene: load_chroma_dir(&scene_b_path).unwrap(),
+            path: scene_b_path,
+        });
+        persist_preset_snapshot(&app_b, &tmp_dir, 1);
+
+        assert!(clear_preset_snapshot(&app_a, &tmp_dir, 1));
+        assert!(!clear_preset_snapshot(&app_a, &tmp_dir, 1));
+
+        let store = load_preset_store(&tmp_dir.join("presets.json"));
+        assert!(!store.scenes["demo-kaleido"].contains_key(&1));
+        assert!(store.scenes["demo-spectrum"].contains_key(&1));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

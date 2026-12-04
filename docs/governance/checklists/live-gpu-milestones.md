@@ -864,8 +864,9 @@ mixer instead of the frontend snapshot.
 - `CachedMultipass` allocates a readback buffer per call and exposes no
   final-texture accessor yet; milestone 1 (native swapchain) needs one.
 - Feedback is verified with a synthetic trail scene; all 31 bundled scenes
-  declare `"PASSES": []`. Whether `import_syn_scene` carries `PERSISTENT`
-  through to the imported `scene.json` has not been checked.
+  declare `"PASSES": []`. `import_syn_scene_to_chroma` is verified to preserve
+  `PERSISTENT: true` and `FLOAT: true` pass flags verbatim in `scene.json`
+  (`import_syn_scene_preserves_persistent_multipass_flag`).
 
 ## Known gaps carried by 2a
 

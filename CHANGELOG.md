@@ -121,6 +121,14 @@ development. Highlights since initial scaffolding:
   flags on broadcast mixer buses, 10 Hz live backend `BroadcastMixer` meters
   in Mix, per-layer webcam index sync, and Studio Mode GPU dissolve (`Fade ->
   Program` + manual T-bar).
+- Milestone 5c engine & UX hardening: GPU 9-tap Gaussian `blur`, 8-tap
+  bright-highlight `bloom`, and audio-link `Blur`/`Glow` in `ProgramCompositor`,
+  `clear_preset` IPC for scene-scoped preset banks, live 24 PPQN MIDI Clock
+  (`0xF8`/`0xFA`/`0xFB`/`0xFC`) routed into `ClockSyncCoordinator`, verified
+  `.synScene` `PERSISTENT` multipass import preservation, and full P0/P1/P2
+  UI/UX/IA audit remediations (WCAG AA contrast lift, TopBar stability, Perform
+  media-strip unclipping, 2-step Mix layer delete confirmation, unobstructed
+  Library artwork, and 2-column OSC route table).
 - OSC sender allowlist and rate limits (ADR-013 §2–3): **Allowed senders** in
   the OSC view takes addresses or CIDR blocks and drops datagrams from anyone
   else; each OSC address is limited to 100 msg/s and the adapter to 1000 msg/s.
