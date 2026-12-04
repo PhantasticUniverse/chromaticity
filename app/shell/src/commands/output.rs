@@ -147,6 +147,9 @@ pub fn open_output_window(
         .build()
         .map_err(|err| format!("failed to open output window: {err}"))?;
     if native {
+        // Transition to `Starting` before queueing so `window_status` immediately
+        // reports `native: true` instead of racing main-thread surface creation.
+        crate::native_output::mark_starting(&app);
         // The surface must be created on the main thread; queue it there
         // rather than assume which thread this command runs on.
         let app_main = app.clone();
@@ -164,6 +167,7 @@ pub fn open_output_window(
         });
         if let Err(err) = queued {
             eprintln!("[chromaticity-shell] native output not started: {err}");
+            crate::native_output::mark_faulted(&app, format!("native output not started: {err}"));
         }
     }
     window_status(&window)
@@ -242,7 +246,7 @@ fn window_status(window: &tauri::WebviewWindow) -> Result<OutputWindowStatus, St
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        guard.is_some()
+        guard.is_active()
     };
     Ok(OutputWindowStatus {
         open: true,

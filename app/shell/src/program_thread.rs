@@ -302,23 +302,64 @@ impl ProgramBridgeMailboxes {
     }
 }
 
+#[derive(Debug, Default)]
+struct ProgramTextureSlot {
+    generation: u64,
+    latest: Option<(u64, Arc<wgpu::Texture>)>,
+}
+
 /// Zero-copy latest composited program texture published by the program thread
 /// and consumed by [`crate::native_output`].
+///
+/// Generation-gated so a dying `render_tick` from a previous thread generation
+/// cannot publish a ghost Mix frame after [`Self::clear`] or a newer start.
 #[derive(Debug, Default)]
 pub struct ProgramTextureOutput {
-    latest: Mutex<Option<(u64, Arc<wgpu::Texture>)>>,
+    slot: Mutex<ProgramTextureSlot>,
     seq: AtomicU64,
 }
 
 impl ProgramTextureOutput {
-    /// Publish a finished GPU texture and return its monotonic sequence number.
-    pub fn publish(&self, texture: Arc<wgpu::Texture>) -> u64 {
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut guard = match self.latest.lock() {
+    /// Set the active publisher generation and clear any stale texture from
+    /// prior generations.
+    pub fn set_generation(&self, generation: u64) {
+        let mut guard = match self.slot.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        *guard = Some((seq, texture));
+        if guard.generation != generation {
+            guard.generation = generation;
+            guard.latest = None;
+        }
+    }
+
+    /// Publish a finished GPU texture only if `generation` matches the active
+    /// generation, returning its monotonic sequence number or `None` if stale.
+    pub fn publish_for_generation(
+        &self,
+        generation: u64,
+        texture: Arc<wgpu::Texture>,
+    ) -> Option<u64> {
+        let mut guard = match self.slot.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if guard.generation != generation {
+            return None;
+        }
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        guard.latest = Some((seq, texture));
+        Some(seq)
+    }
+
+    /// Publish a finished GPU texture at the current generation (used by unit tests).
+    pub fn publish(&self, texture: Arc<wgpu::Texture>) -> u64 {
+        let mut guard = match self.slot.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        guard.latest = Some((seq, texture));
         seq
     }
 
@@ -326,42 +367,96 @@ impl ProgramTextureOutput {
     /// program compositor is active.
     #[must_use]
     pub fn latest(&self) -> Option<(u64, Arc<wgpu::Texture>)> {
-        let guard = match self.latest.lock() {
+        let guard = match self.slot.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        guard.as_ref().map(|(seq, tex)| (*seq, Arc::clone(tex)))
+        guard
+            .latest
+            .as_ref()
+            .map(|(seq, tex)| (*seq, Arc::clone(tex)))
     }
 
-    /// Clear the published texture (returning native output to the Perform scene).
+    /// Advance the active generation and clear the published texture (returning
+    /// native output to the Perform scene and rejecting any in-flight old-generation publish).
     pub fn clear(&self) {
-        let mut guard = match self.latest.lock() {
+        let mut guard = match self.slot.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        *guard = None;
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.latest = None;
+    }
+
+    /// Clear the published texture only if `generation` is still active so an
+    /// exiting old thread never wipes a newly started generation's output.
+    pub fn clear_for_generation(&self, generation: u64) {
+        let mut guard = match self.slot.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if guard.generation == generation {
+            guard.latest = None;
+        }
     }
 }
 
 /// Sequence, pixel size, and JPEG bytes of one encoded Mix program frame.
 pub type EncodedProgramFrame = (u64, (u32, u32), Arc<Vec<u8>>);
 
+#[derive(Debug, Default)]
+struct ProgramJpegSlot {
+    generation: u64,
+    latest: Option<EncodedProgramFrame>,
+}
+
 /// Latest JPEG-encoded Mix program frame shared with the Mix program monitor
 /// (`get_mix_program_frame`, milestone 4c-3).
 #[derive(Debug, Default)]
 pub struct ProgramJpegOutput {
-    latest: Mutex<Option<EncodedProgramFrame>>,
+    slot: Mutex<ProgramJpegSlot>,
     last_polled_at: Mutex<Option<Instant>>,
 }
 
 impl ProgramJpegOutput {
-    /// Store the latest encoded JPEG frame for `seq`.
-    pub fn publish(&self, seq: u64, size: (u32, u32), jpeg: Arc<Vec<u8>>) {
-        let mut guard = match self.latest.lock() {
+    /// Set the active publisher generation and clear any stale JPEG from prior generations.
+    pub fn set_generation(&self, generation: u64) {
+        let mut guard = match self.slot.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        *guard = Some((seq, size, jpeg));
+        if guard.generation != generation {
+            guard.generation = generation;
+            guard.latest = None;
+        }
+    }
+
+    /// Store the latest encoded JPEG frame only if `generation` is still active.
+    pub fn publish_for_generation(
+        &self,
+        generation: u64,
+        seq: u64,
+        size: (u32, u32),
+        jpeg: Arc<Vec<u8>>,
+    ) -> bool {
+        let mut guard = match self.slot.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if guard.generation != generation {
+            return false;
+        }
+        guard.latest = Some((seq, size, jpeg));
+        true
+    }
+
+    /// Store the latest encoded JPEG frame for `seq` at the current generation.
+    pub fn publish(&self, seq: u64, size: (u32, u32), jpeg: Arc<Vec<u8>>) {
+        let mut guard = match self.slot.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.latest = Some((seq, size, jpeg));
     }
 
     /// Record a monitor poll at `now` and return the newest frame only when its
@@ -375,11 +470,11 @@ impl ProgramJpegOutput {
             };
             *polled = Some(now);
         }
-        let guard = match self.latest.lock() {
+        let guard = match self.slot.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        let (seq, size, jpeg) = guard.as_ref()?;
+        let (seq, size, jpeg) = guard.latest.as_ref()?;
         if since_seq == Some(*seq) {
             return None;
         }
@@ -396,14 +491,15 @@ impl ProgramJpegOutput {
         polled.is_some_and(|t| now.saturating_duration_since(t) <= MONITOR_ACTIVE_WINDOW)
     }
 
-    /// Forget the cached JPEG frame and reader timestamp.
+    /// Advance the active generation and forget the cached JPEG frame and reader timestamp.
     pub fn clear(&self) {
         {
-            let mut guard = match self.latest.lock() {
+            let mut guard = match self.slot.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            *guard = None;
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.latest = None;
         }
         let mut polled = match self.last_polled_at.lock() {
             Ok(g) => g,
@@ -411,40 +507,94 @@ impl ProgramJpegOutput {
         };
         *polled = None;
     }
+
+    /// Clear the cached JPEG frame only if `generation` is still active.
+    pub fn clear_for_generation(&self, generation: u64) {
+        let mut guard = match self.slot.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if guard.generation == generation {
+            guard.latest = None;
+        }
+    }
 }
 
-/// Running handle for the Mix program compositor thread.
-pub struct ProgramThreadHandle {
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+/// Process-wide monotonic generation allocator for Mix program thread sessions.
+static NEXT_PROGRAM_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Explicit lifecycle state machine for the Mix program compositor thread.
+///
+/// Tracks a monotonic `generation` paired with [`ProgramTextureOutput`] and
+/// [`ProgramJpegOutput`] so a dying `render_tick` cannot publish a ghost Mix
+/// frame after [`clear`] or a subsequent [`set_spec`].
+#[derive(Default)]
+pub enum ProgramThreadState {
+    /// No Mix program compositor thread is running.
+    #[default]
+    Idle,
+    /// Mix program compositor thread is running for monotonic `generation`.
+    Running {
+        generation: u64,
+        stop: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    },
 }
 
-impl ProgramThreadHandle {
+impl core::fmt::Debug for ProgramThreadState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Idle => f.write_str("ProgramThreadState::Idle"),
+            Self::Running {
+                generation,
+                stop,
+                thread,
+            } => f
+                .debug_struct("ProgramThreadState::Running")
+                .field("generation", generation)
+                .field("stop_signalled", &stop.load(Ordering::Acquire))
+                .field("thread_active", &thread.is_some())
+                .finish(),
+        }
+    }
+}
+
+impl ProgramThreadState {
     /// Deterministic lowercase lifecycle state label for diagnostics (`inspect_state_machines`).
     #[must_use]
     pub fn state_name(&self) -> &'static str {
-        if self.stop.load(Ordering::Relaxed) {
-            "stopping"
-        } else {
-            "running"
+        match self {
+            Self::Idle => "idle",
+            Self::Running { stop, .. } => {
+                if stop.load(Ordering::Acquire) {
+                    "stopping"
+                } else {
+                    "running"
+                }
+            }
         }
     }
 
-    /// Signal the program thread to exit and join it asynchronously off the
-    /// calling thread so IPC/main-thread callers never stall.
-    pub fn stop(mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            std::thread::spawn(move || {
-                let _ = thread.join();
-            });
-        }
+    /// Signal any running program thread to exit and transition to [`Self::Idle`].
+    ///
+    /// Joining runs off the calling thread inside [`Drop`] so IPC/main-thread
+    /// callers never stall.
+    pub fn stop(&mut self) {
+        let prev = std::mem::replace(self, Self::Idle);
+        drop(prev);
     }
 }
 
-impl Drop for ProgramThreadHandle {
+impl Drop for ProgramThreadState {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        if let Self::Running { stop, thread, .. } = self {
+            stop.store(true, Ordering::Release);
+            if let Some(thread) = thread.take() {
+                std::thread::spawn(move || {
+                    let _ = thread.join();
+                });
+            }
+        }
     }
 }
 
@@ -477,12 +627,12 @@ pub fn set_spec(app: &AppHandle, layers: Vec<ProgramLayerInput>) -> Result<(), S
 /// Stop the program thread (if running) and clear the spec, mailboxes, and
 /// published output texture so native output immediately returns to Perform.
 pub fn clear(state: &AppState) {
-    let handle = match state.program_thread.lock() {
-        Ok(mut g) => g.take(),
-        Err(p) => p.into_inner().take(),
-    };
-    if let Some(handle) = handle {
-        handle.stop();
+    {
+        let mut guard = match state.program_thread.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.stop();
     }
     {
         let mut spec = match state.program_spec.lock() {
@@ -502,8 +652,8 @@ fn start_if_needed(app: &AppHandle) -> Result<(), String> {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    if let Some(existing) = guard.as_ref() {
-        if !existing.stop.load(Ordering::Relaxed) {
+    if let ProgramThreadState::Running { stop, .. } = &*guard {
+        if !stop.load(Ordering::Acquire) {
             return Ok(());
         }
     }
@@ -518,6 +668,10 @@ fn start_if_needed(app: &AppHandle) -> Result<(), String> {
         (shared, res_dir)
     };
 
+    let generation = NEXT_PROGRAM_GENERATION.fetch_add(1, Ordering::Relaxed);
+    state.program_output.set_generation(generation);
+    state.program_jpeg.set_generation(generation);
+
     let stop = Arc::new(AtomicBool::new(false));
     let thread = {
         let app = app.clone();
@@ -528,16 +682,17 @@ fn start_if_needed(app: &AppHandle) -> Result<(), String> {
                 crate::app_nap::with_app_nap_disabled(
                     "Chromaticity Mix program compositor",
                     move || {
-                        run_loop(&app, renderer, resource_dir, &stop);
+                        run_loop(&app, generation, renderer, resource_dir, &stop);
                     },
                 );
             })
             .map_err(|e| format!("mix program thread spawn: {e}"))?
     };
-    *guard = Some(ProgramThreadHandle {
+    *guard = ProgramThreadState::Running {
+        generation,
         stop,
         thread: Some(thread),
-    });
+    };
     Ok(())
 }
 
@@ -578,13 +733,43 @@ struct CachedVideoLayer {
     texture: wgpu::Texture,
 }
 
-/// Active `nokhwa` native webcam capture + GPU texture (milestone 4c-5).
-struct CachedWebcamLayer {
-    capture: Option<crate::native_media::NativeWebcamCapture>,
-    device_index: u32,
-    last_seq: u64,
-    size: (u32, u32),
-    texture: Option<wgpu::Texture>,
+/// Explicit lifecycle state for a native `nokhwa` webcam Mix layer (milestone 4c-5).
+///
+/// Replaces the 2-`Option` + sentinel (`last_seq: 0`, `size: (0, 0)`) struct so
+/// uninitialized textures and failed captures are distinct compile-time variants.
+enum WebcamLayerState {
+    /// Opening the webcam device failed; avoids re-opening every 30 Hz tick until device changes.
+    Failed { device_index: u32 },
+    /// Capture stream is open and waiting for its first frame.
+    Opening {
+        device_index: u32,
+        capture: crate::native_media::NativeWebcamCapture,
+    },
+    /// Capture stream is active and has uploaded at least one frame to `texture`.
+    Streaming {
+        device_index: u32,
+        capture: crate::native_media::NativeWebcamCapture,
+        last_seq: u64,
+        size: (u32, u32),
+        texture: wgpu::Texture,
+    },
+}
+
+impl WebcamLayerState {
+    fn device_index(&self) -> u32 {
+        match self {
+            Self::Failed { device_index }
+            | Self::Opening { device_index, .. }
+            | Self::Streaming { device_index, .. } => *device_index,
+        }
+    }
+
+    fn texture(&self) -> Option<&wgpu::Texture> {
+        match self {
+            Self::Streaming { texture, .. } => Some(texture),
+            Self::Failed { .. } | Self::Opening { .. } => None,
+        }
+    }
 }
 
 /// Reusable state owned exclusively by the program compositor thread (also
@@ -602,7 +787,7 @@ struct ProgramWorker {
     text_layers: HashMap<String, CachedTextLayer>,
     image_layers: HashMap<String, CachedImageLayer>,
     video_layers: HashMap<String, CachedVideoLayer>,
-    webcam_layers: HashMap<String, CachedWebcamLayer>,
+    webcam_layers: HashMap<String, WebcamLayerState>,
     bridge_textures: HashMap<String, CachedBridgeTexture>,
     envelopes: SynAudioEnvelopeBank,
     last_elapsed_secs: f32,
@@ -916,42 +1101,84 @@ impl ProgramWorker {
                     let needs_open = self
                         .webcam_layers
                         .get(&layer.id)
-                        .is_none_or(|c| c.device_index != *device_index);
+                        .is_none_or(|c| c.device_index() != *device_index);
                     if needs_open {
                         self.webcam_layers.remove(&layer.id);
-                        let capture =
-                            crate::native_media::NativeWebcamCapture::start(*device_index).ok();
-                        self.webcam_layers.insert(
-                            layer.id.clone(),
-                            CachedWebcamLayer {
-                                capture,
-                                device_index: *device_index,
-                                last_seq: 0,
-                                size: (0, 0),
-                                texture: None,
-                            },
-                        );
+                        let next_state =
+                            match crate::native_media::NativeWebcamCapture::start(*device_index) {
+                                Ok(capture) => WebcamLayerState::Opening {
+                                    device_index: *device_index,
+                                    capture,
+                                },
+                                Err(_) => WebcamLayerState::Failed {
+                                    device_index: *device_index,
+                                },
+                            };
+                        self.webcam_layers.insert(layer.id.clone(), next_state);
                     }
-                    if let Some(cached) = self.webcam_layers.get_mut(&layer.id) {
-                        if let Some((seq, size, rgba)) =
-                            cached.capture.as_ref().and_then(|c| c.latest())
-                        {
-                            if seq != cached.last_seq {
-                                if cached.texture.is_none() || cached.size != size {
-                                    cached.texture = Some(create_layer_texture(
+                    if let Some(current) = self.webcam_layers.remove(&layer.id) {
+                        let updated = match current {
+                            WebcamLayerState::Failed { device_index } => {
+                                WebcamLayerState::Failed { device_index }
+                            }
+                            WebcamLayerState::Opening {
+                                device_index,
+                                capture,
+                            } => {
+                                if let Some((seq, size, rgba)) = capture.latest() {
+                                    let texture = create_layer_texture(
                                         self.renderer.device(),
                                         size,
                                         "chromaticity-shell mix webcam layer",
-                                    ));
-                                    cached.size = size;
+                                    );
+                                    upload_rgba(&self.renderer, &texture, size, &rgba);
+                                    WebcamLayerState::Streaming {
+                                        device_index,
+                                        capture,
+                                        last_seq: seq,
+                                        size,
+                                        texture,
+                                    }
+                                } else {
+                                    WebcamLayerState::Opening {
+                                        device_index,
+                                        capture,
+                                    }
                                 }
-                                if let Some(tex) = cached.texture.as_ref() {
-                                    upload_rgba(&self.renderer, tex, size, &rgba);
-                                }
-                                cached.last_seq = seq;
                             }
-                        }
-                        if cached.texture.is_some() && cached.last_seq > 0 {
+                            WebcamLayerState::Streaming {
+                                device_index,
+                                capture,
+                                mut last_seq,
+                                mut size,
+                                mut texture,
+                            } => {
+                                if let Some((seq, next_size, rgba)) = capture.latest() {
+                                    if seq != last_seq {
+                                        if size != next_size {
+                                            texture = create_layer_texture(
+                                                self.renderer.device(),
+                                                next_size,
+                                                "chromaticity-shell mix webcam layer",
+                                            );
+                                            size = next_size;
+                                        }
+                                        upload_rgba(&self.renderer, &texture, size, &rgba);
+                                        last_seq = seq;
+                                    }
+                                }
+                                WebcamLayerState::Streaming {
+                                    device_index,
+                                    capture,
+                                    last_seq,
+                                    size,
+                                    texture,
+                                }
+                            }
+                        };
+                        let ready = updated.texture().is_some();
+                        self.webcam_layers.insert(layer.id.clone(), updated);
+                        if ready {
                             params.opaque = true;
                             resolved.push((ResolvedSource::Webcam(layer.id.clone()), params));
                             continue;
@@ -1015,9 +1242,10 @@ impl ProgramWorker {
                 ResolvedSource::Text(id) => self.text_layers.get(id).map(|c| &c.texture),
                 ResolvedSource::Image(id) => self.image_layers.get(id).map(|c| &c.texture),
                 ResolvedSource::Video(id) => self.video_layers.get(id).map(|c| &c.texture),
-                ResolvedSource::Webcam(id) => {
-                    self.webcam_layers.get(id).and_then(|c| c.texture.as_ref())
-                }
+                ResolvedSource::Webcam(id) => self
+                    .webcam_layers
+                    .get(id)
+                    .and_then(WebcamLayerState::texture),
                 ResolvedSource::Bridge(id) => self.bridge_textures.get(id).map(|c| &c.texture),
             };
             if let Some(source) = tex {
@@ -1175,6 +1403,7 @@ fn upload_rgba(
 
 fn run_loop(
     app: &AppHandle,
+    generation: u64,
     renderer: MultipassRenderer,
     resource_dir: Option<PathBuf>,
     stop: &AtomicBool,
@@ -1191,11 +1420,11 @@ fn run_loop(
     let mut tick_cost = Durations::default();
     let mut errors = 0u32;
 
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Acquire) {
         let now = Instant::now();
         if now < next_tick {
             std::thread::sleep(next_tick - now);
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Ordering::Acquire) {
                 break;
             }
         } else if now.saturating_duration_since(next_tick) > PROGRAM_TICK {
@@ -1214,8 +1443,8 @@ fn run_loop(
             guard.clone()
         };
         if layers.is_empty() {
-            state.program_output.clear();
-            state.program_jpeg.clear();
+            state.program_output.clear_for_generation(generation);
+            state.program_jpeg.clear_for_generation(generation);
             continue;
         }
 
@@ -1237,12 +1466,22 @@ fn run_loop(
             |scene_id| crate::commands::osc::resolve_scene_dir(&state, scene_id),
         );
 
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+
         match rendered {
             Ok(tex) => {
-                let seq = state.program_output.publish(Arc::clone(&tex));
-                let recording_active = match state.recorder_output_file.lock() {
-                    Ok(g) => g.is_some(),
-                    Err(p) => p.into_inner().is_some(),
+                let Some(seq) = state
+                    .program_output
+                    .publish_for_generation(generation, Arc::clone(&tex))
+                else {
+                    // This thread's generation was superseded by `clear()` or a new start.
+                    break;
+                };
+                let recording_active = match state.recorder_session.lock() {
+                    Ok(g) => g.is_disk_recording(),
+                    Err(p) => p.into_inner().is_disk_recording(),
                 };
                 let streaming_active = match state.twitch_stream.lock() {
                     Ok(g) => g.is_accepting_frames(),
@@ -1256,9 +1495,14 @@ fn run_loop(
                     match worker.encode_jpeg(&tex, PROGRAM_JPEG_QUALITY) {
                         Ok(jpeg_bytes) => {
                             let jpeg = Arc::new(jpeg_bytes);
-                            state
-                                .program_jpeg
-                                .publish(seq, PROGRAM_SIZE, Arc::clone(&jpeg));
+                            if !state.program_jpeg.publish_for_generation(
+                                generation,
+                                seq,
+                                PROGRAM_SIZE,
+                                Arc::clone(&jpeg),
+                            ) {
+                                break;
+                            }
                             if recording_active || replay_due {
                                 last_replay_push = tick_start;
                                 let _ = crate::commands::recorder::push_recorder_jpeg_frame_impl(
@@ -1305,8 +1549,8 @@ fn run_loop(
         }
     }
 
-    state.program_output.clear();
-    state.program_jpeg.clear();
+    state.program_output.clear_for_generation(generation);
+    state.program_jpeg.clear_for_generation(generation);
 }
 
 #[cfg(test)]
@@ -1619,5 +1863,67 @@ mod tests {
         assert!(!out.has_recent_reader(t0 + MONITOR_ACTIVE_WINDOW + Duration::from_millis(50)));
         out.clear();
         assert!(out.poll(None, t0).is_none());
+    }
+
+    #[test]
+    fn program_output_generation_gate_rejects_ghost_frames_after_clear() {
+        let Ok(renderer) = MultipassRenderer::new() else {
+            return; // headless host without GPU
+        };
+        let tex = Arc::new(super::create_layer_texture(
+            renderer.device(),
+            (4, 4),
+            "ghost-frame-test",
+        ));
+        let out = ProgramTextureOutput::default();
+        out.set_generation(1);
+        assert_eq!(out.publish_for_generation(1, Arc::clone(&tex)), Some(1));
+        assert!(out.latest().is_some());
+
+        // `clear()` advances generation so a late publish from gen 1 is rejected.
+        out.clear();
+        assert!(out.latest().is_none());
+        assert_eq!(out.publish_for_generation(1, Arc::clone(&tex)), None);
+        assert!(out.latest().is_none());
+
+        // A new generation 2 publishes cleanly, and gen 1's exit clear cannot wipe gen 2.
+        out.set_generation(2);
+        assert_eq!(out.publish_for_generation(2, Arc::clone(&tex)), Some(2));
+        out.clear_for_generation(1);
+        assert_eq!(out.latest().map(|(seq, _)| seq), Some(2));
+
+        // Same generation gating on ProgramJpegOutput.
+        let jpeg_out = ProgramJpegOutput::default();
+        let t0 = Instant::now();
+        jpeg_out.set_generation(1);
+        assert!(jpeg_out.publish_for_generation(1, 1, (4, 4), Arc::new(vec![0xFF, 0xD8])));
+        jpeg_out.clear();
+        assert!(!jpeg_out.publish_for_generation(1, 2, (4, 4), Arc::new(vec![0xFF, 0xD8])));
+        assert!(jpeg_out.poll(None, t0).is_none());
+    }
+
+    #[test]
+    fn program_thread_state_stop_and_drop_signal_release_acquire() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut state = super::ProgramThreadState::default();
+        assert_eq!(state.state_name(), "idle");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        state = super::ProgramThreadState::Running {
+            generation: 1,
+            stop: Arc::clone(&stop),
+            thread: Some(thread),
+        };
+        assert_eq!(state.state_name(), "running");
+        state.stop();
+        assert_eq!(state.state_name(), "idle");
+        assert!(stop.load(Ordering::Acquire));
     }
 }

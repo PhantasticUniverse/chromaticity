@@ -358,11 +358,24 @@ impl ScriptCommandSender for CollectingSender {
     }
 }
 
+/// Explicit lifecycle state of the background QuickJS worker thread.
+///
+/// Ensures a dead/disconnected worker channel is never retained permanently in
+/// `ScriptHost` and can always be reaped and respawned cleanly.
+enum WorkerChannel {
+    /// No worker thread spawned yet (or a dead worker was reaped).
+    Stopped,
+    /// Active worker thread with its request channel and join handle.
+    Running {
+        tx: Sender<WorkerRequest>,
+        join: JoinHandle<()>,
+    },
+}
+
 /// Long-lived shell `script.js` host owned by [`crate::state::AppState`].
 pub struct ScriptHost {
     state: ScriptHostState,
-    worker_tx: Option<Sender<WorkerRequest>>,
-    worker_join: Option<JoinHandle<()>>,
+    worker: WorkerChannel,
     last_emitted: HashMap<String, f32>,
     envelopes: SynAudioEnvelopeBank,
     /// Clock value of the previous [`ScriptHost::tick_at`] call, so `dt`
@@ -390,8 +403,7 @@ impl ScriptHost {
     pub fn new() -> Self {
         Self {
             state: ScriptHostState::Idle,
-            worker_tx: None,
-            worker_join: None,
+            worker: WorkerChannel::Stopped,
             last_emitted: HashMap::new(),
             last_tick_elapsed: None,
             envelopes: SynAudioEnvelopeBank::new(),
@@ -422,61 +434,74 @@ impl ScriptHost {
     }
 
     /// Arm an in-memory `script.js` source directly (used by tests and live Author).
+    ///
+    /// If the background QuickJS worker died unexpectedly, transparently resets
+    /// the dead channel and respawns a fresh worker once before reporting an error.
     pub fn set_inline_script(&mut self, scene_id: String, source: String) {
         self.last_emitted.clear();
         self.last_tick_elapsed = None;
         // Imported `.synScene` scripts reference reference-format names;
         // translate them to the native API (no-op for native scripts).
         let source = crate::syn_compat::adapt_syn_script(&source);
-        if let Err(err) = self.ensure_worker() {
-            self.state = ScriptHostState::Error {
-                scene_id,
-                message: err,
-            };
-            return;
-        }
-        let Some(tx) = self.worker_tx.as_ref() else {
-            self.state = ScriptHostState::Error {
-                scene_id,
-                message: "script host worker channel unavailable".into(),
-            };
-            return;
-        };
-        let (reply_tx, reply_rx) = mpsc::channel();
-        if tx
-            .send(WorkerRequest::Load {
-                source,
-                reply: reply_tx,
-            })
-            .is_err()
-        {
-            self.state = ScriptHostState::Error {
-                scene_id,
-                message: "script host worker disconnected".into(),
-            };
-            return;
-        }
-        match reply_rx.recv() {
-            Ok(Ok(out)) => {
-                let count = out.emitted.len();
-                self.last_emitted = out.emitted;
-                self.state = ScriptHostState::Active {
-                    scene_id,
-                    ticks_executed: 0,
-                    last_emitted_count: count,
-                };
-            }
-            Ok(Err(err)) => {
+
+        for attempt in 0..2 {
+            if let Err(err) = self.ensure_worker() {
                 self.state = ScriptHostState::Error {
                     scene_id,
                     message: err,
                 };
+                return;
             }
-            Err(_) => {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            let send_ok = match &self.worker {
+                WorkerChannel::Running { tx, .. } => tx
+                    .send(WorkerRequest::Load {
+                        source: source.clone(),
+                        reply: reply_tx,
+                    })
+                    .is_ok(),
+                WorkerChannel::Stopped => false,
+            };
+            if !send_ok {
+                self.reset_dead_worker();
+                if attempt == 0 {
+                    continue;
+                }
                 self.state = ScriptHostState::Error {
                     scene_id,
-                    message: "script host worker reply channel closed".into(),
+                    message: "script host worker disconnected".into(),
                 };
+                return;
+            }
+            match reply_rx.recv() {
+                Ok(Ok(out)) => {
+                    let count = out.emitted.len();
+                    self.last_emitted = out.emitted;
+                    self.state = ScriptHostState::Active {
+                        scene_id,
+                        ticks_executed: 0,
+                        last_emitted_count: count,
+                    };
+                    return;
+                }
+                Ok(Err(err)) => {
+                    self.state = ScriptHostState::Error {
+                        scene_id,
+                        message: err,
+                    };
+                    return;
+                }
+                Err(_) => {
+                    self.reset_dead_worker();
+                    if attempt == 0 {
+                        continue;
+                    }
+                    self.state = ScriptHostState::Error {
+                        scene_id,
+                        message: "script host worker reply channel closed".into(),
+                    };
+                    return;
+                }
             }
         }
     }
@@ -485,8 +510,12 @@ impl ScriptHost {
     pub fn clear_scene(&mut self) {
         self.last_emitted.clear();
         self.last_tick_elapsed = None;
-        if let Some(tx) = self.worker_tx.as_ref() {
-            let _ = tx.send(WorkerRequest::Clear);
+        let disconnected = match &self.worker {
+            WorkerChannel::Running { tx, .. } => tx.send(WorkerRequest::Clear).is_err(),
+            WorkerChannel::Stopped => false,
+        };
+        if disconnected {
+            self.reset_dead_worker();
         }
         self.state = ScriptHostState::Idle;
     }
@@ -528,9 +557,13 @@ impl ScriptHost {
             ScriptHostState::Active { scene_id, .. } => scene_id.clone(),
             ScriptHostState::Idle | ScriptHostState::Error { .. } => return HashMap::new(),
         };
-        let Some(tx) = self.worker_tx.as_ref() else {
+        if !matches!(self.worker, WorkerChannel::Running { .. }) {
+            self.state = ScriptHostState::Error {
+                scene_id,
+                message: "script host worker disconnected".into(),
+            };
             return HashMap::new();
-        };
+        }
         let (reply_tx, reply_rx) = mpsc::channel();
         let elapsed_secs = sanitize_js_f32(elapsed_secs);
         let dt = sanitize_js_f32(dt);
@@ -549,21 +582,25 @@ impl ScriptHost {
         };
         let envelopes = self.envelopes.advance(audio, dt, beat_time);
 
-        if tx
-            .send(WorkerRequest::Tick {
-                elapsed_secs,
-                dt,
-                frame,
-                rms,
-                peak,
-                bpm,
-                envelopes,
-                on_beat,
-                beat_time,
-                reply: reply_tx,
-            })
-            .is_err()
-        {
+        let send_ok = match &self.worker {
+            WorkerChannel::Running { tx, .. } => tx
+                .send(WorkerRequest::Tick {
+                    elapsed_secs,
+                    dt,
+                    frame,
+                    rms,
+                    peak,
+                    bpm,
+                    envelopes,
+                    on_beat,
+                    beat_time,
+                    reply: reply_tx,
+                })
+                .is_ok(),
+            WorkerChannel::Stopped => false,
+        };
+        if !send_ok {
+            self.reset_dead_worker();
             self.state = ScriptHostState::Error {
                 scene_id,
                 message: "script host worker disconnected".into(),
@@ -593,6 +630,7 @@ impl ScriptHost {
                 HashMap::new()
             }
             Err(_) => {
+                self.reset_dead_worker();
                 self.state = ScriptHostState::Error {
                     scene_id,
                     message: "script host worker reply channel closed".into(),
@@ -610,22 +648,28 @@ impl ScriptHost {
         prev: f32,
         next: f32,
     ) -> HashMap<String, f32> {
-        if !matches!(self.state, ScriptHostState::Active { .. }) {
-            return HashMap::new();
-        }
-        let Some(tx) = self.worker_tx.as_ref() else {
-            return HashMap::new();
+        let scene_id = match &self.state {
+            ScriptHostState::Active { scene_id, .. } => scene_id.clone(),
+            ScriptHostState::Idle | ScriptHostState::Error { .. } => return HashMap::new(),
         };
         let (reply_tx, reply_rx) = mpsc::channel();
-        if tx
-            .send(WorkerRequest::ControlChange {
-                name: name.to_string(),
-                prev: sanitize_js_f32(prev),
-                next: sanitize_js_f32(next),
-                reply: reply_tx,
-            })
-            .is_err()
-        {
+        let send_ok = match &self.worker {
+            WorkerChannel::Running { tx, .. } => tx
+                .send(WorkerRequest::ControlChange {
+                    name: name.to_string(),
+                    prev: sanitize_js_f32(prev),
+                    next: sanitize_js_f32(next),
+                    reply: reply_tx,
+                })
+                .is_ok(),
+            WorkerChannel::Stopped => false,
+        };
+        if !send_ok {
+            self.reset_dead_worker();
+            self.state = ScriptHostState::Error {
+                scene_id,
+                message: "script host worker disconnected".into(),
+            };
             return HashMap::new();
         }
         match reply_rx.recv() {
@@ -633,7 +677,15 @@ impl ScriptHost {
                 self.last_emitted.extend(out.emitted.clone());
                 out.emitted
             }
-            _ => HashMap::new(),
+            Ok(Err(_)) => HashMap::new(),
+            Err(_) => {
+                self.reset_dead_worker();
+                self.state = ScriptHostState::Error {
+                    scene_id,
+                    message: "script host worker reply channel closed".into(),
+                };
+                HashMap::new()
+            }
         }
     }
 
@@ -685,8 +737,28 @@ impl ScriptHost {
         &self.last_emitted
     }
 
+    /// Reap a disconnected or exited worker thread and reset `self.worker` to
+    /// [`WorkerChannel::Stopped`] so the next load spawns a fresh worker.
+    fn reset_dead_worker(&mut self) {
+        if let WorkerChannel::Running { tx, join } =
+            std::mem::replace(&mut self.worker, WorkerChannel::Stopped)
+        {
+            drop(tx);
+            if join.is_finished() {
+                let _ = join.join();
+            }
+        }
+    }
+
     fn ensure_worker(&mut self) -> Result<(), String> {
-        if self.worker_tx.is_some() {
+        let already_dead = match &self.worker {
+            WorkerChannel::Running { join, .. } => join.is_finished(),
+            WorkerChannel::Stopped => false,
+        };
+        if already_dead {
+            self.reset_dead_worker();
+        }
+        if matches!(self.worker, WorkerChannel::Running { .. }) {
             return Ok(());
         }
         let (tx, rx) = mpsc::channel();
@@ -694,18 +766,18 @@ impl ScriptHost {
             .name("chromaticity-script-host".into())
             .spawn(move || run_script_worker(rx))
             .map_err(|err| format!("failed to spawn script host worker: {err}"))?;
-        self.worker_tx = Some(tx);
-        self.worker_join = Some(join);
+        self.worker = WorkerChannel::Running { tx, join };
         Ok(())
     }
 }
 
 impl Drop for ScriptHost {
     fn drop(&mut self) {
-        if let Some(tx) = self.worker_tx.take() {
+        if let WorkerChannel::Running { tx, join } =
+            std::mem::replace(&mut self.worker, WorkerChannel::Stopped)
+        {
             let _ = tx.send(WorkerRequest::Shutdown);
-        }
-        if let Some(join) = self.worker_join.take() {
+            drop(tx);
             let _ = join.join();
         }
     }
@@ -858,6 +930,10 @@ fn drain_writes(writes: &Arc<Mutex<HashMap<String, f32>>>) -> HashMap<String, f3
 #[cfg(test)]
 #[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod script_host_pins {
+    //! Evidence: EV-SCRIPT-CONTRACT (T1) — validates QuickJS script host
+    //! lifecycle (`Idle`, `Active`, `Error`), control handlers, real-time `dt`
+    //! clamping, and automatic recovery from a dead worker channel.
+
     use super::*;
 
     #[test]
@@ -1020,5 +1096,74 @@ mod script_host_pins {
         assert!(tick.get("bass_hits").copied().unwrap_or(0.0) > 0.0);
         assert!(tick.get("bass_pres").copied().unwrap_or(0.0) > 0.0);
         assert!(tick.get("audio_t").copied().unwrap_or(0.0) > 0.0);
+    }
+
+    #[test]
+    fn script_host_detects_dead_worker_and_recovers_on_reload() {
+        let mut host = ScriptHost::new();
+        host.set_inline_script(
+            "initial".into(),
+            "function setup() { setUniform('alive', 1.0); }".into(),
+        );
+        assert_eq!(host.state_name(), "active");
+
+        // Simulate the QuickJS worker thread dying unexpectedly by replacing
+        // `worker` with a disconnected channel + already-exited thread handle.
+        let (dead_tx, dead_rx) = mpsc::channel();
+        drop(dead_rx);
+        let dead_join = std::thread::spawn(|| {});
+        while !dead_join.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let old = std::mem::replace(
+            &mut host.worker,
+            WorkerChannel::Running {
+                tx: dead_tx,
+                join: dead_join,
+            },
+        );
+        if let WorkerChannel::Running { tx, join } = old {
+            let _ = tx.send(WorkerRequest::Shutdown);
+            drop(tx);
+            let _ = join.join();
+        }
+
+        // `tick` detects the disconnected channel, resets the worker to Stopped,
+        // and transitions to Error instead of staying permanently wedged.
+        let out = host.tick(0.1, 0.016, 1, &AudioUniformSnapshot::default());
+        assert!(out.is_empty());
+        assert_eq!(host.state_name(), "error");
+        assert!(matches!(host.worker, WorkerChannel::Stopped));
+
+        // Reloading a scene transparently respawns a healthy worker.
+        host.set_inline_script(
+            "recovered".into(),
+            "function setup() { setUniform('recovered', 42.0); }".into(),
+        );
+        assert_eq!(host.state_name(), "active");
+        assert!((host.last_emitted().get("recovered").copied().unwrap_or(0.0) - 42.0).abs() < 1e-4);
+
+        // Even if the worker dies right before `set_inline_script`, one call recovers cleanly.
+        let (dead_tx2, dead_rx2) = mpsc::channel();
+        drop(dead_rx2);
+        let dead_join2 = std::thread::spawn(|| {});
+        let old2 = std::mem::replace(
+            &mut host.worker,
+            WorkerChannel::Running {
+                tx: dead_tx2,
+                join: dead_join2,
+            },
+        );
+        if let WorkerChannel::Running { tx, join } = old2 {
+            let _ = tx.send(WorkerRequest::Shutdown);
+            drop(tx);
+            let _ = join.join();
+        }
+        host.set_inline_script(
+            "auto-recovered".into(),
+            "function setup() { setUniform('auto', 7.0); }".into(),
+        );
+        assert_eq!(host.state_name(), "active");
+        assert!((host.last_emitted().get("auto").copied().unwrap_or(0.0) - 7.0).abs() < 1e-4);
     }
 }

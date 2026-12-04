@@ -91,15 +91,87 @@ pub fn replay_schedule(offsets: &[Duration], fps: u32) -> Vec<usize> {
     out
 }
 
-/// Open on-disk fMP4 file (and, once frames arrive, the paced `ffmpeg`
-/// encoder writing H.264 video plus program audio) backing an active
-/// recording session.
+/// Exclusive output sink for an active local recording session.
+///
+/// Replaces the mutually exclusive `file: Option<File>` + `encoder: Option<PacedEncoder>`
+/// fields so a `(None, None)` zombie state is unrepresentable by construction.
 #[derive(Debug)]
-pub struct ActiveRecordingFile {
-    pub path: PathBuf,
-    pub file: Option<std::fs::File>,
-    pub encoder: Option<crate::paced_encoder::PacedEncoder>,
-    pub ffmpeg_frames: u64,
+pub enum RecordingSink {
+    /// In-memory muxer recording (no on-disk `.mp4` path).
+    MemoryOnly,
+    /// Open on-disk fMP4 file receiving raw H.264 NAL fragments or awaiting the
+    /// first composited JPEG frame before handing the path to `PacedEncoder`.
+    RawFile { path: PathBuf, file: std::fs::File },
+    /// Active paced `ffmpeg` H.264 + AAC fragmented-MP4 encoder writing to `path`.
+    PacedEncoder {
+        path: PathBuf,
+        encoder: crate::paced_encoder::PacedEncoder,
+        frames: u64,
+    },
+}
+
+/// Explicit single-mutex lifecycle state machine for the local fMP4 recorder.
+///
+/// Unifies the previously split `recorder_muxer` and `recorder_output_file`
+/// mutexes so `start`, `stop`, and `program_thread` frame pushes cannot observe
+/// torn states or leak corrupt 0-frame `.mp4` files.
+#[derive(Debug)]
+pub enum RecorderSession {
+    /// No recording active; retains the most recent muxer configuration for
+    /// status snapshots and replay-buffer flushes.
+    Idle { last_config: Fmp4MuxerConfig },
+    /// Active recording session owning both the fMP4 muxer and its exclusive sink.
+    Recording {
+        muxer: Box<Fmp4Muxer>,
+        sink: RecordingSink,
+    },
+}
+
+impl Default for RecorderSession {
+    fn default() -> Self {
+        Self::Idle {
+            last_config: Fmp4MuxerConfig::default(),
+        }
+    }
+}
+
+impl RecorderSession {
+    /// Deterministic lowercase lifecycle state label for diagnostics (`inspect_state_machines`).
+    #[must_use]
+    pub fn state_name(&self) -> &'static str {
+        match self {
+            Self::Idle { .. } => "idle",
+            Self::Recording { muxer, .. } => muxer.state().label(),
+        }
+    }
+
+    /// Returns `true` iff a recording session is actively running.
+    #[must_use]
+    pub fn is_recording(&self) -> bool {
+        matches!(self, Self::Recording { .. })
+    }
+
+    /// Returns `true` iff an on-disk recording session (`RawFile` or `PacedEncoder`)
+    /// is actively running and should receive composited JPEG frames.
+    #[must_use]
+    pub fn is_disk_recording(&self) -> bool {
+        matches!(
+            self,
+            Self::Recording {
+                sink: RecordingSink::RawFile { .. } | RecordingSink::PacedEncoder { .. },
+                ..
+            }
+        )
+    }
+
+    /// Active or most recently configured [`Fmp4MuxerConfig`].
+    #[must_use]
+    pub fn config(&self) -> &Fmp4MuxerConfig {
+        match self {
+            Self::Idle { last_config } => last_config,
+            Self::Recording { muxer, .. } => muxer.config(),
+        }
+    }
 }
 
 /// Output frame rate of local recordings (divides 48 kHz, so every frame
@@ -215,15 +287,16 @@ struct LiveRecorderTelemetry {
 }
 
 fn collect_live_telemetry(
-    active_file: Option<&ActiveRecordingFile>,
+    session: &RecorderSession,
     jpeg_ring: Option<&std::collections::VecDeque<ReplayFrame>>,
 ) -> LiveRecorderTelemetry {
-    let (ffmpeg_frames, active_file_bytes) = match active_file {
-        Some(active) if active.ffmpeg_frames > 0 => {
-            let bytes = std::fs::metadata(&active.path)
-                .map(|m| m.len())
-                .unwrap_or(0);
-            (active.ffmpeg_frames, bytes)
+    let (ffmpeg_frames, active_file_bytes) = match session {
+        RecorderSession::Recording {
+            sink: RecordingSink::PacedEncoder { path, frames, .. },
+            ..
+        } if *frames > 0 => {
+            let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            (*frames, bytes)
         }
         _ => (0, 0),
     };
@@ -240,14 +313,17 @@ fn collect_live_telemetry(
 }
 
 fn build_status_dto(
-    muxer: Option<&Fmp4Muxer>,
+    session: &RecorderSession,
     replay: &ReplayBuffer,
     live: &LiveRecorderTelemetry,
 ) -> RecorderStatusDto {
-    let default_cfg = Fmp4MuxerConfig::default();
-    let (state, width, height) = match muxer {
-        Some(m) => (m.state(), m.config().width, m.config().height),
-        None => (RecorderState::Idle, default_cfg.width, default_cfg.height),
+    let (state, width, height) = match session {
+        RecorderSession::Idle { last_config } => {
+            (RecorderState::Idle, last_config.width, last_config.height)
+        }
+        RecorderSession::Recording { muxer, .. } => {
+            (muxer.state(), muxer.config().width, muxer.config().height)
+        }
     };
 
     let (started_ms, fragments_written, bytes_written) = match state {
@@ -397,18 +473,16 @@ pub fn start_recording_to_dir_impl(
     let resolved_width = validate_dimension("width", width, default_cfg.width)?;
     let resolved_height = validate_dimension("height", height, default_cfg.height)?;
 
-    let mut muxer_guard = match app.recorder_muxer.lock() {
+    let mut session_guard = match app.recorder_session.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
 
-    if let Some(existing) = muxer_guard.as_ref() {
-        if !matches!(existing.state(), RecorderState::Idle) {
-            return Err(format!(
-                "invalid recorder state transition: cannot `start` from `{}`",
-                existing.state().label()
-            ));
-        }
+    if session_guard.is_recording() {
+        return Err(format!(
+            "invalid recorder state transition: cannot `start` from `{}`",
+            session_guard.state_name()
+        ));
     }
 
     let config = Fmp4MuxerConfig {
@@ -421,7 +495,7 @@ pub fn start_recording_to_dir_impl(
         .start(current_unix_ms())
         .map_err(|err| err.to_string())?;
 
-    if let Some(base_dir) = data_dir {
+    let sink = if let Some(base_dir) = data_dir {
         let dir = base_dir.join(RECORDINGS_SUBDIR);
         std::fs::create_dir_all(&dir).map_err(|err| {
             format!(
@@ -437,48 +511,47 @@ pub fn start_recording_to_dir_impl(
                 target_path.display()
             )
         })?;
-        file.write_all(&init_segment).map_err(|err| {
-            format!(
+        if let Err(err) = file.write_all(&init_segment) {
+            drop(file);
+            let _ = std::fs::remove_file(&target_path);
+            return Err(format!(
                 "failed to write fMP4 init segment to {}: {err}",
                 target_path.display()
-            )
-        })?;
-        file.flush().map_err(|err| {
-            format!(
+            ));
+        }
+        if let Err(err) = file.flush() {
+            drop(file);
+            let _ = std::fs::remove_file(&target_path);
+            return Err(format!(
                 "failed to flush fMP4 init segment to {}: {err}",
                 target_path.display()
-            )
-        })?;
-        let mut file_guard = match app.recorder_output_file.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        *file_guard = Some(ActiveRecordingFile {
+            ));
+        }
+        RecordingSink::RawFile {
             path: target_path,
-            file: Some(file),
-            encoder: None,
-            ffmpeg_frames: 0,
-        });
-    }
+            file,
+        }
+    } else {
+        RecordingSink::MemoryOnly
+    };
 
-    *muxer_guard = Some(muxer);
+    *session_guard = RecorderSession::Recording {
+        muxer: Box::new(muxer),
+        sink,
+    };
 
     let live = {
-        let file_guard = match app.recorder_output_file.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
         let ring_guard = match app.replay_jpeg_ring.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        collect_live_telemetry(file_guard.as_ref(), Some(&ring_guard))
+        collect_live_telemetry(&session_guard, Some(&ring_guard))
     };
     let replay_guard = match app.replay_buffer.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    Ok(build_status_dto(muxer_guard.as_ref(), &replay_guard, &live))
+    Ok(build_status_dto(&session_guard, &replay_guard, &live))
 }
 
 /// Inner implementation for [`start_recording`] (in-memory muxer without disk path).
@@ -492,14 +565,31 @@ pub fn start_recording_impl(
 
 /// Inner implementation for [`stop_recording`].
 pub fn stop_recording_impl(app: &AppState) -> Result<RecorderStatusDto, String> {
-    let mut muxer_guard = match app.recorder_muxer.lock() {
+    let mut session_guard = match app.recorder_session.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
 
-    let muxer = muxer_guard.as_mut().ok_or_else(|| {
-        "invalid recorder state transition: cannot `stop` from `idle`".to_string()
-    })?;
+    if !session_guard.is_recording() {
+        return Err(
+            "invalid recorder state transition: cannot `begin_stop` from `idle`".to_string(),
+        );
+    }
+
+    let last_config = session_guard.config().clone();
+    let prev = std::mem::replace(
+        &mut *session_guard,
+        RecorderSession::Idle {
+            last_config: last_config.clone(),
+        },
+    );
+
+    let RecorderSession::Recording { mut muxer, sink } = prev else {
+        return Err(
+            "invalid recorder state transition: cannot `begin_stop` from `idle`".to_string(),
+        );
+    };
+
     let had_muxer_fragments = matches!(
         muxer.state(),
         RecorderState::Recording {
@@ -510,20 +600,15 @@ pub fn stop_recording_impl(app: &AppState) -> Result<RecorderStatusDto, String> 
     muxer.begin_stop().map_err(|err| err.to_string())?;
     let final_fragment = muxer.finish_stop().map_err(|err| err.to_string())?;
 
-    let mut file_guard = match app.recorder_output_file.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    if let Some(mut active_file) = file_guard.take() {
-        if let Some(encoder) = active_file.encoder.take() {
+    match sink {
+        RecordingSink::MemoryOnly => {}
+        RecordingSink::PacedEncoder { path, encoder, .. } => {
             // Closing both inputs lets ffmpeg flush its final fragment.
-            encoder.finish(RECORDING_FINISH_TIMEOUT).map_err(|err| {
-                format!(
-                    "recording {} may be incomplete: {err}",
-                    active_file.path.display()
-                )
-            })?;
-        } else if let Some(mut file) = active_file.file.take() {
+            encoder
+                .finish(RECORDING_FINISH_TIMEOUT)
+                .map_err(|err| format!("recording {} may be incomplete: {err}", path.display()))?;
+        }
+        RecordingSink::RawFile { path, mut file } => {
             let has_final = final_fragment
                 .as_ref()
                 .is_some_and(|bytes| !bytes.is_empty());
@@ -532,7 +617,7 @@ pub fn stop_recording_impl(app: &AppState) -> Result<RecorderStatusDto, String> 
                     file.write_all(&fragment_bytes).map_err(|err| {
                         format!(
                             "failed to write final fMP4 fragment to {}: {err}",
-                            active_file.path.display()
+                            path.display()
                         )
                     })?;
                 }
@@ -542,50 +627,45 @@ pub fn stop_recording_impl(app: &AppState) -> Result<RecorderStatusDto, String> 
                 // remove the init-segment-only `.mp4` cleanly instead of leaving
                 // an unplayable 0-frame file on disk.
                 drop(file);
-                let _ = std::fs::remove_file(&active_file.path);
+                let _ = std::fs::remove_file(&path);
             } else {
                 let _ = file.sync_all();
             }
         }
     }
-    drop(file_guard);
 
     let live = {
         let ring_guard = match app.replay_jpeg_ring.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        collect_live_telemetry(None, Some(&ring_guard))
+        collect_live_telemetry(&session_guard, Some(&ring_guard))
     };
     let replay_guard = match app.replay_buffer.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    Ok(build_status_dto(muxer_guard.as_ref(), &replay_guard, &live))
+    Ok(build_status_dto(&session_guard, &replay_guard, &live))
 }
 
 /// Inner implementation for [`get_recorder_status`].
 pub fn get_recorder_status_impl(app: &AppState) -> Result<RecorderStatusDto, String> {
-    let muxer_guard = match app.recorder_muxer.lock() {
+    let session_guard = match app.recorder_session.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
     let live = {
-        let file_guard = match app.recorder_output_file.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
         let ring_guard = match app.replay_jpeg_ring.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        collect_live_telemetry(file_guard.as_ref(), Some(&ring_guard))
+        collect_live_telemetry(&session_guard, Some(&ring_guard))
     };
     let replay_guard = match app.replay_buffer.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    Ok(build_status_dto(muxer_guard.as_ref(), &replay_guard, &live))
+    Ok(build_status_dto(&session_guard, &replay_guard, &live))
 }
 
 /// Inner implementation for [`save_replay_buffer`].
@@ -597,13 +677,11 @@ pub fn save_replay_buffer_impl(
     let target_path = resolve_replay_output_path(default_data_dir, output_path)?;
 
     let muxer_config = {
-        let muxer_guard = match app.recorder_muxer.lock() {
+        let session_guard = match app.recorder_session.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        muxer_guard
-            .as_ref()
-            .map_or_else(Fmp4MuxerConfig::default, |m| m.config().clone())
+        session_guard.config().clone()
     };
 
     let (fmp4_bytes, gop_count, packet_count, duration_90khz) = {
@@ -823,49 +901,31 @@ pub fn push_recorder_packet_impl(
     };
     replay_guard.push_packet(packet.clone());
 
-    let mut muxer_guard = match app.recorder_muxer.lock() {
+    let mut session_guard = match app.recorder_session.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    if let Some(muxer) = muxer_guard.as_mut() {
-        if matches!(muxer.state(), RecorderState::Recording { .. }) {
-            if let Some(fragment) = muxer.push_packet(packet).map_err(|err| err.to_string())? {
-                let mut file_guard = match app.recorder_output_file.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                if let Some(active) = file_guard.as_mut() {
-                    if let Some(file) = active.file.as_mut() {
-                        file.write_all(&fragment).map_err(|err| {
-                            format!(
-                                "failed to write fMP4 fragment to {}: {err}",
-                                active.path.display()
-                            )
-                        })?;
-                        file.flush().map_err(|err| {
-                            format!(
-                                "failed to flush fMP4 fragment to {}: {err}",
-                                active.path.display()
-                            )
-                        })?;
-                    }
-                }
+    if let RecorderSession::Recording { muxer, sink } = &mut *session_guard {
+        if let Some(fragment) = muxer.push_packet(packet).map_err(|err| err.to_string())? {
+            if let RecordingSink::RawFile { path, file } = sink {
+                file.write_all(&fragment).map_err(|err| {
+                    format!("failed to write fMP4 fragment to {}: {err}", path.display())
+                })?;
+                file.flush().map_err(|err| {
+                    format!("failed to flush fMP4 fragment to {}: {err}", path.display())
+                })?;
             }
         }
     }
 
     let live = {
-        let file_guard = match app.recorder_output_file.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
         let ring_guard = match app.replay_jpeg_ring.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        collect_live_telemetry(file_guard.as_ref(), Some(&ring_guard))
+        collect_live_telemetry(&session_guard, Some(&ring_guard))
     };
-    Ok(build_status_dto(muxer_guard.as_ref(), &replay_guard, &live))
+    Ok(build_status_dto(&session_guard, &replay_guard, &live))
 }
 
 /// Push an encoded video frame into the live fMP4 recorder and rolling replay buffer.
@@ -877,6 +937,65 @@ pub fn push_recorder_frame(
     pts_90khz: u64,
 ) -> Result<RecorderStatusDto, String> {
     push_recorder_packet_impl(app_state.inner(), payload, is_keyframe, pts_90khz)
+}
+
+/// Transitions a `RawFile` recording session to `PacedEncoder` using `ffmpeg_bin`,
+/// cleaning up the 0-frame init-only `.mp4` and returning to `Idle` if
+/// `PacedEncoder::start` fails so no `(None, None)` zombie can ever exist.
+fn promote_raw_file_to_paced(
+    session: &mut RecorderSession,
+    ffmpeg_bin: &Path,
+    broadcast_audio: &crate::broadcast_audio::BroadcastAudio,
+    first_jpeg: Vec<u8>,
+) -> Result<u64, String> {
+    let last_config = session.config().clone();
+    let prev = std::mem::replace(
+        session,
+        RecorderSession::Idle {
+            last_config: last_config.clone(),
+        },
+    );
+    let RecorderSession::Recording {
+        mut muxer,
+        sink: RecordingSink::RawFile { path, file },
+    } = prev
+    else {
+        *session = prev;
+        return Ok(0);
+    };
+
+    // Close the raw fMP4 File handle before ffmpeg -y takes the path.
+    drop(file);
+
+    match crate::paced_encoder::PacedEncoder::start(
+        ffmpeg_bin,
+        RECORDING_FPS,
+        &["-y".into(), "-loglevel".into(), "error".into()],
+        &recording_output_args(&path),
+        broadcast_audio,
+        first_jpeg,
+    ) {
+        Ok(encoder) => {
+            let frames = encoder.frames();
+            *session = RecorderSession::Recording {
+                muxer,
+                sink: RecordingSink::PacedEncoder {
+                    path,
+                    encoder,
+                    frames,
+                },
+            };
+            Ok(frames)
+        }
+        Err(err) => {
+            // Remove the init-segment-only `.mp4` and cleanly settle to Idle.
+            let _ = std::fs::remove_file(&path);
+            let _ = muxer.begin_stop();
+            let _ = muxer.finish_stop();
+            *session = RecorderSession::Idle { last_config };
+            Err(format!("local video recording: {err}"))
+        }
+    }
 }
 
 /// Push a single composited JPEG frame into the rolling replay ring buffer and,
@@ -895,44 +1014,45 @@ pub fn push_recorder_jpeg_frame_impl(app: &AppState, jpeg_bytes: &[u8]) -> Resul
         push_replay_frame(&mut ring, Instant::now(), jpeg_bytes.to_vec());
     }
 
-    let mut file_guard = match app.recorder_output_file.lock() {
+    let mut session_guard = match app.recorder_session.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    let Some(active) = file_guard.as_mut() else {
-        return Ok(0);
-    };
-    match active.encoder.as_ref() {
-        Some(encoder) => {
+    match &mut *session_guard {
+        RecorderSession::Idle { .. }
+        | RecorderSession::Recording {
+            sink: RecordingSink::MemoryOnly,
+            ..
+        } => Ok(0),
+        RecorderSession::Recording {
+            sink: RecordingSink::PacedEncoder {
+                encoder, frames, ..
+            },
+            ..
+        } => {
             if let Some(err) = encoder.error() {
                 return Err(format!("local recording stopped: {err}"));
             }
             encoder.push_frame(jpeg_bytes.to_vec());
+            *frames = encoder.frames();
+            Ok(*frames)
         }
-        None => {
-            // Close the raw fMP4 File handle before ffmpeg -y takes the path.
-            drop(active.file.take());
+        RecorderSession::Recording {
+            sink: RecordingSink::RawFile { .. },
+            ..
+        } => {
             let ffmpeg_bin = crate::commands::stream::resolve_ffmpeg_binary().ok_or_else(|| {
                 "local video recording requires ffmpeg (checked /opt/homebrew/bin/ffmpeg, /usr/local/bin/ffmpeg, and PATH)"
                     .to_string()
             })?;
-            let encoder = crate::paced_encoder::PacedEncoder::start(
+            promote_raw_file_to_paced(
+                &mut session_guard,
                 &ffmpeg_bin,
-                RECORDING_FPS,
-                &["-y".into(), "-loglevel".into(), "error".into()],
-                &recording_output_args(&active.path),
                 &app.broadcast_audio,
                 jpeg_bytes.to_vec(),
             )
-            .map_err(|err| format!("local video recording: {err}"))?;
-            active.encoder = Some(encoder);
         }
     }
-    active.ffmpeg_frames = active.encoder.as_ref().map_or(
-        active.ffmpeg_frames,
-        crate::paced_encoder::PacedEncoder::frames,
-    );
-    Ok(active.ffmpeg_frames)
 }
 
 /// Tauri IPC handler for pushing a composited JPEG frame via raw binary IPC (`InvokeBody::Raw`).
@@ -1238,5 +1358,48 @@ mod tests {
             );
         }
         assert_eq!(burst.len(), MAX_REPLAY_JPEG_FRAMES);
+    }
+
+    #[test]
+    fn failed_paced_encoder_promotion_removes_zero_frame_mp4_and_returns_to_idle() {
+        let app = AppState::new();
+        let dir = make_temp_dir("failed-paced");
+
+        let started = start_recording_to_dir_impl(&app, Some(&dir), Some(1280), Some(720))
+            .expect("start recording to dir");
+        assert!(started.is_recording);
+
+        let rec_dir = dir.join(RECORDINGS_SUBDIR);
+        let created_files: Vec<PathBuf> = std::fs::read_dir(&rec_dir)
+            .expect("read recordings dir")
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .collect();
+        assert_eq!(created_files.len(), 1);
+        assert!(created_files[0].is_file());
+
+        // Simulate PacedEncoder::start failing with a missing ffmpeg binary.
+        let mut guard = app.recorder_session.lock().expect("lock recorder_session");
+        let err = promote_raw_file_to_paced(
+            &mut guard,
+            Path::new("/nonexistent/chromaticity-missing-ffmpeg"),
+            &app.broadcast_audio,
+            vec![0xFF, 0xD8, 0xFF, 0xD9],
+        )
+        .expect_err("missing ffmpeg must fail promotion");
+        assert!(err.contains("local video recording"));
+        assert!(!guard.is_recording());
+        assert_eq!(guard.state_name(), "idle");
+        assert_eq!(guard.config().width, 1280);
+        assert_eq!(guard.config().height, 720);
+        drop(guard);
+
+        // Corrupt 0-frame init-only `.mp4` must have been deleted automatically.
+        assert!(
+            !created_files[0].exists(),
+            "0-frame mp4 must be removed when PacedEncoder::start fails"
+        );
+        assert_eq!(app.inspect_state_machines_snapshot()["recorder"], "idle");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -407,8 +407,8 @@ pub struct AppState {
     pub audio_threshold_handle: chromaticity_audio::AudioThresholdHandle,
     /// Live GPU preview renderer (`wgpu` + `naga` GLSL 4.50).
     pub gpu_renderer: Mutex<crate::render::GpuPreviewEngine>,
-    /// Native stage-output surface loop, when running (milestone 1b).
-    pub native_output: Mutex<Option<crate::native_output::NativeOutputHandle>>,
+    /// Explicit native stage-output lifecycle state machine (milestone 1b).
+    pub native_output: Mutex<crate::native_output::NativeOutputState>,
     /// Hysteresis-guarded adaptive resolution scale controller driven by live
     /// GPU frame times (`chromaticity_render::gpu_cost::AdaptiveScaleController`).
     pub adaptive_scale: Mutex<chromaticity_render::gpu_cost::AdaptiveScaleController>,
@@ -436,10 +436,8 @@ pub struct AppState {
     /// Swapped atomically during zero-restart audio input hot-swap so the
     /// scheduler thread reads from the newly spawned producer on the next tick.
     pub audio_snapshot_slot: Arc<Mutex<Arc<Mutex<AudioUniformSnapshot>>>>,
-    /// Phase 7a crash-safe fMP4 recorder muxer (`Idle` / `Recording` / `Stopping`).
-    pub recorder_muxer: Mutex<Option<chromaticity_runtime::recorder::Fmp4Muxer>>,
-    /// Open on-disk fMP4 file backing the active recording session (`None` when idle).
-    pub recorder_output_file: Mutex<Option<crate::commands::recorder::ActiveRecordingFile>>,
+    /// Phase 7a explicit single-mutex local recorder session (`Idle` / `Recording`).
+    pub recorder_session: Mutex<crate::commands::recorder::RecorderSession>,
     /// Phase 7a keyframe-aligned rolling replay buffer ("save last 15–120 s").
     pub replay_buffer: Mutex<chromaticity_runtime::recorder::ReplayBuffer>,
     /// Rolling JPEG ring buffer (up to 15 s @ 30 fps) backing live Save Replay when
@@ -457,8 +455,8 @@ pub struct AppState {
     pub broadcast_mixer: Mutex<chromaticity_audio::mixer::BroadcastMixer>,
     /// Newest Mix program frame for the native stage output (milestone 4b).
     pub program_feed: crate::program_feed::ProgramFeed,
-    /// Running shell Mix program compositor thread, when Mix is active (milestone 4c-2).
-    pub program_thread: Mutex<Option<crate::program_thread::ProgramThreadHandle>>,
+    /// Explicit lifecycle state machine for the Mix program compositor thread (milestone 4c-2).
+    pub program_thread: Mutex<crate::program_thread::ProgramThreadState>,
     /// Active bottom-to-top Mix program layer stack for the shell compositor (milestone 4c-2).
     pub program_spec: Mutex<Vec<crate::program_thread::ProgramLayerInput>>,
     /// Per-layer latest-frame bridge mailboxes for non-scene Mix layers (milestone 4c-2).
@@ -584,7 +582,7 @@ impl AppState {
             audio_threshold: Mutex::new(0.0_f32),
             audio_threshold_handle: chromaticity_audio::AudioThresholdHandle::default(),
             gpu_renderer: Mutex::new(crate::render::GpuPreviewEngine::new()),
-            native_output: Mutex::new(None),
+            native_output: Mutex::new(crate::native_output::NativeOutputState::default()),
             adaptive_scale: Mutex::new(
                 chromaticity_render::gpu_cost::AdaptiveScaleController::default(),
             ),
@@ -600,13 +598,7 @@ impl AppState {
             audio_snapshot_slot: Arc::new(Mutex::new(Arc::new(Mutex::new(
                 AudioUniformSnapshot::default(),
             )))),
-            recorder_muxer: Mutex::new(
-                chromaticity_runtime::recorder::Fmp4Muxer::new(
-                    chromaticity_runtime::recorder::Fmp4MuxerConfig::default(),
-                )
-                .ok(),
-            ),
-            recorder_output_file: Mutex::new(None),
+            recorder_session: Mutex::new(crate::commands::recorder::RecorderSession::default()),
             replay_buffer: Mutex::new(chromaticity_runtime::recorder::ReplayBuffer::default()),
             replay_jpeg_ring: Mutex::new(std::collections::VecDeque::new()),
             scene_media: Mutex::new(crate::commands::media::SceneMediaSlot::default()),
@@ -616,7 +608,7 @@ impl AppState {
             broadcast_mixer: Mutex::new(chromaticity_audio::mixer::BroadcastMixer::new(48_000)),
             broadcast_audio: crate::broadcast_audio::BroadcastAudio::new(),
             program_feed: crate::program_feed::ProgramFeed::default(),
-            program_thread: Mutex::new(None),
+            program_thread: Mutex::new(crate::program_thread::ProgramThreadState::default()),
             program_spec: Mutex::new(Vec::new()),
             program_mailboxes: crate::program_thread::ProgramBridgeMailboxes::default(),
             program_output: crate::program_thread::ProgramTextureOutput::default(),
@@ -919,11 +911,11 @@ impl AppState {
             }
         };
         let recorder = {
-            let guard = match self.recorder_muxer.lock() {
+            let guard = match self.recorder_session.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            guard.as_ref().map_or("idle", |muxer| muxer.state().label())
+            guard.state_name()
         };
         let twitch_stream = {
             let guard = match self.twitch_stream.lock() {
@@ -937,14 +929,14 @@ impl AppState {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            guard.as_ref().map_or("idle", |h| h.state_name())
+            guard.state_name()
         };
         let mix_program_thread = {
             let guard = match self.program_thread.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            guard.as_ref().map_or("idle", |h| h.state_name())
+            guard.state_name()
         };
         let mix_program_layers = {
             let guard = match self.program_spec.lock() {

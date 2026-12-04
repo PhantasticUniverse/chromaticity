@@ -42,31 +42,128 @@ use crate::state::AppState;
 /// Largest scene render size; the surface may be larger (scaled up).
 const MAX_RENDER: (u32, u32) = (1920, 1080);
 
-/// A running native output loop.
-pub struct NativeOutputHandle {
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+/// Explicit lifecycle state machine for the native GPU stage-output loop.
+///
+/// Replaces `Option<NativeOutputHandle>` so `Drop` guarantees thread cleanup,
+/// `WindowEvent::Destroyed` and `presenter.acquire()` errors transition out of
+/// `Running`, and `open_output_window` exposes `Starting` while the main-thread
+/// surface attachment is queued.
+#[derive(Default)]
+pub enum NativeOutputState {
+    /// No native stage output is active.
+    #[default]
+    Idle,
+    /// Native output startup has been queued on the main thread (awaiting surface creation).
+    Starting,
+    /// Native output render loop is actively running on its dedicated thread.
+    Running {
+        stop: Arc<AtomicBool>,
+        render_thread: Option<JoinHandle<()>>,
+    },
+    /// Native output terminated due to a fatal surface/presenter error.
+    Faulted { reason: String },
 }
 
-impl NativeOutputHandle {
+impl core::fmt::Debug for NativeOutputState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Idle => f.write_str("NativeOutputState::Idle"),
+            Self::Starting => f.write_str("NativeOutputState::Starting"),
+            Self::Running {
+                stop,
+                render_thread,
+            } => f
+                .debug_struct("NativeOutputState::Running")
+                .field("stop_signalled", &stop.load(Ordering::Acquire))
+                .field("render_thread_active", &render_thread.is_some())
+                .finish(),
+            Self::Faulted { reason } => f
+                .debug_struct("NativeOutputState::Faulted")
+                .field("reason", reason)
+                .finish(),
+        }
+    }
+}
+
+impl NativeOutputState {
     /// Deterministic lowercase lifecycle state label for diagnostics (`inspect_state_machines`).
     #[must_use]
     pub fn state_name(&self) -> &'static str {
-        if self.stop.load(Ordering::Relaxed) {
-            "stopping"
-        } else {
-            "running"
+        match self {
+            Self::Idle => "idle",
+            Self::Starting => "starting",
+            Self::Running { stop, .. } => {
+                if stop.load(Ordering::Acquire) {
+                    "stopping"
+                } else {
+                    "running"
+                }
+            }
+            Self::Faulted { .. } => "faulted",
         }
     }
 
-    /// Ask the loop to stop; the thread is joined off the calling thread so
-    /// a caller on the main thread never waits on a vsync.
-    pub fn stop(mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            std::thread::spawn(move || {
-                let _ = thread.join();
-            });
+    /// Returns `true` while native output is either starting or actively running.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Starting | Self::Running { .. })
+    }
+
+    /// Signal any running loop to stop and transition to [`Self::Idle`].
+    ///
+    /// Safe and idempotent in every state; joining happens off the calling
+    /// thread (inside [`Drop`]) so main-thread callers never stall on vsync.
+    pub fn stop(&mut self) {
+        let prev = std::mem::replace(self, Self::Idle);
+        drop(prev);
+    }
+
+    /// Transition to [`Self::Idle`] or [`Self::Faulted`] only if `self` is
+    /// still [`Self::Running`] for the exact same `stop` handle.
+    ///
+    /// When `from_render_thread` is `true`, detaches `render_thread` without
+    /// spawning a self-joiner because the render thread itself is exiting now.
+    fn finish_running_if_same(
+        &mut self,
+        expected_stop: &Arc<AtomicBool>,
+        fault_reason: Option<String>,
+        from_render_thread: bool,
+    ) -> bool {
+        let is_same = match self {
+            Self::Running { stop, .. } => Arc::ptr_eq(stop, expected_stop),
+            _ => false,
+        };
+        if !is_same {
+            return false;
+        }
+        let next = match fault_reason {
+            Some(reason) => Self::Faulted { reason },
+            None => Self::Idle,
+        };
+        let mut prev = std::mem::replace(self, next);
+        if from_render_thread {
+            if let Self::Running { render_thread, .. } = &mut prev {
+                let _ = render_thread.take();
+            }
+        }
+        drop(prev);
+        true
+    }
+}
+
+impl Drop for NativeOutputState {
+    fn drop(&mut self) {
+        if let Self::Running {
+            stop,
+            render_thread,
+        } = self
+        {
+            stop.store(true, Ordering::Release);
+            if let Some(thread) = render_thread.take() {
+                std::thread::spawn(move || {
+                    let _ = thread.join();
+                });
+            }
         }
     }
 }
@@ -93,16 +190,37 @@ pub fn render_size(surface: (u32, u32)) -> (u32, u32) {
     )
 }
 
+/// Mark native output as [`NativeOutputState::Starting`] while main-thread
+/// surface attachment is queued by `open_output_window`.
+pub fn mark_starting(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let mut guard = match state.native_output.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    guard.stop();
+    *guard = NativeOutputState::Starting;
+}
+
+/// Record a startup/queueing failure by transitioning to [`NativeOutputState::Faulted`].
+pub fn mark_faulted(app: &AppHandle, reason: String) {
+    let state = app.state::<AppState>();
+    let mut guard = match state.native_output.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    guard.stop();
+    *guard = NativeOutputState::Faulted { reason };
+}
+
 /// Stop the running native output loop, if any.
 pub fn stop(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let handle = match state.native_output.lock() {
-        Ok(mut g) => g.take(),
-        Err(p) => p.into_inner().take(),
+    let mut guard = match state.native_output.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
     };
-    if let Some(handle) = handle {
-        handle.stop();
-    }
+    guard.stop();
 }
 
 /// Create the surface on `window` and start the loop. Must run on the main
@@ -113,19 +231,37 @@ pub fn stop(app: &AppHandle) {
 /// Returns a message when the renderer or the surface cannot be created.
 pub fn start(app: &AppHandle, window: &WebviewWindow) -> Result<(), String> {
     stop(app);
-    let size = window
-        .inner_size()
-        .map_err(|e| format!("output window size: {e}"))?;
-    let size = (size.width.max(1), size.height.max(1));
+    let size = match window.inner_size() {
+        Ok(s) => (s.width.max(1), s.height.max(1)),
+        Err(e) => {
+            let reason = format!("output window size: {e}");
+            mark_faulted(app, reason.clone());
+            return Err(reason);
+        }
+    };
     let state = app.state::<AppState>();
     let presenter = {
         let mut gpu = match state.gpu_renderer.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        let renderer = gpu.renderer()?;
-        SurfacePresenter::new(renderer, window.clone(), size)
-            .map_err(|e| format!("native output surface: {e}"))?
+        let renderer = match gpu.renderer() {
+            Ok(r) => r,
+            Err(reason) => {
+                drop(gpu);
+                mark_faulted(app, reason.clone());
+                return Err(reason);
+            }
+        };
+        match SurfacePresenter::new(renderer, window.clone(), size) {
+            Ok(p) => p,
+            Err(e) => {
+                drop(gpu);
+                let reason = format!("native output surface: {e}");
+                mark_faulted(app, reason.clone());
+                return Err(reason);
+            }
+        }
     };
     eprintln!(
         "[chromaticity-shell] native output: surface {}x{}, formats {:?}",
@@ -137,13 +273,22 @@ pub fn start(app: &AppHandle, window: &WebviewWindow) -> Result<(), String> {
     let stop = Arc::new(AtomicBool::new(false));
     let latest_size = Arc::new(AtomicU64::new(pack(size)));
     {
+        let app_for_events = app.clone();
         let stop = Arc::clone(&stop);
         let latest_size = Arc::clone(&latest_size);
         window.on_window_event(move |event| match event {
             WindowEvent::Resized(s) => {
-                latest_size.store(pack((s.width, s.height)), Ordering::Relaxed)
+                latest_size.store(pack((s.width, s.height)), Ordering::Release);
             }
-            WindowEvent::Destroyed => stop.store(true, Ordering::Relaxed),
+            WindowEvent::Destroyed => {
+                stop.store(true, Ordering::Release);
+                let state = app_for_events.state::<AppState>();
+                let mut guard = match state.native_output.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                let _ = guard.finish_running_if_same(&stop, None, false);
+            }
             _ => {}
         });
     }
@@ -152,27 +297,34 @@ pub fn start(app: &AppHandle, window: &WebviewWindow) -> Result<(), String> {
     crate::output_cursor::start(app, window, Arc::clone(&stop));
 
     let thread = {
-        let app = app.clone();
-        let stop = Arc::clone(&stop);
-        std::thread::Builder::new()
+        let app_thread = app.clone();
+        let stop_for_thread = Arc::clone(&stop);
+        match std::thread::Builder::new()
             .name("chromaticity-native-output".into())
             .spawn(move || {
                 crate::app_nap::with_app_nap_disabled(
                     "Chromaticity native stage output",
                     move || {
-                        run(&app, presenter, &stop, &latest_size);
+                        run(&app_thread, presenter, &stop_for_thread, &latest_size);
                     },
                 );
-            })
-            .map_err(|e| format!("native output thread: {e}"))?
+            }) {
+            Ok(t) => t,
+            Err(e) => {
+                stop.store(true, Ordering::Release);
+                let reason = format!("native output thread: {e}");
+                mark_faulted(app, reason.clone());
+                return Err(reason);
+            }
+        }
     };
-    let handle = NativeOutputHandle {
+    let next_state = NativeOutputState::Running {
         stop,
-        thread: Some(thread),
+        render_thread: Some(thread),
     };
     match state.native_output.lock() {
-        Ok(mut g) => *g = Some(handle),
-        Err(p) => *p.into_inner() = Some(handle),
+        Ok(mut g) => *g = next_state,
+        Err(p) => *p.into_inner() = next_state,
     }
     Ok(())
 }
@@ -202,7 +354,7 @@ fn mix_program_frame(state: &AppState, now: Instant) -> Option<(u64, Arc<Vec<u8>
 fn run(
     app: &AppHandle,
     mut presenter: SurfacePresenter,
-    stop: &AtomicBool,
+    stop: &Arc<AtomicBool>,
     latest_size: &AtomicU64,
 ) {
     let state = app.state::<AppState>();
@@ -226,8 +378,9 @@ fn run(
     let mut pipeline = Durations::default();
     // Interval between successive `present` calls.
     let mut pacing = FramePacing::default();
-    while !stop.load(Ordering::Relaxed) {
-        presenter.resize(unpack(latest_size.load(Ordering::Relaxed)));
+    let mut fault_reason: Option<String> = None;
+    while !stop.load(Ordering::Acquire) {
+        presenter.resize(unpack(latest_size.load(Ordering::Acquire)));
         let acquire_start = Instant::now();
         let frame = match presenter.acquire() {
             Ok(Some(frame)) => frame,
@@ -238,6 +391,8 @@ fn run(
             }
             Err(err) => {
                 eprintln!("[chromaticity-shell] native output stopped: {err}");
+                stop.store(true, Ordering::Release);
+                fault_reason = Some(err.to_string());
                 break;
             }
         };
@@ -362,6 +517,14 @@ fn run(
             program_new = 0;
         }
     }
+    // Guarantee the cursor thread stops and `AppState::native_output` never
+    // permanently reports `"running"` or `"stopping"` after the thread exits.
+    stop.store(true, Ordering::Release);
+    let mut guard = match state.native_output.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let _ = guard.finish_running_if_same(stop, fault_reason, true);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -398,6 +561,10 @@ fn report(
 #[cfg(test)]
 #[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod tests {
+    //! Evidence: EV-RENDER-CONFORMANCE (T1) — validates native stage output
+    //! scaling, Mix hold/fallback policy, and `NativeOutputState` lifecycle
+    //! transitions (`Idle`, `Starting`, `Running`, `Faulted`) with `Drop` cleanup.
+
     use super::*;
 
     #[test]
@@ -436,5 +603,52 @@ mod tests {
     #[test]
     fn size_packing_round_trips() {
         assert_eq!(unpack(pack((2880, 1800))), (2880, 1800));
+    }
+
+    #[test]
+    fn native_output_state_transitions_and_drop_signals_stop() {
+        let mut state = NativeOutputState::default();
+        assert_eq!(state.state_name(), "idle");
+        assert!(!state.is_active());
+
+        state = NativeOutputState::Starting;
+        assert_eq!(state.state_name(), "starting");
+        assert!(state.is_active());
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_for_thread = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while !stop_for_thread.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        state = NativeOutputState::Running {
+            stop: Arc::clone(&stop),
+            render_thread: Some(thread),
+        };
+        assert_eq!(state.state_name(), "running");
+        assert!(state.is_active());
+
+        // Presenter acquire error transitions Running -> Faulted and sets stop.
+        assert!(state.finish_running_if_same(&stop, Some("surface lost".into()), false));
+        assert_eq!(state.state_name(), "faulted");
+        assert!(!state.is_active());
+        assert!(stop.load(Ordering::Acquire));
+
+        // Dropping a Running state guarantees the thread is signaled to stop.
+        let drop_stop = Arc::new(AtomicBool::new(false));
+        let drop_stop_bg = Arc::clone(&drop_stop);
+        let drop_thread = std::thread::spawn(move || {
+            while !drop_stop_bg.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let running = NativeOutputState::Running {
+            stop: Arc::clone(&drop_stop),
+            render_thread: Some(drop_thread),
+        };
+        assert!(!drop_stop.load(Ordering::Acquire));
+        drop(running);
+        assert!(drop_stop.load(Ordering::Acquire));
     }
 }

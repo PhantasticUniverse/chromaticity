@@ -19,7 +19,7 @@
 use crate::state::AppState;
 use chromaticity_runtime::broadcast_stream::{
     BroadcastStreamer, MIN_ALLOWED_BITRATE_KBPS, StreamEndpointConfig, StreamProtocol,
-    StreamSecretKey, StreamState,
+    StreamSecretKey,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -349,7 +349,7 @@ pub fn program_mix_output_args(
 /// What a program-mix stream needs to start its encoder on the first frame
 /// (the paced feed needs a picture from tick 0). Holds the destination,
 /// stream key included, so it is never printed.
-struct PendingProgramMix {
+pub struct PendingProgramMix {
     ffmpeg: std::path::PathBuf,
     output_args: Vec<String>,
     fps: u32,
@@ -468,31 +468,151 @@ pub fn build_twitch_ffmpeg_args(
     Ok(args)
 }
 
+/// Exclusive active transport backing a live Twitch broadcast.
+///
+/// Makes dual transports (simultaneous stdin-pipe `ffmpeg` child and paced
+/// program-mix encoder) unrepresentable by construction.
+pub enum StreamTransport {
+    /// Direct MJPEG-over-stdin `ffmpeg` child process with dedicated writer thread.
+    Direct {
+        child: Child,
+        frame_tx: SyncSender<Vec<u8>>,
+        writer_error: Arc<Mutex<Option<String>>>,
+        stderr_tail: Arc<Mutex<String>>,
+    },
+    /// Program-mix stream awaiting its first video frame before launching `PacedEncoder`.
+    ProgramMixPending(PendingProgramMix),
+    /// Active paced program-mix `ffmpeg` encoder (video + program audio on one clock).
+    ProgramMixRunning(crate::paced_encoder::PacedEncoder),
+}
+
+impl StreamTransport {
+    fn is_direct(&self) -> bool {
+        matches!(self, Self::Direct { .. })
+    }
+
+    fn is_program_mix(&self) -> bool {
+        matches!(
+            self,
+            Self::ProgramMixPending(_) | Self::ProgramMixRunning(_)
+        )
+    }
+
+    /// Gracefully closes stdin / paced feeds, waits briefly for RTMP
+    /// `FCUnpublish` shutdown, then kills and reaps any remaining child.
+    fn shutdown(self) {
+        match self {
+            Self::Direct {
+                mut child,
+                frame_tx,
+                ..
+            } => {
+                // Drop the frame channel first so the writer thread closes stdin cleanly.
+                drop(frame_tx);
+                let mut exited = false;
+                for _ in 0..5 {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        exited = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if !exited {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+            Self::ProgramMixPending(_) => {}
+            Self::ProgramMixRunning(paced) => {
+                // Closes both inputs (RTMP FCUnpublish), waits briefly, kills.
+                let _ = paced.finish(Duration::from_secs(2));
+            }
+        }
+    }
+}
+
+/// Explicit lifecycle state machine for the managed Twitch broadcast publisher.
+///
+/// Guarantees that `state_name()` and `StreamStatusDto::is_live` can never
+/// desync, dual transports are unrepresentable, and any active child process or
+/// paced encoder is cleanly stopped on transition or drop.
+pub enum StreamLifecycle {
+    /// No broadcast active; retains the most recent redacted error (if a start failed).
+    Offline { last_error: Option<String> },
+    /// Broadcast is actively live with a single exclusive transport accepting frames.
+    Live {
+        streamer: BroadcastStreamer,
+        transport: StreamTransport,
+        frames_pushed: u64,
+    },
+    /// Broadcast terminated unexpectedly due to a transport/encoder failure.
+    Failed {
+        streamer: BroadcastStreamer,
+        error: String,
+    },
+}
+
+impl StreamLifecycle {
+    /// Deterministic lowercase state label for diagnostics and IPC status.
+    #[must_use]
+    pub fn state_name(&self) -> &'static str {
+        match self {
+            Self::Offline { .. } => "offline",
+            Self::Live { .. } => "live",
+            Self::Failed { .. } => "failed",
+        }
+    }
+
+    /// `true` iff the lifecycle is actively [`Self::Live`].
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        matches!(self, Self::Live { .. })
+    }
+
+    /// Most recent redacted error message, if any.
+    #[must_use]
+    pub fn last_error(&self) -> Option<&str> {
+        match self {
+            Self::Offline { last_error } => last_error.as_deref(),
+            Self::Live { .. } => None,
+            Self::Failed { error, .. } => Some(error.as_str()),
+        }
+    }
+
+    /// Frames pushed in the current live session (`0` when not live).
+    #[must_use]
+    pub fn frames_pushed(&self) -> u64 {
+        match self {
+            Self::Live { frames_pushed, .. } => *frames_pushed,
+            Self::Offline { .. } | Self::Failed { .. } => 0,
+        }
+    }
+}
+
 /// Managed `ffmpeg` child process and broadcast state machine stored on [`AppState`].
 ///
-/// Implements [`Drop`] to guarantee that any running `ffmpeg` child process is
-/// killed and reaped on shutdown so no zombie encoder can survive app exit.
+/// Implements [`Drop`] to guarantee that any running `ffmpeg` child process or
+/// paced encoder is stopped and reaped on shutdown so no zombie encoder can
+/// survive app exit.
 pub struct TwitchStreamProcess {
-    streamer: Option<BroadcastStreamer>,
-    child: Option<Child>,
-    frame_tx: Option<SyncSender<Vec<u8>>>,
-    paced: Option<crate::paced_encoder::PacedEncoder>,
-    paced_pending: Option<PendingProgramMix>,
-    writer_error: Arc<Mutex<Option<String>>>,
-    stderr_tail: Arc<Mutex<String>>,
+    lifecycle: StreamLifecycle,
     protocol: StreamProtocol,
     ingest_url: String,
     bitrate_kbps: u32,
     width: u32,
     height: u32,
     fps: u32,
-    frames_pushed: u64,
     encoder: String,
-    last_error: Option<String>,
 }
 
 impl core::fmt::Debug for TwitchStreamProcess {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let (child_active, program_mix) = match &self.lifecycle {
+            StreamLifecycle::Live { transport, .. } => {
+                (transport.is_direct(), transport.is_program_mix())
+            }
+            StreamLifecycle::Offline { .. } | StreamLifecycle::Failed { .. } => (false, false),
+        };
         f.debug_struct("TwitchStreamProcess")
             .field("state", &self.state_name())
             .field("protocol", &self.protocol)
@@ -501,14 +621,11 @@ impl core::fmt::Debug for TwitchStreamProcess {
             .field("width", &self.width)
             .field("height", &self.height)
             .field("fps", &self.fps)
-            .field("frames_pushed", &self.frames_pushed)
+            .field("frames_pushed", &self.lifecycle.frames_pushed())
             .field("encoder", &self.encoder)
-            .field("child_active", &self.child.is_some())
-            .field(
-                "program_mix",
-                &(self.paced.is_some() || self.paced_pending.is_some()),
-            )
-            .field("last_error", &self.last_error)
+            .field("child_active", &child_active)
+            .field("program_mix", &program_mix)
+            .field("last_error", &self.lifecycle.last_error())
             .finish()
     }
 }
@@ -524,134 +641,157 @@ impl TwitchStreamProcess {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            streamer: None,
-            child: None,
-            frame_tx: None,
-            paced: None,
-            paced_pending: None,
-            writer_error: Arc::new(Mutex::new(None)),
-            stderr_tail: Arc::new(Mutex::new(String::new())),
+            lifecycle: StreamLifecycle::Offline { last_error: None },
             protocol: StreamProtocol::Rtmps,
             ingest_url: DEFAULT_TWITCH_INGEST_URL.to_owned(),
             bitrate_kbps: DEFAULT_STREAM_BITRATE_KBPS,
             width: DEFAULT_STREAM_WIDTH,
             height: DEFAULT_STREAM_HEIGHT,
             fps: DEFAULT_STREAM_FPS,
-            frames_pushed: 0,
             encoder: selected_video_encoder().to_owned(),
-            last_error: None,
         }
     }
 
     /// Returns the deterministic lowercase state label for diagnostics.
     #[must_use]
     pub fn state_name(&self) -> &'static str {
-        self.streamer
-            .as_ref()
-            .map_or("offline", |s| s.state().label())
+        self.lifecycle.state_name()
     }
 
     /// Returns `true` while a live stream is accepting video frames (either
     /// paced program-mix or direct stdin channel).
     #[must_use]
     pub fn is_accepting_frames(&self) -> bool {
-        self.frame_tx.is_some() || self.paced.is_some() || self.paced_pending.is_some()
+        self.lifecycle.is_live()
     }
 
-    /// Closes the frame channel (causing the writer thread to close `ffmpeg` stdin),
-    /// waits briefly for graceful RTMP `FCUnpublish` shutdown, then kills and reaps.
+    /// Closes any active transport (stopping `ffmpeg` / paced encoder) and
+    /// transitions to `offline`.
     ///
     /// Safe and idempotent to call when no child process is active.
     pub fn terminate_child(&mut self) {
-        // Drop the frame channel first so the writer thread closes stdin cleanly.
-        drop(self.frame_tx.take());
-        self.paced_pending = None;
-        if let Some(paced) = self.paced.take() {
-            // Closes both inputs (RTMP FCUnpublish), waits briefly, kills.
-            let _ = paced.finish(Duration::from_secs(2));
-        }
-        if let Some(mut child) = self.child.take() {
-            let mut exited = false;
-            for _ in 0..5 {
-                if matches!(child.try_wait(), Ok(Some(_))) {
-                    exited = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            if !exited {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
+        self.stop();
     }
 
     /// Stops any active stream and returns the state machine to `offline`.
     pub fn stop(&mut self) {
-        self.terminate_child();
-        if let Some(streamer) = self.streamer.as_mut() {
-            streamer.stop();
+        let prev = std::mem::replace(
+            &mut self.lifecycle,
+            StreamLifecycle::Offline { last_error: None },
+        );
+        match prev {
+            StreamLifecycle::Live {
+                mut streamer,
+                transport,
+                ..
+            } => {
+                transport.shutdown();
+                streamer.stop();
+            }
+            StreamLifecycle::Failed { mut streamer, .. } => {
+                streamer.stop();
+            }
+            StreamLifecycle::Offline { .. } => {}
         }
-        self.frames_pushed = 0;
     }
 
-    /// Polls the running child process (if any) and transitions state if it exited unexpectedly.
+    /// Records a start-time error while remaining in the `offline` state.
+    fn record_offline_error(&mut self, error: String) {
+        self.stop();
+        self.lifecycle = StreamLifecycle::Offline {
+            last_error: Some(error),
+        };
+    }
+
+    /// Polls the running child process (if any) and transitions state to
+    /// [`StreamLifecycle::Failed`] if it exited unexpectedly.
     pub fn poll_child_health(&mut self) {
-        let paced_exit = self.paced.as_mut().and_then(|p| {
-            p.exit_status()
-                .map(|status| (status, p.stderr_tail(), p.error()))
-        });
-        if let Some((status, tail, feeder_error)) = paced_exit {
-            self.paced = None;
-            // ffmpeg's own message is the cause; the feeder's (a broken
-            // pipe once ffmpeg has gone) is only context.
-            let detail = match (tail.is_empty(), feeder_error) {
-                (false, Some(feeder)) => format!("{tail} (feed: {feeder})"),
-                (false, None) => tail,
-                (true, Some(feeder)) => feeder,
-                (true, None) => String::new(),
-            };
-            let raw_msg = if detail.is_empty() {
-                format!("ffmpeg exited unexpectedly with status {status}")
-            } else {
-                format!("ffmpeg exited with status {status}: {detail}")
-            };
-            let redacted = self.redact_message(&raw_msg);
-            self.last_error = Some(redacted.clone());
-            if let Some(streamer) = self.streamer.as_mut() {
-                let _ = streamer.on_transport_error(current_unix_ms(), &redacted);
+        let failure_msg: Option<String> = match &mut self.lifecycle {
+            StreamLifecycle::Live {
+                transport: StreamTransport::ProgramMixRunning(paced),
+                ..
+            } => paced.exit_status().map(|status| {
+                let tail = paced.stderr_tail();
+                let feeder_error = paced.error();
+                // ffmpeg's own message is the cause; the feeder's (a broken
+                // pipe once ffmpeg has gone) is only context.
+                let detail = match (tail.is_empty(), feeder_error) {
+                    (false, Some(feeder)) => format!("{tail} (feed: {feeder})"),
+                    (false, None) => tail,
+                    (true, Some(feeder)) => feeder,
+                    (true, None) => String::new(),
+                };
+                if detail.is_empty() {
+                    format!("ffmpeg exited unexpectedly with status {status}")
+                } else {
+                    format!("ffmpeg exited with status {status}: {detail}")
+                }
+            }),
+            StreamLifecycle::Live {
+                transport:
+                    StreamTransport::Direct {
+                        child, stderr_tail, ..
+                    },
+                ..
+            } => {
+                let exit_result = match child.try_wait() {
+                    Ok(Some(status)) => Some(Ok(status)),
+                    Ok(None) => None,
+                    Err(err) => Some(Err(err)),
+                };
+                exit_result.map(|res| {
+                    let stderr_excerpt = read_stderr_tail_buf(stderr_tail);
+                    match res {
+                        Ok(status) => {
+                            if stderr_excerpt.is_empty() {
+                                format!("ffmpeg exited unexpectedly with status {status}")
+                            } else {
+                                format!("ffmpeg exited with status {status}: {stderr_excerpt}")
+                            }
+                        }
+                        Err(err) => format!("failed to poll ffmpeg child process: {err}"),
+                    }
+                })
             }
-            return;
-        }
-        let exited_status = match self.child.as_mut() {
-            Some(child) => match child.try_wait() {
-                Ok(Some(status)) => Some(Ok(status)),
-                Ok(None) => None,
-                Err(err) => Some(Err(err)),
-            },
-            None => None,
+            StreamLifecycle::Live {
+                transport: StreamTransport::ProgramMixPending(_),
+                ..
+            }
+            | StreamLifecycle::Offline { .. }
+            | StreamLifecycle::Failed { .. } => None,
         };
 
-        if let Some(exit_result) = exited_status {
-            drop(self.frame_tx.take());
-            self.child = None;
+        if let Some(raw_msg) = failure_msg {
+            let _ = self.fail_live(&raw_msg);
+        }
+    }
 
-            let stderr_excerpt = self.read_stderr_tail();
-            let raw_msg = match exit_result {
-                Ok(status) => {
-                    if stderr_excerpt.is_empty() {
-                        format!("ffmpeg exited unexpectedly with status {status}")
-                    } else {
-                        format!("ffmpeg exited with status {status}: {stderr_excerpt}")
-                    }
-                }
-                Err(err) => format!("failed to poll ffmpeg child process: {err}"),
-            };
-
-            let redacted = self.redact_message(&raw_msg);
-            self.last_error = Some(redacted.clone());
-            if let Some(streamer) = self.streamer.as_mut() {
+    /// Transitions a [`StreamLifecycle::Live`] session into
+    /// [`StreamLifecycle::Failed`], redacting secrets and cleanly shutting down
+    /// the active transport. Returns the redacted error message.
+    fn fail_live(&mut self, raw_msg: &str) -> String {
+        let prev = std::mem::replace(
+            &mut self.lifecycle,
+            StreamLifecycle::Offline { last_error: None },
+        );
+        match prev {
+            StreamLifecycle::Live {
+                mut streamer,
+                transport,
+                ..
+            } => {
+                let redacted = streamer.config().stream_key.redact_in_text(raw_msg);
+                transport.shutdown();
                 let _ = streamer.on_transport_error(current_unix_ms(), &redacted);
+                self.lifecycle = StreamLifecycle::Failed {
+                    streamer,
+                    error: redacted.clone(),
+                };
+                redacted
+            }
+            other => {
+                self.lifecycle = other;
+                raw_msg.to_owned()
             }
         }
     }
@@ -659,47 +799,33 @@ impl TwitchStreamProcess {
     /// Builds a serializable [`StreamStatusDto`] snapshot (never includes the stream key).
     #[must_use]
     pub fn status_dto(&self) -> StreamStatusDto {
-        let state = self.state_name();
-        let is_live =
-            (self.child.is_some() || self.paced.is_some() || self.paced_pending.is_some())
-                && self
-                    .streamer
-                    .as_ref()
-                    .is_some_and(|s| matches!(s.state(), StreamState::Live { .. }));
         StreamStatusDto {
-            state: state.to_owned(),
-            is_live,
+            state: self.lifecycle.state_name().to_owned(),
+            is_live: self.lifecycle.is_live(),
             protocol: self.protocol.label().to_owned(),
             ingest_url: self.ingest_url.clone(),
             bitrate_kbps: self.bitrate_kbps,
             width: self.width,
             height: self.height,
             fps: self.fps,
-            frames_pushed: self.frames_pushed,
+            frames_pushed: self.lifecycle.frames_pushed(),
             encoder: self.encoder.clone(),
-            last_error: self.last_error.clone(),
+            last_error: self.lifecycle.last_error().map(str::to_owned),
         }
     }
+}
 
-    fn redact_message(&self, msg: &str) -> String {
-        match self.streamer.as_ref() {
-            Some(streamer) => streamer.config().stream_key.redact_in_text(msg),
-            None => msg.to_owned(),
-        }
-    }
-
-    fn read_stderr_tail(&self) -> String {
-        let guard = match self.stderr_tail.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        guard.trim().to_owned()
-    }
+fn read_stderr_tail_buf(stderr_tail: &Arc<Mutex<String>>) -> String {
+    let guard = match stderr_tail.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    guard.trim().to_owned()
 }
 
 impl Drop for TwitchStreamProcess {
     fn drop(&mut self) {
-        self.terminate_child();
+        self.stop();
     }
 }
 
@@ -838,7 +964,7 @@ pub fn start_twitch_stream_impl(
         .map_err(|err| {
             let msg = format!("failed to spawn ffmpeg ({}): {err}", ffmpeg_path.display());
             let redacted = secret.redact_in_text(&msg);
-            proc_guard.last_error = Some(redacted.clone());
+            proc_guard.record_offline_error(redacted.clone());
             redacted
         })?;
 
@@ -846,7 +972,7 @@ pub fn start_twitch_stream_impl(
         let _ = child.kill();
         let _ = child.wait();
         let msg = "failed to attach stdin pipe to ffmpeg child process".to_owned();
-        proc_guard.last_error = Some(msg.clone());
+        proc_guard.record_offline_error(msg.clone());
         msg
     })?;
 
@@ -939,7 +1065,7 @@ pub fn start_twitch_stream_impl(
         let _ = child.kill();
         let _ = child.wait();
         let msg = format!("failed to spawn ffmpeg writer thread: {err}");
-        proc_guard.last_error = Some(msg.clone());
+        proc_guard.record_offline_error(msg.clone());
         return Err(msg);
     }
 
@@ -949,14 +1075,17 @@ pub fn start_twitch_stream_impl(
     proc_guard.width = target_width;
     proc_guard.height = target_height;
     proc_guard.fps = target_fps;
-    proc_guard.frames_pushed = 0;
     proc_guard.encoder = selected_video_encoder().to_owned();
-    proc_guard.last_error = None;
-    proc_guard.stderr_tail = stderr_tail;
-    proc_guard.writer_error = writer_error;
-    proc_guard.frame_tx = Some(frame_tx);
-    proc_guard.child = Some(child);
-    proc_guard.streamer = Some(streamer);
+    proc_guard.lifecycle = StreamLifecycle::Live {
+        streamer,
+        transport: StreamTransport::Direct {
+            child,
+            frame_tx,
+            writer_error,
+            stderr_tail,
+        },
+        frames_pushed: 0,
+    };
 
     Ok(proc_guard.status_dto())
 }
@@ -1002,15 +1131,16 @@ fn start_program_mix_stream(
     proc_guard.width = width;
     proc_guard.height = height;
     proc_guard.fps = fps;
-    proc_guard.frames_pushed = 0;
     proc_guard.encoder = selected_video_encoder().to_owned();
-    proc_guard.last_error = None;
-    proc_guard.paced_pending = Some(PendingProgramMix {
-        ffmpeg,
-        output_args,
-        fps,
-    });
-    proc_guard.streamer = Some(streamer);
+    proc_guard.lifecycle = StreamLifecycle::Live {
+        streamer,
+        transport: StreamTransport::ProgramMixPending(PendingProgramMix {
+            ffmpeg,
+            output_args,
+            fps,
+        }),
+        frames_pushed: 0,
+    };
     Ok(proc_guard.status_dto())
 }
 
@@ -1021,53 +1151,81 @@ fn push_program_mix_frame(
     proc_guard: &mut TwitchStreamProcess,
     frame_bytes: &[u8],
 ) -> Result<u64, String> {
-    let failure = if let Some(encoder) = proc_guard.paced.as_ref() {
-        match encoder.error() {
-            Some(err) => Some(err),
+    let running_failure = match &mut proc_guard.lifecycle {
+        StreamLifecycle::Live {
+            transport: StreamTransport::ProgramMixRunning(encoder),
+            frames_pushed,
+            ..
+        } => match encoder.error() {
+            Some(err) => {
+                let tail = encoder.stderr_tail();
+                if tail.is_empty() {
+                    Some(format!("program-mix stream stopped: {err}"))
+                } else {
+                    Some(format!("program-mix stream stopped: {err} ({tail})"))
+                }
+            }
             None => {
                 encoder.push_frame(frame_bytes.to_vec());
-                None
+                *frames_pushed = frames_pushed.saturating_add(1);
+                return Ok(*frames_pushed);
             }
-        }
-    } else if let Some(pending) = proc_guard.paced_pending.take() {
-        match crate::paced_encoder::PacedEncoder::start(
-            &pending.ffmpeg,
-            pending.fps,
-            &["-hide_banner".into(), "-loglevel".into(), "error".into()],
-            &pending.output_args,
-            &app.broadcast_audio,
-            frame_bytes.to_vec(),
-        ) {
-            Ok(encoder) => {
-                proc_guard.paced = Some(encoder);
-                None
-            }
-            Err(err) => Some(err),
-        }
-    } else {
-        return Err("cannot push stream frame while stream is not live".to_owned());
+        },
+        StreamLifecycle::Live {
+            transport: StreamTransport::ProgramMixPending(_),
+            ..
+        } => None,
+        _ => return Err("cannot push stream frame while stream is not live".to_owned()),
     };
-    if let Some(err) = failure {
-        let tail = proc_guard
-            .paced
-            .as_ref()
-            .map(crate::paced_encoder::PacedEncoder::stderr_tail)
-            .unwrap_or_default();
-        proc_guard.terminate_child();
-        let raw_msg = if tail.is_empty() {
-            format!("program-mix stream stopped: {err}")
-        } else {
-            format!("program-mix stream stopped: {err} ({tail})")
-        };
-        let redacted = proc_guard.redact_message(&raw_msg);
-        proc_guard.last_error = Some(redacted.clone());
-        if let Some(streamer) = proc_guard.streamer.as_mut() {
-            let _ = streamer.on_transport_error(current_unix_ms(), &redacted);
-        }
+
+    if let Some(raw_msg) = running_failure {
+        let redacted = proc_guard.fail_live(&raw_msg);
         return Err(redacted);
     }
-    proc_guard.frames_pushed = proc_guard.frames_pushed.saturating_add(1);
-    Ok(proc_guard.frames_pushed)
+
+    // Transition ProgramMixPending -> ProgramMixRunning (or Failed on start error).
+    let prev = std::mem::replace(
+        &mut proc_guard.lifecycle,
+        StreamLifecycle::Offline { last_error: None },
+    );
+    let StreamLifecycle::Live {
+        mut streamer,
+        transport: StreamTransport::ProgramMixPending(pending),
+        frames_pushed,
+    } = prev
+    else {
+        proc_guard.lifecycle = prev;
+        return Err("cannot push stream frame while stream is not live".to_owned());
+    };
+
+    match crate::paced_encoder::PacedEncoder::start(
+        &pending.ffmpeg,
+        pending.fps,
+        &["-hide_banner".into(), "-loglevel".into(), "error".into()],
+        &pending.output_args,
+        &app.broadcast_audio,
+        frame_bytes.to_vec(),
+    ) {
+        Ok(encoder) => {
+            let next_count = frames_pushed.saturating_add(1);
+            proc_guard.lifecycle = StreamLifecycle::Live {
+                streamer,
+                transport: StreamTransport::ProgramMixRunning(encoder),
+                frames_pushed: next_count,
+            };
+            Ok(next_count)
+        }
+        Err(err) => {
+            let raw_msg = format!("program-mix stream stopped: {err}");
+            let redacted = streamer.config().stream_key.redact_in_text(&raw_msg);
+            let _ = streamer.on_transport_error(current_unix_ms(), &redacted);
+            proc_guard.lifecycle = StreamLifecycle::Failed {
+                streamer,
+                error: redacted.clone(),
+            };
+            Err(redacted)
+        }
+    }
 }
 
 /// Inner implementation for [`stop_twitch_stream`].
@@ -1112,55 +1270,58 @@ pub fn push_stream_frame_impl(app: &AppState, frame_bytes: &[u8]) -> Result<u64,
         ));
     }
 
-    if proc_guard.paced.is_some() || proc_guard.paced_pending.is_some() {
-        return push_program_mix_frame(app, &mut proc_guard, frame_bytes);
-    }
-
-    let send_result = match proc_guard.frame_tx.as_ref() {
-        Some(tx) => tx.try_send(frame_bytes.to_vec()),
-        None => {
-            return Err("cannot push stream frame while stream is not live".to_owned());
-        }
-    };
-
-    match send_result {
-        Ok(()) => {
-            proc_guard.frames_pushed = proc_guard.frames_pushed.saturating_add(1);
-            let count = proc_guard.frames_pushed;
-            if count == 1 || count % 60 == 0 {
-                eprintln!(
-                    "[chromaticity][stream] pushed frame #{} ({} bytes)",
-                    count,
-                    frame_bytes.len()
-                );
+    match &mut proc_guard.lifecycle {
+        StreamLifecycle::Live {
+            transport: StreamTransport::ProgramMixPending(_) | StreamTransport::ProgramMixRunning(_),
+            ..
+        } => push_program_mix_frame(app, &mut proc_guard, frame_bytes),
+        StreamLifecycle::Live {
+            transport:
+                StreamTransport::Direct {
+                    frame_tx,
+                    writer_error,
+                    stderr_tail,
+                    ..
+                },
+            frames_pushed,
+            ..
+        } => match frame_tx.try_send(frame_bytes.to_vec()) {
+            Ok(()) => {
+                *frames_pushed = frames_pushed.saturating_add(1);
+                let count = *frames_pushed;
+                if count == 1 || count % 60 == 0 {
+                    eprintln!(
+                        "[chromaticity][stream] pushed frame #{} ({} bytes)",
+                        count,
+                        frame_bytes.len()
+                    );
+                }
+                Ok(count)
             }
-            Ok(count)
-        }
-        Err(TrySendError::Full(_)) => {
-            // Drop frame under backpressure instead of blocking the Tauri IPC thread.
-            Ok(proc_guard.frames_pushed)
-        }
-        Err(TrySendError::Disconnected(_)) => {
-            proc_guard.terminate_child();
-            let writer_err = match proc_guard.writer_error.lock() {
-                Ok(g) => g.clone(),
-                Err(p) => p.into_inner().clone(),
+            Err(TrySendError::Full(_)) => {
+                // Drop frame under backpressure instead of blocking the Tauri IPC thread.
+                Ok(*frames_pushed)
             }
-            .unwrap_or_else(|| "ffmpeg stdin pipe closed".to_owned());
-            let stderr_excerpt = proc_guard.read_stderr_tail();
-            let raw_msg = if stderr_excerpt.is_empty() {
-                format!("failed to write JPEG frame to ffmpeg stdin: {writer_err}")
-            } else {
-                format!(
-                    "failed to write JPEG frame to ffmpeg stdin: {writer_err} ({stderr_excerpt})"
-                )
-            };
-            let redacted = proc_guard.redact_message(&raw_msg);
-            proc_guard.last_error = Some(redacted.clone());
-            if let Some(streamer) = proc_guard.streamer.as_mut() {
-                let _ = streamer.on_transport_error(current_unix_ms(), &redacted);
+            Err(TrySendError::Disconnected(_)) => {
+                let writer_err = match writer_error.lock() {
+                    Ok(g) => g.clone(),
+                    Err(p) => p.into_inner().clone(),
+                }
+                .unwrap_or_else(|| "ffmpeg stdin pipe closed".to_owned());
+                let stderr_excerpt = read_stderr_tail_buf(stderr_tail);
+                let raw_msg = if stderr_excerpt.is_empty() {
+                    format!("failed to write JPEG frame to ffmpeg stdin: {writer_err}")
+                } else {
+                    format!(
+                        "failed to write JPEG frame to ffmpeg stdin: {writer_err} ({stderr_excerpt})"
+                    )
+                };
+                let redacted = proc_guard.fail_live(&raw_msg);
+                Err(redacted)
             }
-            Err(redacted)
+        },
+        StreamLifecycle::Offline { .. } | StreamLifecycle::Failed { .. } => {
+            Err("cannot push stream frame while stream is not live".to_owned())
         }
     }
 }
@@ -1478,5 +1639,65 @@ mod tests {
             .unwrap_err();
             assert!(!err.contains(secret_raw), "secret leaked into error: {err}");
         }
+    }
+
+    #[test]
+    fn stream_lifecycle_keeps_state_name_and_is_live_in_lockstep_across_transitions() {
+        let secret_raw = "live_state_machine_secret_xyz";
+        let config = build_validated_endpoint_config(
+            "rtmps://live.twitch.tv/app",
+            StreamSecretKey::new(secret_raw),
+            6_000,
+        )
+        .unwrap();
+        let mut streamer = BroadcastStreamer::new(config.clone()).unwrap();
+        streamer.start().unwrap();
+        streamer.on_connected(1_000).unwrap();
+
+        let mut proc = TwitchStreamProcess::new();
+        // Offline invariant
+        let off = proc.status_dto();
+        assert_eq!(proc.state_name(), "offline");
+        assert_eq!(off.state, "offline");
+        assert!(!off.is_live);
+        assert!(!proc.is_accepting_frames());
+
+        // Live (ProgramMixPending) invariant
+        proc.lifecycle = StreamLifecycle::Live {
+            streamer,
+            transport: StreamTransport::ProgramMixPending(PendingProgramMix {
+                ffmpeg: PathBuf::from("/nonexistent/ffmpeg"),
+                output_args: vec![],
+                fps: 30,
+            }),
+            frames_pushed: 7,
+        };
+        let live = proc.status_dto();
+        assert_eq!(proc.state_name(), "live");
+        assert_eq!(live.state, "live");
+        assert!(live.is_live);
+        assert!(proc.is_accepting_frames());
+        assert_eq!(live.frames_pushed, 7);
+        assert!(live.last_error.is_none());
+
+        // Transport error transitions Live -> Failed with secret redaction
+        let redacted = proc.fail_live(&format!("rtmps://live.twitch.tv/app/{secret_raw}: broken"));
+        assert!(!redacted.contains(secret_raw));
+        assert!(redacted.contains(REDACTED_SECRET_PLACEHOLDER));
+        let failed = proc.status_dto();
+        assert_eq!(proc.state_name(), "failed");
+        assert_eq!(failed.state, "failed");
+        assert!(!failed.is_live);
+        assert!(!proc.is_accepting_frames());
+        assert_eq!(failed.frames_pushed, 0);
+        assert_eq!(failed.last_error.as_deref(), Some(redacted.as_str()));
+
+        // Stop transitions Failed -> Offline cleanly
+        proc.stop();
+        let after_stop = proc.status_dto();
+        assert_eq!(proc.state_name(), "offline");
+        assert_eq!(after_stop.state, "offline");
+        assert!(!after_stop.is_live);
+        assert!(after_stop.last_error.is_none());
     }
 }
