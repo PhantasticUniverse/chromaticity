@@ -704,7 +704,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         {paused}
         ariaLabel={`Live scene preview · ${AUTHOR_SCENE_META.title}`}
       />
-      <span class="au-author__preview-label mono">{AUTHOR_SCENE_META.title}</span>
+      <span class="au-author__preview-label mono">EDIT SANDBOX · {AUTHOR_SCENE_META.title}</span>
       {#if flash}
         <div class="au-author__shot-flash" aria-hidden="true"></div>
       {/if}
@@ -743,7 +743,11 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         >
           <Icon name="eye" size={13} />
         </button>
-        <span class="au-author__previewtools-fps mono">60 fps</span>
+        <span class="au-author__previewtools-fps mono">
+          {authorWorkspaceStore.compile.state === 'ok' && authorWorkspaceStore.compile.frameMs > 0
+            ? `${Math.min(120, Math.round(1000 / authorWorkspaceStore.compile.frameMs))} fps`
+            : '— fps'}
+        </span>
       </div>
 
       <div class="au-author__previewtools-group au-author__previewtools-group--right">

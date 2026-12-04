@@ -74,9 +74,9 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   // Default selection per the wireframe: row 3 ("First Drop") is the
   // highlighted cue and the inspector panel reflects its values.
   let selectedCueIndex = $state<number>(3);
-  let autoAdvance = $state(true);
+  let autoAdvance = $state(false);
   let quantizeToBeat = $state(false);
-  let loop = $state(true);
+  let loop = $state(false);
   let cueDraft = $state<CueDraft | null>(null);
   let confirmDelete = $state(false);
 

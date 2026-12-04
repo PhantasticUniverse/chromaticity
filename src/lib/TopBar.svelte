@@ -852,36 +852,42 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           onclick={() => routeStore.set('osc')}
         />
       </div>
-      <span
-        class="top-bar__metric"
-        title={liveFps !== null
-          ? 'Frames delivered per second: the stage output while it is live, otherwise the preview'
-          : 'Frames per second (no live render loop)'}
-      >
-        <span class="top-bar__metric-unit">fps</span>
-        <span class="top-bar__metric-value" data-testid="top-bar-fps-value">{fpsDisplay}</span>
-      </span>
-      <span
-        class="top-bar__metric"
-        title={liveGpuPct !== null
-          ? 'Live GPU 60 Hz frame-time budget utilization'
-          : 'GPU utilization (no live telemetry)'}
-      >
-        <span class="top-bar__metric-unit">gpu</span>
-        <span class="top-bar__metric-value" data-testid="top-bar-gpu-value">{gpuDisplay}</span>
-      </span>
+      <div class="top-bar__metrics" role="group" aria-label="Render telemetry">
+        <span
+          class="top-bar__metric"
+          title={liveFps !== null
+            ? 'Frames delivered per second: the stage output while it is live, otherwise the preview'
+            : 'Frames per second (no live render loop)'}
+        >
+          <span class="top-bar__metric-unit">fps</span>
+          <span class="top-bar__metric-value" data-testid="top-bar-fps-value">{fpsDisplay}</span>
+        </span>
+        <span
+          class="top-bar__metric"
+          title={liveGpuPct !== null
+            ? 'Live GPU 60 Hz frame-time budget utilization'
+            : 'GPU utilization (no live telemetry)'}
+        >
+          <span class="top-bar__metric-unit">gpu</span>
+          <span class="top-bar__metric-value" data-testid="top-bar-gpu-value">{gpuDisplay}</span>
+        </span>
+      </div>
+      <span class="top-bar__hud-sep" aria-hidden="true"></span>
     {/if}
-    {#if canToggleStageDock}
+    {#if !isWelcomeRoute}
       <button
         type="button"
         class="top-bar__stage-btn"
-        class:top-bar__stage-btn--active={stageDockStore.open}
+        class:top-bar__stage-btn--active={canToggleStageDock && stageDockStore.open}
         data-testid="toggle-stage-dock"
-        aria-pressed={stageDockStore.open ? 'true' : 'false'}
-        title={stageDockStore.open
-          ? 'Hide docked Live Stage monitor'
-          : 'Show docked Live Stage monitor'}
-        onclick={() => stageDockStore.toggle()}
+        disabled={!canToggleStageDock}
+        aria-pressed={canToggleStageDock && stageDockStore.open ? 'true' : 'false'}
+        title={!canToggleStageDock
+          ? 'Stage monitor is already visible on this view'
+          : stageDockStore.open
+            ? 'Hide docked Live Stage monitor'
+            : 'Show docked Live Stage monitor'}
+        onclick={() => canToggleStageDock && stageDockStore.toggle()}
       >
         STAGE
       </button>
@@ -1739,14 +1745,35 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     outline-offset: 2px;
   }
 
+  .top-bar__metrics {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-sm);
+    padding: 3px var(--space-sm);
+    border: 1px solid var(--color-line-1);
+    border-radius: var(--radius-sm);
+    background: var(--color-bg-1);
+  }
+
+  .top-bar__hud-sep {
+    width: 1px;
+    height: 18px;
+    background: var(--color-line-2);
+    flex-shrink: 0;
+  }
+
+  .top-bar__stage-btn:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+
   @media (max-width: 1380px) {
     .top-bar {
       gap: var(--space-sm);
       padding: 0 var(--space-sm);
     }
     .top-bar__title,
-    .top-bar__transport-vu,
-    .top-bar__rec {
+    .top-bar__transport-vu {
       display: none;
     }
     .top-bar__center,

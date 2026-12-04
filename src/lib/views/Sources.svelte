@@ -226,6 +226,12 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         {activeCollection?.name ?? 'All Media'}
         <span class="sources__grid-sep" aria-hidden="true">·</span>
         <span class="sources__grid-count">{activeCollection?.count ?? MEDIA_ASSETS.length}</span>
+        <span class="sources__grid-sep" aria-hidden="true">·</span>
+        <span
+          class="sources__grid-eyebrow"
+          title="Sample fixture media library — desktop local folder scanning is in progress"
+          >Sample</span
+        >
       </h2>
 
       <div class="sources__grid-toolbar">

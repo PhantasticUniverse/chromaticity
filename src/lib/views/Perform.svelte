@@ -1502,7 +1502,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           class:live-fx__pad--strobe-active={strobeActive}
           data-testid="meta-strobe-pad"
           aria-pressed={strobeActive ? 'true' : 'false'}
-          title="Hold to trigger momentary strobe (Space or Enter)"
+          title="Hold to trigger momentary strobe (S key)"
           onpointerdown={activateStrobe}
           onpointerup={releaseStrobe}
           onpointercancel={releaseStrobe}
@@ -1511,7 +1511,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           onkeydown={handleStrobeKeydown}
           onkeyup={handleStrobeKeyup}
         >
-          Strobe
+          Strobe <kbd class="live-fx__key">S</kbd>
         </button>
         <button
           type="button"
@@ -1519,10 +1519,10 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           class:live-fx__pad--blackout-active={blackoutActive}
           data-testid="meta-blackout-pad"
           aria-pressed={blackoutActive ? 'true' : 'false'}
-          title="Toggle output blackout"
+          title="Toggle output blackout (B key)"
           onclick={toggleBlackout}
         >
-          Blackout
+          Blackout <kbd class="live-fx__key">B</kbd>
         </button>
       </div>
       <span class="panel__spacer" aria-hidden="true"></span>
@@ -2181,8 +2181,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     grid-template-areas: 'left middle right';
   }
   .perform--console .panel__head {
-    flex-wrap: nowrap;
-    gap: 4px;
+    flex-wrap: wrap;
+    gap: 4px 6px;
     padding: var(--space-xs) var(--space-sm);
   }
   .perform--console .live-fx {
@@ -2190,8 +2190,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     gap: 4px;
   }
   .perform--console .live-fx__pad {
-    padding: 3px 6px;
-    min-height: 24px;
+    padding: 4px 7px;
+    min-height: 28px;
     font-size: 10px;
   }
 
@@ -2276,7 +2276,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   .perform__col-left {
     grid-area: left;
     display: grid;
-    grid-template-rows: auto auto minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) minmax(0, 1fr) minmax(136px, auto);
     gap: var(--space-md);
     min-width: 0;
     min-height: 0;
@@ -2416,8 +2416,11 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     white-space: nowrap;
   }
   .live-fx__pad {
-    padding: 5px var(--space-md);
-    min-height: 28px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 6px var(--space-md);
+    min-height: 32px;
     background: var(--color-bg-2);
     border: 1px solid var(--color-line-2);
     border-radius: var(--radius-sm);
@@ -2436,6 +2439,20 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       background-color 80ms ease,
       border-color 80ms ease,
       color 80ms ease;
+  }
+  .live-fx__key {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 15px;
+    height: 15px;
+    padding: 0 3px;
+    border-radius: 2px;
+    border: 1px solid currentColor;
+    opacity: 0.65;
+    font-family: var(--font-family-mono);
+    font-size: 9px;
+    line-height: 1;
   }
   .live-fx__pad:hover {
     background: var(--color-bg-4);

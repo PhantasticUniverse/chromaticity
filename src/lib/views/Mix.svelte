@@ -119,6 +119,26 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }
 
   let addMenuOpen = $state(false);
+  let confirmDeleteLayerId = $state<string | null>(null);
+  let confirmDeleteTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function handleRemoveLayerClick(layerId: string): void {
+    if (confirmDeleteLayerId === layerId) {
+      if (confirmDeleteTimer !== null) {
+        clearTimeout(confirmDeleteTimer);
+        confirmDeleteTimer = null;
+      }
+      confirmDeleteLayerId = null;
+      videoMixerStore.removeLayer(layerId);
+      return;
+    }
+    confirmDeleteLayerId = layerId;
+    if (confirmDeleteTimer !== null) clearTimeout(confirmDeleteTimer);
+    confirmDeleteTimer = setTimeout(() => {
+      confirmDeleteLayerId = null;
+      confirmDeleteTimer = null;
+    }, 3000);
+  }
   let sectionShaderOpen = $state(true);
   let sectionYouTubeOpen = $state(true);
   let sectionScreenOpen = $state(true);
@@ -1790,13 +1810,19 @@ SPDX-FileCopyrightText: 2026 Chromaticity
                 <button
                   type="button"
                   class="mix__icon-btn mix__icon-btn--danger"
-                  style="margin-left: 6px;"
-                  aria-label="Remove {layer.name}"
+                  style="margin-left: auto;"
+                  aria-label={confirmDeleteLayerId === layer.id
+                    ? `Confirm remove ${layer.name}`
+                    : `Remove ${layer.name}`}
                   disabled={layer.locked}
-                  title={layer.locked ? 'Unlock layer to delete' : 'Remove layer'}
-                  onclick={() => videoMixerStore.removeLayer(layer.id)}
+                  title={layer.locked
+                    ? 'Unlock layer to delete'
+                    : confirmDeleteLayerId === layer.id
+                      ? 'Click again to confirm removing layer'
+                      : 'Remove layer (click twice to confirm)'}
+                  onclick={() => handleRemoveLayerClick(layer.id)}
                 >
-                  ×
+                  {confirmDeleteLayerId === layer.id ? 'Del?' : '×'}
                 </button>
               </div>
             </div>
@@ -2025,7 +2051,9 @@ SPDX-FileCopyrightText: 2026 Chromaticity
               </span>
             </span>
           {/if}
-          <span class="mix__res-badge" aria-label="Output resolution">1920×1080 · 60 FPS</span>
+          <span class="mix__res-badge" aria-label="Output resolution">
+            {DEFAULT_BROADCAST_WIDTH}×{DEFAULT_BROADCAST_HEIGHT} · {DEFAULT_BROADCAST_FPS} FPS
+          </span>
         </div>
       </header>
 
@@ -2353,7 +2381,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
                         {/if}
                       {:else if layer.kind === 'syphon'}
                         <div class="mix__visual-syphon" aria-hidden="true">
-                          <span class="mix__visual-chip">SYPHON · SYNESTHESIA BUS</span>
+                          <span class="mix__visual-chip">SYPHON · LIVE TEXTURE</span>
                         </div>
                       {:else if layer.kind === 'screen'}
                         {#if screenStream !== null}
@@ -4356,9 +4384,9 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    min-width: 24px;
-    height: 22px;
-    padding: 0 5px;
+    min-width: 28px;
+    height: 26px;
+    padding: 0 6px;
     border-radius: var(--radius-xs);
     border: 1px solid var(--color-line-2);
     background: var(--color-bg-4);
@@ -4366,6 +4394,11 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     font-family: var(--font-family-mono);
     font-size: 11px;
     cursor: pointer;
+  }
+
+  .mix__audio-ch--muted .mix__range--audio {
+    opacity: 0.4;
+    filter: grayscale(1);
   }
 
   .mix__icon-btn:hover:not(:disabled) {

@@ -29,8 +29,8 @@
 
   --color-text-0: #f4f6fb;
   --color-text-1: #c9cfdb;
-  --color-text-2: #8a92a3;
-  --color-text-3: #6e7688;
+  --color-text-2: #939cad;
+  --color-text-3: #7e879c;
   --color-text-4: #52596b;
 
   --color-primary: #c4ff3d;
@@ -163,6 +163,7 @@
  * Hex values extracted from chromaticity-planning/ui-predev-bundle-v0.2-beta/styles.css.
  */
 [data-theme='atelier'] {
+  color-scheme: light;
   --color-bg-0: #f3f1ec;
   --color-bg-1: #fbfaf6;
   --color-bg-2: #f7f5ef;
@@ -176,8 +177,8 @@
 
   --color-text-0: #16150f;
   --color-text-1: #2e2c22;
-  --color-text-2: #6b6656;
-  --color-text-3: #8f8a78;
+  --color-text-2: #585446;
+  --color-text-3: #625d4e;
   --color-text-4: #b3ae9e;
 
   --color-primary: #2b1f14;
@@ -231,9 +232,9 @@
   --color-line-3: #4e535b;
 
   --color-text-0: #e8e8e8;
-  --color-text-1: #c0c0c2;
-  --color-text-2: #8a8c90;
-  --color-text-3: #64666b;
+  --color-text-1: #c4c4c8;
+  --color-text-2: #999ca2;
+  --color-text-3: #858a94;
   --color-text-4: #4a4c51;
 
   --color-primary: #e8a341;

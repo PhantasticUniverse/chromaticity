@@ -655,10 +655,11 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 <style>
   .osc-view {
     display: grid;
-    grid-template-columns: minmax(220px, 260px) minmax(0, 1fr) minmax(195px, 230px);
+    grid-template-columns: minmax(250px, 290px) minmax(0, 1fr);
     gap: var(--space-md);
     padding: var(--space-md) var(--space-lg);
     height: 100%;
+    min-height: 0;
     color: var(--color-text-0);
     font-size: var(--font-size-body-sm);
   }
@@ -669,6 +670,13 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     flex-direction: column;
     gap: var(--space-md);
     min-width: 0;
+    min-height: 0;
+    overflow-y: auto;
+    padding-bottom: var(--space-xl);
+  }
+
+  .osc-view__link {
+    grid-column: 1;
   }
 
   .osc-view h1 {

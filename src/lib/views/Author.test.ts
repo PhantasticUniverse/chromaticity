@@ -311,7 +311,7 @@ describe('Author view', () => {
     // paused defaults to false → aria-pressed="false".
     expect(pause).toHaveAttribute('aria-pressed', 'false');
     expect(screenshot).toBeInTheDocument();
-    expect(inTools.getByText('60 fps')).toBeInTheDocument();
+    expect(inTools.getByText('— fps')).toBeInTheDocument();
     expect(tools.querySelector('.au-author__previewtools-group--left')).not.toBeNull();
     expect(tools.querySelector('.au-author__previewtools-group--right')).not.toBeNull();
     const meter = tools.querySelector('.au-author__previewtools-meter');

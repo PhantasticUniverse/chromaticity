@@ -125,7 +125,7 @@ describe('Mix view', () => {
     expect(within(layerStack).getByText('Chromaticity Shader')).toBeInTheDocument();
 
     expect(getByTestId('mix-stage-canvas')).toBeInTheDocument();
-    expect(getByText('1920×1080 · 60 FPS')).toBeInTheDocument();
+    expect(getByText('1280×720 · 30 FPS')).toBeInTheDocument();
     expect(getByLabelText('Layer Inspector')).toBeInTheDocument();
 
     const audioMixer = getByLabelText('Broadcast Audio Mixer');

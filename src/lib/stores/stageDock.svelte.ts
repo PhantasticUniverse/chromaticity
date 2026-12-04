@@ -14,7 +14,7 @@ import { untrack } from 'svelte';
 import type { RouteName } from './route.svelte';
 import { registerStateMachine } from '../state/diagnostics';
 
-const STAGE_DOCK_EXCLUDED_ROUTES: ReadonlySet<RouteName> = new Set(['perform', 'welcome']);
+const STAGE_DOCK_EXCLUDED_ROUTES: ReadonlySet<RouteName> = new Set(['perform', 'mix', 'welcome']);
 
 class StageDockStore {
   open = $state<boolean>(false);

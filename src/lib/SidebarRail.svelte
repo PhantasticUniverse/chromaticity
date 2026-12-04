@@ -91,11 +91,34 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     { route: 'help', label: 'Help', icon: 'help', groupRoutes: ['help', 'welcome'] },
   ] as const;
 
+  const lastRouteByGroup: Record<string, RouteName> = {};
+
+  $effect(() => {
+    const current = routeStore.current;
+    for (const entry of [...NAV_TOP, ...NAV_BOTTOM]) {
+      if (entry.groupRoutes?.includes(current)) {
+        lastRouteByGroup[entry.label] = current;
+      }
+    }
+  });
+
   function isEntryActive(entry: NavEntry): boolean {
     if (entry.groupRoutes) {
       return entry.groupRoutes.includes(routeStore.current);
     }
     return routeStore.current === entry.route;
+  }
+
+  function handleNavClick(entry: NavEntry): void {
+    if (entry.groupRoutes) {
+      if (isEntryActive(entry)) {
+        routeStore.set(entry.route);
+      } else {
+        routeStore.set(lastRouteByGroup[entry.label] ?? entry.route);
+      }
+      return;
+    }
+    routeStore.set(entry.route);
   }
 </script>
 
@@ -109,7 +132,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           class:active={isEntryActive(entry)}
           aria-current={isEntryActive(entry) ? 'page' : undefined}
           title={entry.label}
-          onclick={() => routeStore.set(entry.route)}
+          onclick={() => handleNavClick(entry)}
         >
           <span class="sidebar-rail__glyph">
             <Icon name={entry.icon} size={18} />
@@ -128,7 +151,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           class:active={isEntryActive(entry)}
           aria-current={isEntryActive(entry) ? 'page' : undefined}
           title={entry.label}
-          onclick={() => routeStore.set(entry.route)}
+          onclick={() => handleNavClick(entry)}
         >
           <span class="sidebar-rail__glyph">
             <Icon name={entry.icon} size={18} />
@@ -162,6 +185,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     padding: var(--space-sm) 0;
     overflow-y: auto;
     width: 100%;
+    height: 100%;
   }
   .sidebar-rail__section {
     list-style: none;

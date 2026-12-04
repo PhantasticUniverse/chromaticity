@@ -1231,6 +1231,13 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     gap: 2px;
     max-width: calc(100% - 32px); /* leave room for .scene-tile__fav */
     pointer-events: none;
+    opacity: 0;
+    transition: opacity 140ms ease;
+  }
+  .scene-tile:hover .scene-tile__tags,
+  .scene-tile:focus-visible .scene-tile__tags,
+  .scene-tile--selected .scene-tile__tags {
+    opacity: 1;
   }
   .scene-tile__tag {
     background: rgba(0, 0, 0, 0.7);
@@ -1318,13 +1325,19 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   .scene-tile__title-row {
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: var(--space-xs);
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+    min-width: 0;
   }
   .scene-tile__title {
     margin: 0;
     font-size: var(--font-size-body-md);
     color: var(--color-text-0);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
   }
   .scene-tile__builtin {
     /* Reuses --color-cat-general; no new theme tokens needed. */
@@ -1336,6 +1349,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     font-size: var(--font-size-caps-sm);
     letter-spacing: var(--letter-spacing-caps-sm);
     text-transform: uppercase;
+    flex-shrink: 0;
   }
   .scene-tile__credit {
     margin: 0;

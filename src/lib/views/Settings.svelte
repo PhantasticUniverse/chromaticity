@@ -280,7 +280,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       key: 'Syphon / Spout',
       value:
         liveSourcesSnapshot.syphon_output_enabled || liveSourcesSnapshot.syphon_input_enabled
-          ? 'Configured'
+          ? 'Stubbed / Offline'
           : 'Off',
     },
     {
@@ -1868,6 +1868,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       <div class="settings__row">
         <button
           type="button"
+          class="settings__btn settings__btn--ghost"
           onclick={() => {
             void (async () => {
               let shellMachines: Record<string, unknown> | null = null;
@@ -1907,6 +1908,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         </button>
         <button
           type="button"
+          class="settings__btn settings__btn--ghost"
           onclick={() => consoleStore.toggle()}
           title="Open live runtime diagnostics console"
         >
