@@ -86,12 +86,19 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   let cardInputs = $state<Record<string, string>>(
     Object.fromEntries(IMPORT_CONVERTERS.map((c) => [c.id, ''])),
   );
+  type ImportJobState =
+    | { readonly kind: 'idle' }
+    | { readonly kind: 'importing'; readonly converterId: string };
+
   let recentImports = $state<readonly RecentImport[]>([...RECENT_IMPORTS]);
   let consoleEntries = $state<readonly ImportConsoleEntry[]>([...IMPORT_CONSOLE]);
   let hasLiveConsoleEntries = $state<boolean>(false);
-  let busyConverterId = $state<string | null>(null);
+  let importJob = $state<ImportJobState>({ kind: 'idle' });
   let shadertoyLicense = $state<ShadertoyLicenseReport | null>(null);
+  let licenseReqSeq = 0;
   let logSeq = 0;
+
+  const isImporting = $derived(importJob.kind === 'importing');
 
   function appendConsole(level: ImportConsoleLevel, tag: string, message: string): void {
     const now = new Date();
@@ -125,12 +132,13 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     converter: ImportConverter,
     mode: 'preview' | 'import',
   ): Promise<void> {
-    if (isDisabled(converter)) return;
+    if (isDisabled(converter) || importJob.kind !== 'idle') return;
     const raw = (cardInputs[converter.id] ?? '').trim();
-    busyConverterId = converter.id;
+    importJob = { kind: 'importing', converterId: converter.id };
     try {
       if (converter.id === 'shadertoy') {
         if (raw.includes('/*{') || raw.toLowerCase().endsWith('.fs')) {
+          licenseReqSeq += 1;
           shadertoyLicense = null;
           await runIsfDiagnostic(raw);
           return;
@@ -138,14 +146,19 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         appendConsole('info', 'fetch', raw || '(empty shadertoy source)');
         const result = await importShadertoySource(raw);
         if (!result.ok) {
+          licenseReqSeq += 1;
           shadertoyLicense = null;
           for (const warning of result.warnings) {
             appendConsole('warn', 'warn', warning);
           }
           return;
         }
+        const reqSeq = ++licenseReqSeq;
         const sourceUrl = /^https?:\/\/.*shadertoy\.com\/view\//i.test(raw) ? raw : undefined;
         const licenseReport = await inspectShadertoyLicense(raw, undefined, sourceUrl);
+        if (reqSeq !== licenseReqSeq) {
+          return;
+        }
         shadertoyLicense = licenseReport;
         if (!licenseReport.is_commercial_safe) {
           appendConsole(
@@ -224,7 +237,9 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       const msg = err instanceof Error ? err.message : String(err);
       appendConsole('err', 'error', msg);
     } finally {
-      busyConverterId = null;
+      if (importJob.kind === 'importing' && importJob.converterId === converter.id) {
+        importJob = { kind: 'idle' };
+      }
     }
   }
 
@@ -240,8 +255,11 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 
   function updateCardInput(id: string, value: string): void {
     cardInputs = { ...cardInputs, [id]: value };
-    if (id === 'shadertoy' && value.trim() === '') {
-      shadertoyLicense = null;
+    if (id === 'shadertoy') {
+      licenseReqSeq += 1;
+      if (value.trim() === '') {
+        shadertoyLicense = null;
+      }
     }
   }
 
@@ -307,7 +325,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
             <button
               type="button"
               class="import__btn"
-              disabled={isDisabled(converter) || busyConverterId === converter.id}
+              disabled={isDisabled(converter) || isImporting}
               onclick={() => void handleConverterAction(converter, 'preview')}
               title={isDisabled(converter)
                 ? 'ISF native import is not yet supported'
@@ -318,7 +336,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
             <button
               type="button"
               class="import__btn import__btn--primary"
-              disabled={isDisabled(converter) || busyConverterId === converter.id}
+              disabled={isDisabled(converter) || isImporting}
               onclick={() => void handleConverterAction(converter, 'import')}
               title={isDisabled(converter)
                 ? 'ISF native import is not yet supported'

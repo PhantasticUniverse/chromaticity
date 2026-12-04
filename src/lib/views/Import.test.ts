@@ -14,7 +14,35 @@
 
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const { importShadertoyOverride, inspectLicenseOverride, importSynOverride } = vi.hoisted(() => ({
+  importShadertoyOverride: vi.fn<(source: string) => Promise<ShadertoyImportResult>>(),
+  inspectLicenseOverride:
+    vi.fn<
+      (source: string, title?: string, sourceUrl?: string) => Promise<ShadertoyLicenseReport>
+    >(),
+  importSynOverride: vi.fn<(path: string) => Promise<SynImportResult>>(),
+}));
+
+vi.mock('../ipc/import', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../ipc/import')>();
+  return {
+    ...actual,
+    importShadertoySource: (source: string) =>
+      importShadertoyOverride.getMockImplementation()
+        ? importShadertoyOverride(source)
+        : actual.importShadertoySource(source),
+    inspectShadertoyLicense: (source: string, title?: string, sourceUrl?: string) =>
+      inspectLicenseOverride.getMockImplementation()
+        ? inspectLicenseOverride(source, title, sourceUrl)
+        : actual.inspectShadertoyLicense(source, title, sourceUrl),
+    importSynScene: (path: string) =>
+      importSynOverride.getMockImplementation()
+        ? importSynOverride(path)
+        : actual.importSynScene(path),
+  };
+});
 
 import Import from './Import.svelte';
 import {
@@ -24,10 +52,14 @@ import {
   PREVIEW_LABEL,
   RECENT_IMPORTS,
 } from '../data/import-fixtures';
+import type { ShadertoyImportResult, ShadertoyLicenseReport, SynImportResult } from '../ipc/import';
 
 describe('Import view', () => {
   afterEach(() => {
     cleanup();
+    importShadertoyOverride.mockReset();
+    inspectLicenseOverride.mockReset();
+    importSynOverride.mockReset();
   });
 
   it('renders the canonical headline + converter hint', () => {
@@ -264,5 +296,117 @@ describe('Import view', () => {
     expect(container.querySelectorAll('.import__console-line').length).toBeGreaterThan(
       IMPORT_CONSOLE.length,
     );
+  });
+
+  it('guards concurrent converter clicks with ImportJobState while an import is in flight', async () => {
+    let resolveShadertoy: (value: ShadertoyImportResult) => void = () => {};
+    importShadertoyOverride.mockImplementation(
+      () =>
+        new Promise<ShadertoyImportResult>((resolve) => {
+          resolveShadertoy = resolve;
+        }),
+    );
+    importSynOverride.mockResolvedValue({
+      output_dir: 'scenes/ignored.chroma',
+      scene_title: 'Ignored',
+      control_count: 0,
+      has_script: false,
+      warnings: [],
+    });
+
+    const { getByRole } = render(Import);
+    const shadertoyInput = getByRole('textbox', {
+      name: 'Shadertoy.com source',
+    }) as HTMLInputElement;
+    const synInput = getByRole('textbox', {
+      name: 'Synesthesia Scene (.synScene) source',
+    }) as HTMLInputElement;
+
+    await fireEvent.input(shadertoyInput, {
+      target: { value: 'https://www.shadertoy.com/view/Xds3zN' },
+    });
+    await fireEvent.input(synInput, {
+      target: { value: '/scenes/Concurrent.synScene' },
+    });
+
+    const shadertoyCard = getByRole('article', { name: /Shadertoy\.com converter/ });
+    const synCard = getByRole('article', { name: /Synesthesia Scene \(\.synScene\) converter/ });
+    const shadertoyImportBtn = shadertoyCard.querySelector(
+      'button.import__btn--primary',
+    ) as HTMLButtonElement;
+    const synImportBtn = synCard.querySelector('button.import__btn--primary') as HTMLButtonElement;
+
+    // Kick off Shadertoy import (stays in flight).
+    await fireEvent.click(shadertoyImportBtn);
+    expect(shadertoyImportBtn).toBeDisabled();
+    expect(synImportBtn).toBeDisabled();
+
+    // Attempt concurrent click on Synesthesia card — must be ignored.
+    await fireEvent.click(synImportBtn);
+    expect(importSynOverride).not.toHaveBeenCalled();
+
+    // Complete Shadertoy import — buttons re-enable.
+    resolveShadertoy({
+      ok: true,
+      title: 'Xds3zN',
+      sceneId: 'xds3zn',
+      remappedUniforms: [],
+      warnings: [],
+      source: 'browser-fallback',
+    });
+
+    await waitFor(() => {
+      expect(shadertoyImportBtn).not.toBeDisabled();
+      expect(synImportBtn).not.toBeDisabled();
+    });
+  });
+
+  it('discards stale inspectShadertoyLicense replies when input changes mid-flight', async () => {
+    let resolveLicense: (value: ShadertoyLicenseReport) => void = () => {};
+    inspectLicenseOverride.mockImplementation(
+      () =>
+        new Promise<ShadertoyLicenseReport>((resolve) => {
+          resolveLicense = resolve;
+        }),
+    );
+
+    const { getByRole, queryByTestId } = render(Import);
+    const shadertoyInput = getByRole('textbox', {
+      name: 'Shadertoy.com source',
+    }) as HTMLInputElement;
+    await fireEvent.input(shadertoyInput, {
+      target: {
+        value:
+          '// SPDX-License-Identifier: CC-BY-NC-4.0\nvoid mainImage(out vec4 c, in vec2 u) { c = vec4(1.0); }',
+      },
+    });
+
+    const shadertoyCard = getByRole('article', { name: /Shadertoy\.com converter/ });
+    const previewBtn = shadertoyCard.querySelector(
+      'button.import__btn:not(.import__btn--ghost):not(.import__btn--primary)',
+    ) as HTMLButtonElement;
+    await fireEvent.click(previewBtn);
+
+    await waitFor(() => {
+      expect(inspectLicenseOverride).toHaveBeenCalledTimes(1);
+    });
+
+    // Operator clears the input before the slow -NC license reply returns.
+    await fireEvent.input(shadertoyInput, { target: { value: '' } });
+
+    resolveLicense({
+      license: 'CC-BY-NC-SA-3.0',
+      is_commercial_safe: false,
+      requires_attribution: true,
+      author: 'Stale Author',
+      source_url: null,
+      attribution_notice: 'Stale notice',
+      warning: 'Non-commercial restriction applies.',
+    });
+
+    await waitFor(() => {
+      expect(previewBtn).not.toBeDisabled();
+    });
+    expect(queryByTestId('import-license-badge')).toBeNull();
   });
 });

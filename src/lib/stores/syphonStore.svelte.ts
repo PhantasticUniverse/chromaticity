@@ -24,6 +24,25 @@ import {
 const PERSISTED_INPUT_KEY = 'chromaticity.syphon.selectedInput';
 export const DEFAULT_OUTPUT_NAME = 'Chromaticity Performance';
 
+export type SyphonOutputState =
+  | { readonly kind: 'idle'; readonly status: SyphonOutputStatusPayload }
+  | {
+      readonly kind: 'publishing';
+      readonly reqSeq: number;
+      readonly status: SyphonOutputStatusPayload;
+    }
+  | { readonly kind: 'published'; readonly status: SyphonOutputStatusPayload }
+  | {
+      readonly kind: 'unpublishing';
+      readonly reqSeq: number;
+      readonly status: SyphonOutputStatusPayload;
+    };
+
+const INACTIVE_OUTPUT_STATUS: SyphonOutputStatusPayload = {
+  active: false,
+  server_name: null,
+};
+
 class SyphonStore {
   /** Explicit discriminated state machine for server enumeration. */
   serversMachine: AsyncResource<readonly SyphonServerPayload[]> = $state(idleResource([]));
@@ -31,13 +50,26 @@ class SyphonStore {
   /** Operator-selected input server UUID, or `null`. */
   selectedInput = $state<string | null>(null);
 
-  /** Output-publish status (default-off per ADR-013 / ADR-016 / ADR-021 §10). */
-  output = $state<SyphonOutputStatusPayload>({ active: false, server_name: null });
+  /** Explicit discriminated output-publish lifecycle (default-off per ADR-013 / ADR-016 / ADR-021 §10). */
+  outputMachine: SyphonOutputState = $state({ kind: 'idle', status: INACTIVE_OUTPUT_STATUS });
 
   /** Last publish/unpublish error when distinct from server-list errors. */
   #outputError = $state<string | null>(null);
 
   #reqId = 0;
+  #outputReqSeq = 0;
+
+  get output(): SyphonOutputStatusPayload {
+    return this.outputMachine.status;
+  }
+
+  get outputState(): SyphonOutputState['kind'] {
+    return this.outputMachine.kind;
+  }
+
+  get isOutputBusy(): boolean {
+    return this.outputMachine.kind === 'publishing' || this.outputMachine.kind === 'unpublishing';
+  }
 
   get servers(): readonly SyphonServerPayload[] {
     return this.serversMachine.data;
@@ -84,20 +116,50 @@ class SyphonStore {
   }
 
   async publishOutput(name: string): Promise<void> {
+    const current = untrack(() => this.outputMachine);
+    if (current.kind === 'publishing' || current.kind === 'unpublishing') {
+      return;
+    }
+    const reqSeq = ++this.#outputReqSeq;
+    const priorStatus = current.status;
     this.#outputError = null;
+    this.outputMachine = { kind: 'publishing', reqSeq, status: priorStatus };
     try {
-      this.output = await publishSyphonOutput(name);
+      const next = await publishSyphonOutput(name);
+      if (reqSeq !== this.#outputReqSeq) return;
+      this.outputMachine = next.active
+        ? { kind: 'published', status: next }
+        : { kind: 'idle', status: next };
     } catch (e) {
+      if (reqSeq !== this.#outputReqSeq) return;
       this.#outputError = formatErrorMessage(e);
+      this.outputMachine = priorStatus.active
+        ? { kind: 'published', status: priorStatus }
+        : { kind: 'idle', status: priorStatus };
     }
   }
 
   async unpublishOutput(): Promise<void> {
+    const current = untrack(() => this.outputMachine);
+    if (current.kind === 'publishing' || current.kind === 'unpublishing') {
+      return;
+    }
+    const reqSeq = ++this.#outputReqSeq;
+    const priorStatus = current.status;
     this.#outputError = null;
+    this.outputMachine = { kind: 'unpublishing', reqSeq, status: priorStatus };
     try {
-      this.output = await unpublishSyphonOutput();
+      const next = await unpublishSyphonOutput();
+      if (reqSeq !== this.#outputReqSeq) return;
+      this.outputMachine = next.active
+        ? { kind: 'published', status: next }
+        : { kind: 'idle', status: next };
     } catch (e) {
+      if (reqSeq !== this.#outputReqSeq) return;
       this.#outputError = formatErrorMessage(e);
+      this.outputMachine = priorStatus.active
+        ? { kind: 'published', status: priorStatus }
+        : { kind: 'idle', status: priorStatus };
     }
   }
 
@@ -127,9 +189,10 @@ class SyphonStore {
 
   reset(): void {
     this.#reqId += 1;
+    this.#outputReqSeq += 1;
     this.serversMachine = idleResource([]);
     this.selectedInput = null;
-    this.output = { active: false, server_name: null };
+    this.outputMachine = { kind: 'idle', status: INACTIVE_OUTPUT_STATUS };
     this.#outputError = null;
   }
 }
@@ -139,6 +202,7 @@ export const syphonStore = new SyphonStore();
 registerStateMachine('syphon', () => ({
   kind: syphonStore.serversMachine.kind,
   serverCount: syphonStore.servers.length,
+  outputState: syphonStore.outputMachine.kind,
   outputActive: syphonStore.output.active,
   error: syphonStore.error,
 }));

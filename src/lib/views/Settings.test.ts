@@ -971,4 +971,40 @@ describe('Settings view', () => {
     }
     setupWizardStore.close();
   });
+
+  it('keeps the reset modal open with an error alert when reset_settings fails', async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'get_settings') return Promise.resolve(DEFAULT_SETTINGS);
+      if (cmd === 'reset_settings')
+        return Promise.reject(new Error('disk full while writing TOML'));
+      return Promise.resolve();
+    });
+
+    const { getByRole, queryByRole } = render(Settings);
+    await fireEvent.click(getByRole('button', { name: /reset to defaults/i }));
+    const modal = getByRole('dialog', { name: /reset settings to defaults/i });
+    await fireEvent.click(within(modal).getByRole('button', { name: /^reset$/i }));
+
+    await vi.waitFor(() => {
+      const alert = within(modal).getByTestId('reset-modal-error');
+      expect(alert).toHaveTextContent(/disk full while writing TOML/);
+    });
+    // Modal stays open in error state with Retry Reset + Cancel.
+    expect(queryByRole('dialog', { name: /reset settings to defaults/i })).not.toBeNull();
+    expect(within(modal).getByRole('button', { name: /retry reset/i })).toBeInTheDocument();
+
+    await fireEvent.click(within(modal).getByRole('button', { name: /cancel/i }));
+    expect(queryByRole('dialog', { name: /reset settings to defaults/i })).toBeNull();
+  });
+
+  it('clears the tap-tempo reset timer cleanly on unmount', async () => {
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+    const { container, unmount } = render(Settings);
+    const tempo = getSection(container, 'Tempo & Sync');
+    const tapBtn = within(tempo).getByRole('button', { name: 'Tap tempo' });
+    await fireEvent.click(tapBtn);
+    const callsBeforeUnmount = clearTimeoutSpy.mock.calls.length;
+    unmount();
+    expect(clearTimeoutSpy.mock.calls.length).toBeGreaterThan(callsBeforeUnmount);
+  });
 });

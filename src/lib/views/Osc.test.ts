@@ -44,6 +44,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 import Osc from './Osc.svelte';
 import { OSC_AUDIO_VAR_FAMILIES, OSC_ROUTES } from '../data/osc-routes';
 import { oscStore } from '../stores/osc.svelte';
+import { oscHealthStore } from '../stores/oscHealth.svelte';
 import { settingsStore } from '../stores/settings.svelte';
 
 describe('Osc view', () => {
@@ -56,12 +57,14 @@ describe('Osc view', () => {
     // about adapter state.
     invokeMock.mockReturnValue(new Promise(() => {}));
     oscStore.reset();
+    oscHealthStore.reset();
     settingsStore.reset();
   });
 
   afterEach(() => {
     cleanup();
     oscStore.reset();
+    oscHealthStore.reset();
     settingsStore.reset();
   });
 
@@ -352,5 +355,72 @@ describe('Osc view', () => {
     // state is never reached; the count reflects the fixture length.
     const count = container.querySelector('.osc-view__count');
     expect(count?.textContent?.trim()).toBe(`${OSC_ROUTES.length} of ${OSC_ROUTES.length}`);
+  });
+
+  it('consumes oscHealthStore directly and stops polling on unmount only when it started it', async () => {
+    const { unmount } = render(Osc);
+    expect(oscHealthStore.pollingState).toBe('polling');
+    unmount();
+    expect(oscHealthStore.pollingState).toBe('stopped');
+
+    // If another host (e.g. TopBar) already started oscHealthStore polling,
+    // unmounting Osc must leave polling active.
+    oscHealthStore.start(5000);
+    const second = render(Osc);
+    expect(oscHealthStore.pollingState).toBe('polling');
+    second.unmount();
+    expect(oscHealthStore.pollingState).toBe('polling');
+    oscHealthStore.stop();
+  });
+
+  it('scopes saveBind completion to the edited row so a slow reply never closes another row editor', async () => {
+    let resolveBindA: () => void = () => {};
+    const bindSpy = vi.spyOn(oscStore, 'bind').mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveBindA = resolve;
+        }),
+    );
+
+    oscStore.routes = [
+      {
+        canonical: '/controls/bank/alpha',
+        compat_alias: null,
+        type_tag: 'f',
+        range: '0.0 – 1.0',
+        direction: 'Both',
+        family: 'Control',
+        bind_target: null,
+      },
+      {
+        canonical: '/controls/bank/beta',
+        compat_alias: null,
+        type_tag: 'f',
+        range: '0.0 – 1.0',
+        direction: 'Both',
+        family: 'Control',
+        bind_target: 'existing-beta',
+      },
+    ];
+
+    const { container, getByLabelText, queryByLabelText } = render(Osc);
+
+    // Open row A, type a bind target, and start saving (slow IPC).
+    await fireEvent.click(getByLabelText(/Details for \/controls\/bank\/alpha/i));
+    const inputA = getByLabelText(/Bind target for \/controls\/bank\/alpha/i) as HTMLInputElement;
+    await fireEvent.input(inputA, { target: { value: 'control:alpha' } });
+    const saveBtn = container.querySelector('.osc-view__bind-save') as HTMLButtonElement;
+    await fireEvent.click(saveBtn);
+    expect(bindSpy).toHaveBeenCalledWith('/controls/bank/alpha', 'control:alpha');
+
+    // While row A's bind is still in-flight, operator opens row B's editor.
+    await fireEvent.click(getByLabelText(/Details for \/controls\/bank\/beta/i));
+    expect(getByLabelText(/Bind target for \/controls\/bank\/beta/i)).toBeInTheDocument();
+
+    // Now row A's slow IPC resolves — row B's active editor must remain open!
+    resolveBindA();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(queryByLabelText(/Bind target for \/controls\/bank\/beta/i)).toBeInTheDocument();
   });
 });

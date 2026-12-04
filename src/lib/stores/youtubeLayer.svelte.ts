@@ -27,6 +27,20 @@ export type YouTubeBlendMode = (typeof YOUTUBE_BLEND_MODES)[number];
 export const YOUTUBE_DEFAULT_OPACITY = 0.85;
 export const YOUTUBE_DEFAULT_BLEND_MODE: YouTubeBlendMode = 'screen';
 
+export interface YouTubePlaybackTransport {
+  readonly userPaused: boolean;
+  readonly currentTime: number;
+  readonly duration: number;
+  readonly playbackRate: number;
+}
+
+export const YOUTUBE_DEFAULT_TRANSPORT: YouTubePlaybackTransport = {
+  userPaused: false,
+  currentTime: 0,
+  duration: 0,
+  playbackRate: 1,
+};
+
 export type YouTubeLayerMachine =
   | { readonly kind: 'empty' }
   | {
@@ -37,6 +51,7 @@ export type YouTubeLayerMachine =
       readonly routeAudio: boolean;
       readonly opacity: number;
       readonly blendMode: YouTubeBlendMode;
+      readonly transport: YouTubePlaybackTransport;
     }
   | { readonly kind: 'error'; readonly message: string; readonly rawInput: string };
 
@@ -207,6 +222,10 @@ class YouTubeLayerStore {
             routeAudio: current.routeAudio,
             opacity: current.opacity,
             blendMode: current.blendMode,
+            userPaused: current.transport.userPaused,
+            currentTime: current.transport.currentTime,
+            duration: current.transport.duration,
+            playbackRate: current.transport.playbackRate,
           };
         }
         if (current.kind === 'error') {
@@ -233,10 +252,30 @@ class YouTubeLayerStore {
     return buildYouTubeEmbedUrl(this._machine.videoId, this._machine.muted);
   }
 
+  get transport(): YouTubePlaybackTransport {
+    return this._machine.kind === 'ready' ? this._machine.transport : YOUTUBE_DEFAULT_TRANSPORT;
+  }
+
+  get userPaused(): boolean {
+    return this.transport.userPaused;
+  }
+
+  get currentTime(): number {
+    return this.transport.currentTime;
+  }
+
+  get duration(): number {
+    return this.transport.duration;
+  }
+
+  get playbackRate(): number {
+    return this.transport.playbackRate;
+  }
+
   /**
    * Parse and load a YouTube URL or 11-character video ID.
    * Always initializes in DJ-safe muted posture (`muted: true`, `routeAudio: false`,
-   * `opacity: 0.85`, `blendMode: 'screen'`).
+   * `opacity: 0.85`, `blendMode: 'screen'`) with clean default playback transport.
    */
   load(rawInput: string): YouTubeLayerMachine {
     const trimmed = rawInput.trim();
@@ -258,6 +297,7 @@ class YouTubeLayerStore {
       routeAudio: false,
       opacity: YOUTUBE_DEFAULT_OPACITY,
       blendMode: YOUTUBE_DEFAULT_BLEND_MODE,
+      transport: { ...YOUTUBE_DEFAULT_TRANSPORT },
     };
     return this._machine;
   }
@@ -307,6 +347,51 @@ class YouTubeLayerStore {
     const current = untrack(() => this._machine);
     if (current.kind !== 'ready' || !VALID_BLEND_MODE_SET.has(blendMode)) return;
     this._machine = { ...current, blendMode };
+  }
+
+  /** Record whether the operator explicitly paused native YouTube playback. */
+  setUserPaused(userPaused: boolean): void {
+    const current = untrack(() => this._machine);
+    if (current.kind !== 'ready' || current.transport.userPaused === userPaused) return;
+    this._machine = {
+      ...current,
+      transport: { ...current.transport, userPaused },
+    };
+  }
+
+  /** Update current playback position in seconds (clamped non-negative). */
+  setCurrentTime(currentTime: number): void {
+    const current = untrack(() => this._machine);
+    if (current.kind !== 'ready' || !Number.isFinite(currentTime)) return;
+    const clamped = Math.max(0, currentTime);
+    if (current.transport.currentTime === clamped) return;
+    this._machine = {
+      ...current,
+      transport: { ...current.transport, currentTime: clamped },
+    };
+  }
+
+  /** Update known media duration in seconds (clamped non-negative). */
+  setDuration(duration: number): void {
+    const current = untrack(() => this._machine);
+    if (current.kind !== 'ready' || !Number.isFinite(duration)) return;
+    const clamped = Math.max(0, duration);
+    if (current.transport.duration === clamped) return;
+    this._machine = {
+      ...current,
+      transport: { ...current.transport, duration: clamped },
+    };
+  }
+
+  /** Update playback speed multiplier (must be finite and > 0). */
+  setPlaybackRate(playbackRate: number): void {
+    const current = untrack(() => this._machine);
+    if (current.kind !== 'ready' || !Number.isFinite(playbackRate) || playbackRate <= 0) return;
+    if (current.transport.playbackRate === playbackRate) return;
+    this._machine = {
+      ...current,
+      transport: { ...current.transport, playbackRate },
+    };
   }
 
   /** Reset store back to `empty` (used in tests and session teardown). */

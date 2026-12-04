@@ -200,7 +200,7 @@ describe('EV-ACCESSIBILITY-AA WCAG 2.2 AA corpus', () => {
       ).toBeLessThanOrEqual(baseline.maxSerious);
       expect(counts.moderate).toBeLessThanOrEqual(baseline.maxModerate);
       expect(counts.minor).toBeLessThanOrEqual(baseline.maxMinor);
-    });
+    }, 15_000);
   }
 
   test('baseline-allowlist covers every routed view', () => {

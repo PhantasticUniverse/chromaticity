@@ -186,4 +186,84 @@ describe('syphonStore', () => {
     expect(syphonStore.isLoading).toBe(false);
     expect(syphonStore.servers).toEqual([SAMPLE_SERVER_A]);
   });
+
+  it('tracks explicit SyphonOutputState transitions and guards concurrent publish/unpublish toggles', async () => {
+    let resolvePublish: (value: SyphonOutputStatusPayload) => void = () => {};
+    let resolveUnpublish: (value: SyphonOutputStatusPayload) => void = () => {};
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'publish_syphon_output') {
+        return new Promise<SyphonOutputStatusPayload>((resolve) => {
+          resolvePublish = resolve;
+        });
+      }
+      if (cmd === 'unpublish_syphon_output') {
+        return new Promise<SyphonOutputStatusPayload>((resolve) => {
+          resolveUnpublish = resolve;
+        });
+      }
+      return Promise.resolve([]);
+    });
+
+    const { syphonStore } = await import('./syphonStore.svelte');
+    const { inspectAllStateMachines } = await import('../state/diagnostics');
+    syphonStore.reset();
+    expect(syphonStore.outputState).toBe('idle');
+    expect(syphonStore.isOutputBusy).toBe(false);
+
+    // Start publish — enters 'publishing' and ignores concurrent publish/unpublish calls.
+    const publishPromise = syphonStore.publishOutput('Chromaticity Performance');
+    expect(syphonStore.outputState).toBe('publishing');
+    expect(syphonStore.isOutputBusy).toBe(true);
+    expect(inspectAllStateMachines().syphon).toMatchObject({
+      outputState: 'publishing',
+      outputActive: false,
+    });
+
+    // Rapid duplicate/conflicting toggles while in-flight must not invoke IPC again.
+    await syphonStore.publishOutput('Duplicate');
+    await syphonStore.unpublishOutput();
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+
+    resolvePublish(ACTIVE_OUTPUT);
+    await publishPromise;
+    expect(syphonStore.outputState).toBe('published');
+    expect(syphonStore.isOutputBusy).toBe(false);
+    expect(syphonStore.output).toEqual(ACTIVE_OUTPUT);
+
+    // Now unpublish — enters 'unpublishing' and ignores concurrent publish.
+    const unpublishPromise = syphonStore.unpublishOutput();
+    expect(syphonStore.outputState).toBe('unpublishing');
+    expect(syphonStore.isOutputBusy).toBe(true);
+    await syphonStore.publishOutput('Interleaved');
+    expect(invokeMock).toHaveBeenCalledTimes(2);
+
+    resolveUnpublish(INACTIVE_OUTPUT);
+    await unpublishPromise;
+    expect(syphonStore.outputState).toBe('idle');
+    expect(syphonStore.output).toEqual(INACTIVE_OUTPUT);
+  });
+
+  it('reset() invalidates an in-flight publishOutput reply via monotonic reqSeq', async () => {
+    let resolvePublish: (value: SyphonOutputStatusPayload) => void = () => {};
+    invokeMock.mockImplementation(
+      () =>
+        new Promise<SyphonOutputStatusPayload>((resolve) => {
+          resolvePublish = resolve;
+        }),
+    );
+
+    const { syphonStore } = await import('./syphonStore.svelte');
+    syphonStore.reset();
+    const pending = syphonStore.publishOutput('Stale');
+    expect(syphonStore.outputState).toBe('publishing');
+
+    syphonStore.reset();
+    expect(syphonStore.outputState).toBe('idle');
+
+    // Late resolution from the stale request must be ignored.
+    resolvePublish(ACTIVE_OUTPUT);
+    await pending;
+    expect(syphonStore.outputState).toBe('idle');
+    expect(syphonStore.output.active).toBe(false);
+  });
 });

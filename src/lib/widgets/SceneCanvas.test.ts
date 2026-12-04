@@ -25,7 +25,26 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // = vi.fn()` referenced from `vi.mock` throws ReferenceError; the
 // hoisted form is the only way to retain spy access across the
 // boundary.
-const { rendererSpy } = vi.hoisted(() => ({ rendererSpy: vi.fn() }));
+const { rendererSpy, fetchGpuStatusOverride, fetchGpuFrameOverride } = vi.hoisted(() => ({
+  rendererSpy: vi.fn(),
+  fetchGpuStatusOverride: vi.fn(),
+  fetchGpuFrameOverride: vi.fn(),
+}));
+
+vi.mock('../ipc/render', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../ipc/render')>();
+  return {
+    ...actual,
+    fetchGpuRenderStatus: () =>
+      fetchGpuStatusOverride.getMockImplementation()
+        ? fetchGpuStatusOverride()
+        : actual.fetchGpuRenderStatus(),
+    fetchGpuFrame: (width: number, height: number, consumer?: 'preview' | 'output') =>
+      fetchGpuFrameOverride.getMockImplementation()
+        ? fetchGpuFrameOverride(width, height, consumer)
+        : actual.fetchGpuFrame(width, height, consumer),
+  };
+});
 
 // Mock the renderer registry to a single recording spy keyed across
 // every SceneKind. The vignette post-pass + tint overlay still call
@@ -48,6 +67,7 @@ vi.mock('./scene-renderers', async (importOriginal) => {
 import { SCENE_KINDS } from './scene-renderers';
 import SceneCanvas from './SceneCanvas.svelte';
 import { audioSnapshotStore } from '../stores/audioSnapshot.svelte';
+import { loadedSceneStore } from '../stores/loadedScene.svelte';
 
 function stubMatchMedia(reduce: boolean): void {
   vi.stubGlobal('matchMedia', (query: string) => ({
@@ -160,6 +180,8 @@ function makeRecordingContext(): { ctx: CanvasRenderingContext2D; ops: CanvasOp[
 beforeEach(() => {
   stubMatchMedia(false);
   rendererSpy.mockClear();
+  fetchGpuStatusOverride.mockReset();
+  fetchGpuFrameOverride.mockReset();
 });
 
 afterEach(() => {
@@ -657,5 +679,101 @@ describe('SceneCanvas widget', () => {
     expect(actual.isControlPreviewWired('plasma', 'mirror')).toBe(true);
     expect(actual.isControlPreviewWired('rings', 'focus')).toBe(false);
     expect(actual.isControlPreviewWired('bars', 'rotation_speed')).toBe(false);
+  });
+
+  it('ignores late fetchGpuFrame rejections after scene switch so gpuActive stays enabled on the new scene', async () => {
+    const restoreCtx = stubCanvasContext({ styles: [] });
+    const rafQueue: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    vi.stubGlobal('cancelAnimationFrame', vi.fn());
+    vi.stubGlobal(
+      'ImageData',
+      class MockImageData {
+        data: Uint8ClampedArray;
+        width: number;
+        height: number;
+        constructor(data: Uint8ClampedArray, width: number, height: number) {
+          this.data = data;
+          this.width = width;
+          this.height = height;
+        }
+      },
+    );
+
+    fetchGpuStatusOverride.mockResolvedValue({
+      state: 'active',
+      scene_id: 'scene-a',
+      frames_rendered: 1,
+      last_frame_ms: 4,
+      error: null,
+      preview_fps: 60,
+      output_fps: 0,
+    });
+
+    let rejectFirstFrame: (err: Error) => void = () => {};
+    let frameCallCount = 0;
+    fetchGpuFrameOverride.mockImplementation(() => {
+      frameCallCount += 1;
+      if (frameCallCount === 1) {
+        return new Promise<Uint8ClampedArray | null>((_resolve, reject) => {
+          rejectFirstFrame = reject;
+        });
+      }
+      return Promise.resolve(new Uint8ClampedArray(16 * 16 * 4));
+    });
+
+    try {
+      loadedSceneStore.snapshot = {
+        id: 'scene-a',
+        title: 'Scene A',
+        path: 'bundled://scene-a.chroma',
+        controls: [],
+      } as unknown as typeof loadedSceneStore.snapshot;
+
+      const { unmount } = render(SceneCanvas, {
+        props: { kind: 'rings', seed: 1, gpuLive: true },
+      });
+
+      // Flush $effect + fetchGpuRenderStatus resolution.
+      await tick();
+      await Promise.resolve();
+      await tick();
+
+      // Run one rAF frame — starts fetchGpuFrame #1 for scene-a.
+      const firstTick = rafQueue.shift();
+      expect(firstTick).toBeDefined();
+      firstTick?.(16);
+      expect(frameCallCount).toBe(1);
+
+      // Switch to scene-b while scene-a's frame fetch is still in flight.
+      loadedSceneStore.snapshot = {
+        id: 'scene-b',
+        title: 'Scene B',
+        path: 'bundled://scene-b.chroma',
+        controls: [],
+      } as unknown as typeof loadedSceneStore.snapshot;
+      await tick();
+      await Promise.resolve();
+      await tick();
+
+      // Late rejection from scene-a's stale fetch must be ignored.
+      rejectFirstFrame(new Error('scene-a torn down'));
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Next rAF frame must still see gpuActive=true and call fetchGpuFrame #2 for scene-b.
+      const secondTick = rafQueue.shift();
+      expect(secondTick).toBeDefined();
+      secondTick?.(32);
+      expect(frameCallCount).toBe(2);
+
+      unmount();
+    } finally {
+      loadedSceneStore.reset();
+      restoreCtx();
+    }
   });
 });

@@ -138,6 +138,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   let canvas: HTMLCanvasElement | undefined = $state();
   let reduceMotion = $state(false);
   let gpuActive = $state(false);
+  let gpuSceneGen = 0;
   let fallbackThumbImg: HTMLImageElement | null = null;
 
   $effect(() => {
@@ -162,6 +163,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   });
 
   $effect(() => {
+    gpuSceneGen += 1;
     if (!gpuLive) {
       gpuActive = false;
       return;
@@ -169,12 +171,19 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     // Track loaded scene changes so switching scenes re-checks GPU status,
     // while still activating in separate output windows even if snapshot is null.
     void loadedSceneStore.snapshot?.id;
+    const statusGen = gpuSceneGen;
     let cancelled = false;
-    void fetchGpuRenderStatus().then((status) => {
-      if (!cancelled) {
-        gpuActive = status !== null && status.state === 'active';
-      }
-    });
+    void fetchGpuRenderStatus()
+      .then((status) => {
+        if (!cancelled && statusGen === gpuSceneGen) {
+          gpuActive = status !== null && status.state === 'active';
+        }
+      })
+      .catch(() => {
+        if (!cancelled && statusGen === gpuSceneGen) {
+          gpuActive = false;
+        }
+      });
     return () => {
       cancelled = true;
     };
@@ -354,9 +363,14 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     // width, particle radius, and lightness boosts — preview tiles
     // appeared to fidget at silent input. The EMA tracks real audio
     // onsets in ~80 ms but discards sub-2-frame noise.
+    type GpuFetchState =
+      | { readonly kind: 'idle' }
+      | { readonly kind: 'fetching'; readonly token: number; readonly sceneGen: number };
+
     let smLvl = 0;
     const LVL_EMA = 0.25;
-    let gpuInFlight = false;
+    let gpuFetchState: GpuFetchState = { kind: 'idle' };
+    let nextGpuFetchToken = 0;
     let lastGpuFrame: ImageData | null = null;
     let gpuOffscreen: HTMLCanvasElement | null = null;
     let recPushInFlight = false;
@@ -424,19 +438,37 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       if (frame.useGpu && typeof ImageData !== 'undefined') {
         const targetW = Math.max(16, Math.min(frame.capW, Math.round(c.width)));
         const targetH = Math.max(16, Math.min(frame.capH, Math.round(c.height)));
-        if (!gpuInFlight) {
-          gpuInFlight = true;
-          void fetchGpuFrame(targetW, targetH, frameConsumer).then((pixels) => {
-            gpuInFlight = false;
-            if (pixels) {
-              const clamped = new Uint8ClampedArray(pixels.byteLength);
-              clamped.set(pixels);
-              lastGpuFrame = new ImageData(clamped, targetW, targetH);
-            } else {
+        if (gpuFetchState.kind === 'idle') {
+          const fetchToken = ++nextGpuFetchToken;
+          const sceneGen = gpuSceneGen;
+          gpuFetchState = { kind: 'fetching', token: fetchToken, sceneGen };
+          void fetchGpuFrame(targetW, targetH, frameConsumer)
+            .then((pixels) => {
+              if (gpuFetchState.kind === 'fetching' && gpuFetchState.token === fetchToken) {
+                gpuFetchState = { kind: 'idle' };
+              }
+              if (effectDisposed || sceneGen !== gpuSceneGen) {
+                return;
+              }
+              if (pixels) {
+                const clamped = new Uint8ClampedArray(pixels.byteLength);
+                clamped.set(pixels);
+                lastGpuFrame = new ImageData(clamped, targetW, targetH);
+              } else {
+                gpuActive = false;
+                lastGpuFrame = null;
+              }
+            })
+            .catch(() => {
+              if (gpuFetchState.kind === 'fetching' && gpuFetchState.token === fetchToken) {
+                gpuFetchState = { kind: 'idle' };
+              }
+              if (effectDisposed || sceneGen !== gpuSceneGen) {
+                return;
+              }
               gpuActive = false;
               lastGpuFrame = null;
-            }
-          });
+            });
         }
         if (lastGpuFrame) {
           if (!gpuOffscreen && typeof document !== 'undefined') {

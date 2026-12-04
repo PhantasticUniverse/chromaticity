@@ -45,7 +45,6 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   //     integration is post-MVP per ADR-013.
   //   - Live log is a hardcoded fixture; real streaming is Phase-3.
   //   - Direction filter chips work locally (no IPC).
-  import { invoke } from '@tauri-apps/api/core';
   import { untrack } from 'svelte';
 
   import {
@@ -57,20 +56,46 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   } from '../data/osc-routes';
   import { parseAllowlistDraft } from '../data/oscAllowlist';
   import ErrorMessage from '../ErrorMessage.svelte';
-  import type { OscHealthSnapshot } from '../ipc/bindings';
   import type { OscRouteFamilyPayload } from '../ipc/bindings/OscRouteFamilyPayload';
   import { oscStore } from '../stores/osc.svelte';
+  import { oscHealthStore } from '../stores/oscHealth.svelte';
   import { settingsStore } from '../stores/settings.svelte';
   import { toIpcError } from '../types/ipc-error';
 
-  let healthSnapshot = $state<OscHealthSnapshot | null>(null);
-  let healthError = $state<string | null>(null);
-  let browserPreviewMode = $state(false);
+  type BindEditorState =
+    | { readonly kind: 'closed' }
+    | {
+        readonly kind: 'editing';
+        readonly canonical: string;
+        readonly token: number;
+        readonly draft: string;
+      }
+    | {
+        readonly kind: 'saving';
+        readonly canonical: string;
+        readonly token: number;
+        readonly draft: string;
+      };
+
+  const healthSnapshot = $derived(oscHealthStore.snapshot);
+  const parsedHealthError = $derived(
+    oscHealthStore.error ? toIpcError(oscHealthStore.error, 'osc_health_snapshot') : null,
+  );
+  const browserPreviewMode = $derived(parsedHealthError?.kind === 'invoke_unavailable');
+  const healthError = $derived(
+    parsedHealthError && parsedHealthError.kind !== 'invoke_unavailable'
+      ? parsedHealthError.message
+      : null,
+  );
   let routeFilter = $state('');
-  // Inline bind-target editor state — keyed by the canonical
-  // address of the route whose inline panel is open.
-  let openBindFor = $state<string | null>(null);
-  let bindTargetDraft = $state('');
+  // Explicit inline bind-target editor state — scoped to canonical address + monotonic token
+  // so slow bind/unbind IPC completions never close a different row's active editor.
+  let bindEditor = $state<BindEditorState>({ kind: 'closed' });
+  let bindEditorSeq = 0;
+
+  const openBindFor = $derived(bindEditor.kind === 'closed' ? null : bindEditor.canonical);
+  const bindTargetDraft = $derived(bindEditor.kind === 'closed' ? '' : bindEditor.draft);
+  const bindEditorBusy = $derived(bindEditor.kind === 'saving');
 
   // Normalise the live store's PascalCase family discriminant
   // (engine-side enum casing) into the lower-case fixture vocabulary
@@ -140,31 +165,22 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     });
   });
 
-  // Re-read once a second so the allowlist / rate-limit counters stay
-  // current while the view is open.
+  // Consume the shared `oscHealthStore` polling loop (starting it only if
+  // no other view such as TopBar is already driving it).
   const HEALTH_REFRESH_MS = 1000;
 
-  async function loadHealth(): Promise<void> {
-    try {
-      healthSnapshot = await invoke<OscHealthSnapshot>('osc_health_snapshot');
-      healthError = null;
-    } catch (err) {
-      const parsed = toIpcError(err, 'osc_health_snapshot');
-      if (parsed.kind === 'invoke_unavailable') {
-        browserPreviewMode = true;
-        healthError = null;
-      } else {
-        healthError = parsed.message;
-      }
-    }
-  }
-
   $effect(() => {
-    void loadHealth();
-    const timer = setInterval(() => {
-      if (!untrack(() => browserPreviewMode)) void loadHealth();
-    }, HEALTH_REFRESH_MS);
-    return () => clearInterval(timer);
+    const startedHere = untrack(() => oscHealthStore.pollingState === 'stopped');
+    if (startedHere) {
+      oscHealthStore.start(HEALTH_REFRESH_MS);
+    } else {
+      void oscHealthStore.refresh();
+    }
+    return () => {
+      if (startedHere) {
+        oscHealthStore.stop();
+      }
+    };
   });
 
   $effect(() => {
@@ -229,29 +245,61 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }
 
   function openBindPanel(canonical: string, current: string | null): void {
-    if (openBindFor === canonical) {
-      openBindFor = null;
+    if (bindEditor.kind !== 'closed' && bindEditor.canonical === canonical) {
+      bindEditor = { kind: 'closed' };
       return;
     }
-    openBindFor = canonical;
-    bindTargetDraft = current ?? '';
+    bindEditor = {
+      kind: 'editing',
+      canonical,
+      token: ++bindEditorSeq,
+      draft: current ?? '',
+    };
+  }
+
+  function closeBindPanel(): void {
+    bindEditor = { kind: 'closed' };
+  }
+
+  function updateBindDraft(value: string): void {
+    if (bindEditor.kind === 'editing') {
+      bindEditor = { ...bindEditor, draft: value };
+    }
+  }
+
+  function currentBindEditor(): BindEditorState {
+    return bindEditor;
   }
 
   async function saveBind(canonical: string): Promise<void> {
-    const target = bindTargetDraft.trim();
+    const active = currentBindEditor();
+    if (active.kind !== 'editing' || active.canonical !== canonical) return;
+    const target = active.draft.trim();
     if (!target) {
       // Match the shell-side validation message so the user sees
       // the exact rejection that would have come from the backend
       // without a round-trip.
       return;
     }
+    const { token } = active;
+    bindEditor = { kind: 'saving', canonical, token, draft: active.draft };
     await oscStore.bind(canonical, target);
-    openBindFor = null;
+    const latest = currentBindEditor();
+    if (latest.kind !== 'closed' && latest.canonical === canonical && latest.token === token) {
+      bindEditor = { kind: 'closed' };
+    }
   }
 
   async function clearBind(canonical: string): Promise<void> {
+    const active = currentBindEditor();
+    if (active.kind !== 'editing' || active.canonical !== canonical) return;
+    const { token } = active;
+    bindEditor = { kind: 'saving', canonical, token, draft: active.draft };
     await oscStore.unbind(canonical);
-    openBindFor = null;
+    const latest = currentBindEditor();
+    if (latest.kind !== 'closed' && latest.canonical === canonical && latest.token === token) {
+      bindEditor = { kind: 'closed' };
+    }
   }
 
   // Family display label per the bundle's `OSC_FAMILY_LABEL` map; the
@@ -575,7 +623,9 @@ SPDX-FileCopyrightText: 2026 Chromaticity
                     <input
                       type="text"
                       class="osc-view__input"
-                      bind:value={bindTargetDraft}
+                      value={bindTargetDraft}
+                      oninput={(e) => updateBindDraft(e.currentTarget.value)}
+                      disabled={bindEditorBusy}
                       placeholder="control id, scene id, …"
                       aria-label={`Bind target for ${route.canonical}`}
                     />
@@ -584,7 +634,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
                     <button
                       type="button"
                       class="osc-view__bind-save"
-                      disabled={bindTargetDraft.trim().length === 0}
+                      disabled={bindEditorBusy || bindTargetDraft.trim().length === 0}
                       onclick={() => void saveBind(route.canonical)}
                     >
                       Save
@@ -593,16 +643,13 @@ SPDX-FileCopyrightText: 2026 Chromaticity
                       <button
                         type="button"
                         class="osc-view__bind-clear"
+                        disabled={bindEditorBusy}
                         onclick={() => void clearBind(route.canonical)}
                       >
                         Unbind
                       </button>
                     {/if}
-                    <button
-                      type="button"
-                      class="osc-view__bind-cancel"
-                      onclick={() => (openBindFor = null)}
-                    >
+                    <button type="button" class="osc-view__bind-cancel" onclick={closeBindPanel}>
                       Cancel
                     </button>
                   </div>

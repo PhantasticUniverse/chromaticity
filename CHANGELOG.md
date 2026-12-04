@@ -139,6 +139,17 @@ development. Highlights since initial scaffolding:
   token-tagged Mix frame-push pipelines + timer/auto-fade cleanup, and
   sequenced/registered `libraryCatalog`, `snap`, and `preset` stores (35
   registered frontend state machines).
+- Medium-severity implicit state-machine hardening across Rust shell and
+  Svelte 5 frontend: `Drop`-guarded `BroadcastAudioHandle` in `ShellRuntime`,
+  `PacedEncoder` thread join + `AudioAcceptOutcome`, `MediaStreamState` and
+  child-leak protection in `native_media`, `AppState`-owned `YouTubeProxyState`,
+  unified `OscSubsystemState`/`OscSenderState`/`AdaptiveScaleState`,
+  `youtubeLayerStore` transport state, `StageDragState` with pointercancel/unmount
+  cleanup in Mix, `Osc.svelte` `oscHealthStore` unification and scoped bind
+  editor, `Settings.svelte` `ResetModalState` and `TapTempoState`,
+  `Import.svelte` `ImportJobState` and sequenced license inspection,
+  `SceneCanvas.svelte` generation-guarded GPU fetches, and `syphonStore`
+  `SyphonOutputState`.
 - Connection & Rig Setup Wizard (`setupWizardStore` + `SetupWizard.svelte`):
   goal-driven 6-profile onboarding modal registered in `overlayStack` and
   `diagnostics.ts`, with live empirical self-tests across Audio/DJ isolation,

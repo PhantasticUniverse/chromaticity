@@ -574,57 +574,73 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 
   const tempoSnapshot = $derived(settingsStore.snapshot.tempo);
 
-  // Tap-tempo state stays local — transient UI computation, not
-  // operator-tunable preference. The computed BPM, when the
+  // Explicit discriminated tap-tempo state — transient UI computation,
+  // not operator-tunable preference. The computed BPM, when the
   // operator clicks "Set", round-trips through settingsStore to
   // become the new persisted manual_bpm.
-  let tapTimestamps = $state<number[]>([]);
-  let tappedBpm = $state<number | null>(null);
+  type TapTempoState =
+    | { readonly kind: 'idle' }
+    | {
+        readonly kind: 'sampling';
+        readonly timestamps: readonly number[];
+        readonly bpm: number | null;
+      }
+    | { readonly kind: 'latched'; readonly bpm: number };
+
+  let tapState = $state<TapTempoState>({ kind: 'idle' });
   let tapResetTimer: ReturnType<typeof setTimeout> | null = null;
+  const tappedBpm = $derived(tapState.kind === 'idle' ? null : tapState.bpm);
 
   const TAP_WINDOW = 4;
   const TAP_RESET_MS = 2000;
 
+  function clearTapResetTimer(): void {
+    if (tapResetTimer !== null) {
+      clearTimeout(tapResetTimer);
+      tapResetTimer = null;
+    }
+  }
+
   function tapTempo() {
     const now = performance.now();
-    const next = [...tapTimestamps, now].slice(-TAP_WINDOW);
-    tapTimestamps = next;
+    const prevTimestamps = tapState.kind === 'sampling' ? tapState.timestamps : [];
+    const next = [...prevTimestamps, now].slice(-TAP_WINDOW);
 
+    let bpm: number | null = null;
     if (next.length >= 2) {
       let total = 0;
       for (let i = 1; i < next.length; i++) {
         total += (next[i] ?? 0) - (next[i - 1] ?? 0);
       }
       const meanInterval = total / (next.length - 1);
-      tappedBpm = meanInterval > 0 ? 60000 / meanInterval : null;
-    } else {
-      tappedBpm = null;
+      bpm = meanInterval > 0 ? 60000 / meanInterval : null;
     }
 
-    if (tapResetTimer !== null) {
-      clearTimeout(tapResetTimer);
-    }
+    tapState = { kind: 'sampling', timestamps: next, bpm };
+
+    clearTapResetTimer();
     tapResetTimer = setTimeout(() => {
-      // Clear the tap window after 2s of silence, but keep `tappedBpm` latched
+      // Clear the tap window after 2s of silence, but latch the computed BPM
       // so the operator can still click Set without racing the timer.
-      tapTimestamps = [];
       tapResetTimer = null;
+      tapState =
+        tapState.kind === 'sampling' && tapState.bpm !== null
+          ? { kind: 'latched', bpm: tapState.bpm }
+          : { kind: 'idle' };
     }, TAP_RESET_MS);
   }
 
   onDestroy(() => {
-    if (tapResetTimer !== null) {
-      clearTimeout(tapResetTimer);
-      tapResetTimer = null;
-    }
+    clearTapResetTimer();
   });
 
   function setManualBpm() {
+    clearTapResetTimer();
     // Prefer active tap-tempo reading if present; clamp into canonical 20..=300.
     const candidate = tappedBpm ?? tempoSnapshot.manual_bpm;
     const raw = Number.isFinite(candidate) ? candidate : 120;
     const clamped = Math.min(300, Math.max(20, Math.round(raw * 10) / 10));
-    tappedBpm = null;
+    tapState = { kind: 'idle' };
     settingsStore.update({ tempo: { manual_bpm: clamped } });
   }
 
@@ -642,11 +658,18 @@ SPDX-FileCopyrightText: 2026 Chromaticity
    * constants, not build artefacts). Falls back to "n/a" when the
    * `@tauri-apps/api/app` import fails (Vitest jsdom; vite-only dev
    * server). */
-  let resetConfirmOpen = $state(false);
+  type ResetModalState =
+    | { readonly kind: 'closed' }
+    | { readonly kind: 'confirming' }
+    | { readonly kind: 'resetting' }
+    | { readonly kind: 'error'; readonly message: string };
+
+  let resetModal = $state<ResetModalState>({ kind: 'closed' });
   let activeJumpSection = $state('settings-audio');
-  let resetInFlight = $state(false);
   let appVersion = $state<string>('n/a');
   let tauriVersion = $state<string>('n/a');
+
+  const resetInFlight = $derived(resetModal.kind === 'resetting');
 
   $effect(() => {
     void (async () => {
@@ -664,23 +687,33 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   });
 
   function openResetConfirm() {
-    resetConfirmOpen = true;
+    if (resetModal.kind === 'closed') {
+      resetModal = { kind: 'confirming' };
+    }
   }
 
   function closeResetConfirm() {
-    if (!resetInFlight) {
-      resetConfirmOpen = false;
+    if (resetModal.kind === 'confirming' || resetModal.kind === 'error') {
+      resetModal = { kind: 'closed' };
     }
   }
 
   async function confirmReset() {
-    if (resetInFlight) return;
-    resetInFlight = true;
+    if (resetModal.kind !== 'confirming' && resetModal.kind !== 'error') return;
+    resetModal = { kind: 'resetting' };
     try {
       await settingsStore.resetToDefaults();
-    } finally {
-      resetInFlight = false;
-      resetConfirmOpen = false;
+      const err = settingsStore.error;
+      if (err !== null) {
+        resetModal = { kind: 'error', message: err };
+      } else {
+        resetModal = { kind: 'closed' };
+      }
+    } catch (e) {
+      resetModal = {
+        kind: 'error',
+        message: e instanceof Error ? e.message : String(e),
+      };
     }
   }
 </script>
@@ -1934,13 +1967,13 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 
 <svelte:window
   onkeydown={(e) => {
-    if (resetConfirmOpen && e.key === 'Escape') {
+    if (resetModal.kind !== 'closed' && e.key === 'Escape') {
       closeResetConfirm();
     }
   }}
 />
 
-{#if resetConfirmOpen}
+{#if resetModal.kind !== 'closed'}
   <div
     class="settings__modal-backdrop"
     role="presentation"
@@ -1961,6 +1994,11 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       This will reset all settings (Audio / Graphics / Storage / OSC / General) to the engine
       defaults and overwrite the persisted settings file. This cannot be undone.
     </p>
+    {#if resetModal.kind === 'error'}
+      <p class="settings__modal-error" role="alert" data-testid="reset-modal-error">
+        {resetModal.message}
+      </p>
+    {/if}
     <div class="settings__modal-actions">
       <button type="button" onclick={closeResetConfirm} disabled={resetInFlight}>Cancel</button>
       <button
@@ -1969,7 +2007,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         onclick={confirmReset}
         disabled={resetInFlight}
       >
-        {resetInFlight ? 'Resetting…' : 'Reset'}
+        {resetInFlight ? 'Resetting…' : resetModal.kind === 'error' ? 'Retry Reset' : 'Reset'}
       </button>
     </div>
   </div>
@@ -2871,6 +2909,17 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     color: var(--color-text-1);
     font-size: var(--font-size-body-sm);
     line-height: 1.5;
+  }
+
+  .settings__modal-error {
+    margin: 0 0 var(--space-md) 0;
+    padding: var(--space-xs) var(--space-sm);
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--color-signal-red);
+    background: color-mix(in oklab, var(--color-signal-red) 12%, var(--color-bg-2));
+    color: var(--color-text-0);
+    font-size: var(--font-size-body-xs);
+    line-height: 1.4;
   }
 
   .settings__modal-actions {

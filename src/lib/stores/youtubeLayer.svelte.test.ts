@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import {
   YOUTUBE_DEFAULT_BLEND_MODE,
   YOUTUBE_DEFAULT_OPACITY,
+  YOUTUBE_DEFAULT_TRANSPORT,
   buildYouTubeEmbedUrl,
   parseYouTubeVideoId,
   youtubeBlendModeToCss,
@@ -107,6 +108,7 @@ describe('youtubeLayerStore', () => {
       routeAudio: false,
       opacity: YOUTUBE_DEFAULT_OPACITY,
       blendMode: YOUTUBE_DEFAULT_BLEND_MODE,
+      transport: YOUTUBE_DEFAULT_TRANSPORT,
     });
     expect(youtubeLayerStore.isReady).toBe(true);
     expect(youtubeLayerStore.embedUrl).toContain('mute=1');
@@ -119,6 +121,10 @@ describe('youtubeLayerStore', () => {
       routeAudio: false,
       opacity: 0.85,
       blendMode: 'screen',
+      userPaused: false,
+      currentTime: 0,
+      duration: 0,
+      playbackRate: 1,
     });
   });
 
@@ -177,6 +183,38 @@ describe('youtubeLayerStore', () => {
     youtubeLayerStore.toggleRouteAudio();
     youtubeLayerStore.setOpacity(0.5);
     youtubeLayerStore.setBlendMode('multiply');
+    youtubeLayerStore.setUserPaused(true);
+    youtubeLayerStore.setCurrentTime(42);
+    youtubeLayerStore.setDuration(120);
+    youtubeLayerStore.setPlaybackRate(1.5);
     expect(youtubeLayerStore.state).toEqual({ kind: 'empty' });
+    expect(youtubeLayerStore.transport).toEqual(YOUTUBE_DEFAULT_TRANSPORT);
+  });
+
+  it('tracks playback transport state and resets it to clean defaults on new URL load or clear', () => {
+    youtubeLayerStore.load(SAMPLE_ID);
+    youtubeLayerStore.setUserPaused(true);
+    youtubeLayerStore.setCurrentTime(45.5);
+    youtubeLayerStore.setDuration(180);
+    youtubeLayerStore.setPlaybackRate(1.5);
+
+    expect(youtubeLayerStore.userPaused).toBe(true);
+    expect(youtubeLayerStore.currentTime).toBe(45.5);
+    expect(youtubeLayerStore.duration).toBe(180);
+    expect(youtubeLayerStore.playbackRate).toBe(1.5);
+
+    // Loading a new URL resets transport cleanly so no stale paused/time state leaks.
+    const nextId = 'aB_12-cD34E';
+    youtubeLayerStore.load(`https://youtu.be/${nextId}`);
+    expect(youtubeLayerStore.userPaused).toBe(false);
+    expect(youtubeLayerStore.currentTime).toBe(0);
+    expect(youtubeLayerStore.duration).toBe(0);
+    expect(youtubeLayerStore.playbackRate).toBe(1);
+
+    // Mutate again and verify clear() also resets transport back to defaults.
+    youtubeLayerStore.setUserPaused(true);
+    youtubeLayerStore.setCurrentTime(12);
+    youtubeLayerStore.clear();
+    expect(youtubeLayerStore.transport).toEqual(YOUTUBE_DEFAULT_TRANSPORT);
   });
 });

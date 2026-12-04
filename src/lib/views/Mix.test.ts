@@ -741,4 +741,62 @@ describe('Mix view', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('resets YouTube playback transport state when loading a new YouTube URL in Mix', async () => {
+    const { getByLabelText, getByRole } = render(Mix);
+    await fireEvent.click(getByRole('button', { name: /\+ Add Source/i }));
+    await fireEvent.click(getByRole('menuitem', { name: /YouTube Stream/i }));
+
+    const urlInput = getByLabelText('YouTube URL or Video ID') as HTMLInputElement;
+    await fireEvent.input(urlInput, { target: { value: 'https://youtu.be/dQw4w9WgXcQ' } });
+    await fireEvent.click(getByRole('button', { name: 'Load' }));
+
+    // Mutate transport state on the loaded video.
+    youtubeLayerStore.setUserPaused(true);
+    youtubeLayerStore.setCurrentTime(77);
+    youtubeLayerStore.setDuration(212);
+    youtubeLayerStore.setPlaybackRate(1.5);
+    expect(youtubeLayerStore.userPaused).toBe(true);
+    expect(youtubeLayerStore.currentTime).toBe(77);
+
+    // Load a different YouTube URL — transport must reset cleanly without stale values.
+    await fireEvent.input(urlInput, { target: { value: 'https://youtu.be/aB_12-cD34E' } });
+    await fireEvent.click(getByRole('button', { name: 'Load' }));
+
+    expect(youtubeLayerStore.userPaused).toBe(false);
+    expect(youtubeLayerStore.currentTime).toBe(0);
+    expect(youtubeLayerStore.duration).toBe(0);
+    expect(youtubeLayerStore.playbackRate).toBe(1);
+  });
+
+  it('clears stage drag and snap guides on pointercancel and tears down cleanly on unmount', async () => {
+    const { container, unmount } = render(Mix);
+    const stagePane = container.querySelector('.mix__stage-pane') as HTMLElement;
+    const firstLayer = container.querySelector('[data-stage-layer-id]') as HTMLElement;
+    expect(stagePane).not.toBeNull();
+    expect(firstLayer).not.toBeNull();
+
+    // Start a move drag on the centered layer — snap guides appear.
+    await fireEvent.pointerDown(firstLayer, {
+      button: 0,
+      pointerId: 7,
+      clientX: 100,
+      clientY: 100,
+    });
+    expect(container.querySelector('.mix__guide')).not.toBeNull();
+
+    // pointercancel must tear down the active drag and remove snap guides.
+    await fireEvent.pointerCancel(stagePane, { pointerId: 7 });
+    expect(container.querySelector('.mix__guide')).toBeNull();
+
+    // Start another drag and verify unmount cleans up without throwing.
+    await fireEvent.pointerDown(firstLayer, {
+      button: 0,
+      pointerId: 9,
+      clientX: 120,
+      clientY: 120,
+    });
+    expect(container.querySelector('.mix__guide')).not.toBeNull();
+    expect(() => unmount()).not.toThrow();
+  });
 });

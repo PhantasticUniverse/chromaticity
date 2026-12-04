@@ -105,18 +105,33 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 
   type ResizeCorner = 'nw' | 'ne' | 'sw' | 'se';
 
-  interface PointerDragState {
-    readonly kind: 'move' | 'resize';
-    readonly pointerId: number;
-    readonly layerId: string;
-    readonly startClientX: number;
-    readonly startClientY: number;
-    readonly originX: number;
-    readonly originY: number;
-    readonly originScaleX: number;
-    readonly originScaleY: number;
-    readonly corner?: ResizeCorner;
-  }
+  type StageDragState =
+    | { readonly kind: 'idle' }
+    | {
+        readonly kind: 'move';
+        readonly pointerId: number;
+        readonly layerId: string;
+        readonly startClientX: number;
+        readonly startClientY: number;
+        readonly originX: number;
+        readonly originY: number;
+        readonly originScaleX: number;
+        readonly originScaleY: number;
+        readonly snapGuideX: boolean;
+        readonly snapGuideY: boolean;
+      }
+    | {
+        readonly kind: 'resize';
+        readonly pointerId: number;
+        readonly layerId: string;
+        readonly startClientX: number;
+        readonly startClientY: number;
+        readonly originX: number;
+        readonly originY: number;
+        readonly originScaleX: number;
+        readonly originScaleY: number;
+        readonly corner: ResizeCorner;
+      };
 
   let addMenuOpen = $state(false);
   let confirmDeleteLayerId = $state<string | null>(null);
@@ -151,9 +166,10 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   let sectionTransformOpen = $state(true);
   let sectionCompositingOpen = $state(true);
   let sectionFiltersOpen = $state(true);
-  let dragState = $state<PointerDragState | null>(null);
-  let snapGuideX = $state(false);
-  let snapGuideY = $state(false);
+  let dragState = $state<StageDragState>({ kind: 'idle' });
+  const isDragging = $derived(dragState.kind !== 'idle');
+  const snapGuideX = $derived(dragState.kind === 'move' && dragState.snapGuideX);
+  const snapGuideY = $derived(dragState.kind === 'move' && dragState.snapGuideY);
   let stageCanvasEl = $state<HTMLDivElement | null>(null);
   let programCanvasEl = $state<HTMLDivElement | null>(null);
   let gpuTelemetry = $state<GpuCostTelemetryDto>(DEFAULT_GPU_TELEMETRY);
@@ -162,10 +178,10 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   let youtubeUrlInput = $state('');
   let youtubeInteractive = $state(false);
   let youtubeVideoEl = $state<HTMLVideoElement | null>(null);
-  let youtubeUserPaused = $state(false);
-  let youtubeCurrentTime = $state(0);
-  let youtubeDuration = $state(0);
-  let youtubePlaybackRate = $state(1);
+  const youtubeUserPaused = $derived(youtubeLayerStore.userPaused);
+  const youtubeCurrentTime = $derived(youtubeLayerStore.currentTime);
+  const youtubeDuration = $derived(youtubeLayerStore.duration);
+  const youtubePlaybackRate = $derived(youtubeLayerStore.playbackRate);
   const YOUTUBE_SPEED_OPTIONS: ReadonlyArray<number> = [0.5, 0.75, 1, 1.25, 1.5, 2];
   let twitchDrawerOpen = $state(false);
   let twitchIngestUrl = $state(DEFAULT_BROADCAST_INGEST_URL);
@@ -855,12 +871,12 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     const el = youtubeVideoEl;
     if (!el) return;
     if (el.paused) {
-      youtubeUserPaused = false;
+      youtubeLayerStore.setUserPaused(false);
       if (typeof el.play === 'function') {
         void Promise.resolve(el.play()).catch(() => {});
       }
     } else {
-      youtubeUserPaused = true;
+      youtubeLayerStore.setUserPaused(true);
       if (typeof el.pause === 'function') {
         el.pause();
       }
@@ -873,7 +889,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     const maxSec = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : youtubeDuration;
     const clamped = Math.max(0, maxSec > 0 ? Math.min(maxSec, targetSeconds) : targetSeconds);
     el.currentTime = clamped;
-    youtubeCurrentTime = clamped;
+    youtubeLayerStore.setCurrentTime(clamped);
   }
 
   function jumpYouTubeBy(deltaSeconds: number): void {
@@ -884,7 +900,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 
   function setYouTubeSpeed(rate: number): void {
     if (!Number.isFinite(rate) || rate <= 0) return;
-    youtubePlaybackRate = rate;
+    youtubeLayerStore.setPlaybackRate(rate);
     if (youtubeVideoEl) {
       youtubeVideoEl.playbackRate = rate;
     }
@@ -894,10 +910,6 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     youtubeUrlInput = '';
     youtubeInteractive = false;
     liveMediaStore.clearYouTubeResolve();
-    youtubeUserPaused = false;
-    youtubeCurrentTime = 0;
-    youtubeDuration = 0;
-    youtubePlaybackRate = 1;
     youtubeLayerStore.clear();
   }
 
@@ -1203,6 +1215,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     liveMediaStore.disposeAll();
     clearConfirmDeleteTimer();
     cancelStudioFade();
+    cancelStageDrag();
     recorderPushState = { kind: 'idle' };
     for (const id of Object.keys(bridgePushStates)) {
       delete bridgePushStates[id];
@@ -1568,6 +1581,10 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     addMenuOpen = false;
   }
 
+  function cancelStageDrag(): void {
+    dragState = { kind: 'idle' };
+  }
+
   function startMoveDrag(event: PointerEvent, layer: MixLayer): void {
     if (event.button !== 0) return;
     videoMixerStore.selectLayer(layer.id);
@@ -1587,9 +1604,9 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       originY: layer.transform.y,
       originScaleX: layer.transform.scaleX,
       originScaleY: layer.transform.scaleY,
+      snapGuideX: Math.abs(layer.transform.x) <= 2,
+      snapGuideY: Math.abs(layer.transform.y) <= 2,
     };
-    snapGuideX = Math.abs(layer.transform.x) <= 2;
-    snapGuideY = Math.abs(layer.transform.y) <= 2;
   }
 
   function startResizeDrag(event: PointerEvent, layer: MixLayer, corner: ResizeCorner): void {
@@ -1614,7 +1631,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 
   function handleStagePointerMove(event: PointerEvent): void {
     const active = dragState;
-    if (!active || active.pointerId !== event.pointerId) return;
+    if (active.kind === 'idle' || active.pointerId !== event.pointerId) return;
 
     const rect = stageCanvasEl?.getBoundingClientRect();
     const width = rect && rect.width > 0 ? rect.width : 640;
@@ -1626,18 +1643,18 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       let nextX = active.originX + dxPct;
       let nextY = active.originY + dyPct;
 
-      if (Math.abs(nextX) <= 2.2) {
+      const nextSnapX = Math.abs(nextX) <= 2.2;
+      if (nextSnapX) {
         nextX = 0;
-        snapGuideX = true;
-      } else {
-        snapGuideX = false;
       }
 
-      if (Math.abs(nextY) <= 2.2) {
+      const nextSnapY = Math.abs(nextY) <= 2.2;
+      if (nextSnapY) {
         nextY = 0;
-        snapGuideY = true;
-      } else {
-        snapGuideY = false;
+      }
+
+      if (active.snapGuideX !== nextSnapX || active.snapGuideY !== nextSnapY) {
+        dragState = { ...active, snapGuideX: nextSnapX, snapGuideY: nextSnapY };
       }
 
       videoMixerStore.updateTransform(active.layerId, { x: nextX, y: nextY });
@@ -1654,10 +1671,14 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }
 
   function handleStagePointerUp(event: PointerEvent): void {
-    if (dragState && dragState.pointerId === event.pointerId) {
-      dragState = null;
-      snapGuideX = false;
-      snapGuideY = false;
+    if (dragState.kind !== 'idle' && dragState.pointerId === event.pointerId) {
+      cancelStageDrag();
+    }
+  }
+
+  function handleStagePointerCancel(event: PointerEvent): void {
+    if (dragState.kind !== 'idle' && dragState.pointerId === event.pointerId) {
+      cancelStageDrag();
     }
   }
 
@@ -1724,6 +1745,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     if (stageOutputStatusStore.replay === 'saving') return;
     clearConfirmDeleteTimer();
     cancelStudioFade();
+    cancelStageDrag();
     recorderPushState = { kind: 'idle' };
     for (const id of Object.keys(bridgePushStates)) {
       delete bridgePushStates[id];
@@ -1925,7 +1947,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       aria-label="Compositor Stage"
       onpointermove={handleStagePointerMove}
       onpointerup={handleStagePointerUp}
-      onpointercancel={handleStagePointerUp}
+      onpointercancel={handleStagePointerCancel}
+      onlostpointercapture={handleStagePointerCancel}
     >
       <header class="mix__stage-header">
         <div class="mix__mode-group" role="group" aria-label="Compositor output mode">
@@ -2347,8 +2370,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
                             bind:this={youtubeVideoEl}
                             class="mix__live-video"
                             class:mix__live-video--key-source={!youtubeInteractive}
-                            class:mix__live-youtube--passthrough={dragState !== null ||
-                              !youtubeInteractive}
+                            class:mix__live-youtube--passthrough={isDragging || !youtubeInteractive}
                             data-testid="mix-youtube-video"
                             src={youtubeNativeStream.stream_url}
                             crossorigin={youtubeNativeStream.stream_url.startsWith(
@@ -2365,19 +2387,19 @@ SPDX-FileCopyrightText: 2026 Chromaticity
                             onloadedmetadata={(e) => {
                               const el = e.currentTarget as HTMLVideoElement;
                               if (Number.isFinite(el.duration) && el.duration > 0) {
-                                youtubeDuration = el.duration;
+                                youtubeLayerStore.setDuration(el.duration);
                               }
                               el.playbackRate = youtubePlaybackRate;
                             }}
                             ontimeupdate={(e) => {
                               const el = e.currentTarget as HTMLVideoElement;
-                              youtubeCurrentTime = el.currentTime;
+                              youtubeLayerStore.setCurrentTime(el.currentTime);
                               if (Number.isFinite(el.duration) && el.duration > 0) {
-                                youtubeDuration = el.duration;
+                                youtubeLayerStore.setDuration(el.duration);
                               }
                             }}
                             onplay={() => {
-                              youtubeUserPaused = false;
+                              youtubeLayerStore.setUserPaused(false);
                             }}
                             onpause={(e) => {
                               if (!youtubeUserPaused && !youtubeInteractive) {
@@ -2420,8 +2442,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
                         {:else if youtubeMachine.kind === 'ready' && youtubeEmbedUrl !== null}
                           <iframe
                             class="mix__live-youtube"
-                            class:mix__live-youtube--passthrough={dragState !== null ||
-                              !youtubeInteractive}
+                            class:mix__live-youtube--passthrough={isDragging || !youtubeInteractive}
                             data-testid="mix-youtube-iframe"
                             src={youtubeEmbedUrl}
                             title={`YouTube visual layer (${youtubeMachine.videoId})`}
@@ -2639,7 +2660,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
             {/each}
 
             <!-- Magnetic center crosshair guides -->
-            {#if dragState !== null || snapGuideX || snapGuideY}
+            {#if isDragging}
               <div
                 class="mix__guide mix__guide--v"
                 class:mix__guide--snapped={snapGuideX}
