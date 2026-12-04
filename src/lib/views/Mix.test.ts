@@ -704,4 +704,41 @@ describe('Mix view', () => {
       expect(optionLabels).toContain('MacBook Pro Microphone (:0)');
     });
   });
+
+  it('cancels an active Studio auto-fade when the operator manually scrubs the T-bar and cleans up on unmount', async () => {
+    const rafCallbacks = new Map<number, FrameRequestCallback>();
+    let nextRafId = 100;
+    const cancelSpy = vi.fn((id: number) => {
+      rafCallbacks.delete(id);
+    });
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      const id = ++nextRafId;
+      rafCallbacks.set(id, cb);
+      return id;
+    });
+    vi.stubGlobal('cancelAnimationFrame', cancelSpy);
+
+    try {
+      const { getByRole, getByTestId, unmount } = render(Mix);
+      await fireEvent.click(getByRole('button', { name: 'Studio Mode' }));
+
+      // Trigger auto-fade, then manually scrub the T-bar mid-transition.
+      await fireEvent.click(getByTestId('mix-fade-btn'));
+      const callsBeforeScrub = cancelSpy.mock.calls.length;
+
+      const tbar = getByTestId('mix-tbar') as HTMLInputElement;
+      await fireEvent.input(tbar, { target: { value: '0.42' } });
+
+      expect(cancelSpy.mock.calls.length).toBeGreaterThan(callsBeforeScrub);
+      expect(videoMixerStore.transitionProgress).toBeCloseTo(0.42, 2);
+
+      // Start another fade and verify unmount cancels its rAF handle.
+      await fireEvent.click(getByTestId('mix-fade-btn'));
+      const callsBeforeUnmount = cancelSpy.mock.calls.length;
+      unmount();
+      expect(cancelSpy.mock.calls.length).toBeGreaterThan(callsBeforeUnmount);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

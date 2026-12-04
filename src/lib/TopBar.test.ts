@@ -28,6 +28,7 @@ import { midiStore } from './stores/midiStore.svelte';
 import { oscHealthStore } from './stores/oscHealth.svelte';
 import { performVariantStore } from './stores/performVariant.svelte';
 import { routeStore } from './stores/route.svelte';
+import { stageOutputStatusStore } from './stores/stageOutputStatus.svelte';
 import { transportStore } from './stores/transport.svelte';
 import TopBar from './TopBar.svelte';
 
@@ -97,6 +98,7 @@ describe('TopBar shell component', () => {
     audioSnapshotStore.snapshot = null;
     bpmControlStore.reset();
     djAutopilotStore.reset();
+    stageOutputStatusStore.reset();
     // Wave 2.4 Lane PERF.D — reset the three pill-driving stores so
     // a snapshot leak from one test doesn't bleed into the next.
     loadedSceneStore.reset();
@@ -267,30 +269,26 @@ describe('TopBar shell component', () => {
     expect(container.querySelector('[data-testid="top-bar-gpu-value"]')?.textContent).toBe('50%');
   });
 
-  it('announces a recording that started without the REC button', async () => {
+  it('updates stageOutputStatusStore when a recording starts without the REC button', async () => {
     let recording = false;
     invokeMock.mockImplementation((cmd: string) =>
       cmd === 'get_recorder_status'
         ? Promise.resolve({ state: recording ? 'recording' : 'idle', is_recording: recording })
         : Promise.reject(new Error('no Tauri context in test')),
     );
-    const seen: boolean[] = [];
-    const listener = (e: Event): void => {
-      seen.push(Boolean((e as CustomEvent<{ isRecording?: boolean }>).detail?.isRecording));
-    };
-    window.addEventListener('chromaticity:recording-change', listener);
     vi.useFakeTimers();
     try {
       const { container } = render(TopBar);
       await vi.advanceTimersByTimeAsync(1100);
-      expect(seen).toEqual([]);
+      expect(stageOutputStatusStore.isRecording).toBe(false);
+      expect(stageOutputStatusStore.recorder.kind).toBe('idle');
       recording = true;
       await vi.advanceTimersByTimeAsync(1100);
-      expect(seen).toEqual([true]);
+      expect(stageOutputStatusStore.isRecording).toBe(true);
+      expect(stageOutputStatusStore.recorder.kind).toBe('recording');
       expect(container.querySelector('.top-bar__rec')?.getAttribute('data-state')).toBe('active');
     } finally {
       vi.useRealTimers();
-      window.removeEventListener('chromaticity:recording-change', listener);
     }
   });
 

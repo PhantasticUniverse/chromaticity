@@ -2,77 +2,71 @@
 // SPDX-FileCopyrightText: 2026 Chromaticity
 //
 // Wave 2.1 Lane A.4 preset IPC consumer store. In-memory `$state`-
-// backed singleton wrapping the `recall_preset` + `active_preset`
-// Tauri commands shipped by `app/shell/src/commands/preset.rs`.
-//
-// `.svelte.ts` extension is required for runes-in-module per the
-// `feedback_eslint_svelte_dot_ts_parser.md` user-memory convention;
-// the Wave 2.1 Lane A.1 `loadedScene.svelte.ts` + Wave 1c-α
-// `audioSnapshot.svelte.ts` siblings are the live precedents for this
-// shape (class-instance singleton + module-level export).
-//
-// **Dual-mode posture (no-Tauri-context fallback).** When the Tauri
-// IPC module is unavailable — e.g. running under `npm run dev`'s
-// vite-only mode, or Vitest jsdom with no IPC mock — the dynamic
-// import or the `invoke()` call may reject. The store swallows that
-// failure and leaves `activeId` at its previous value, mirroring the
-// `loadedScene.svelte.ts` precedent so consumers degrade gracefully
-// to a fixture-driven fallback.
-//
-// The plain-`.ts` sibling `preset.ts` exposes
-// `dispatchPresetRecallAndRead` and `readActivePreset` — request /
-// response helpers without reactive state. This store layers reactive
-// `$state` on top of those helpers (re-implemented via dynamic
-// import here to keep the no-Tauri-context fallback uniform across
-// the two methods) so consumers can read `presetStore.activeId`
-// without subscribing to a promise.
+// backed singleton wrapping the `recall_preset` + `active_preset` +
+// `save_preset` Tauri commands shipped by `app/shell/src/commands/preset.rs`,
+// with monotonic request sequencing and diagnostics registration (`preset`).
 
 import type { PresetId } from '../ipc/bindings';
+import { registerStateMachine } from '../state/diagnostics';
+
+export type PresetStorePhase = 'idle' | 'loading' | 'recalling' | 'saving';
 
 class PresetStore {
   /** Active preset id reported by the engine, or `null` when none recalled. */
   activeId: PresetId | null = $state(null);
 
+  /** Current async lifecycle phase for observability. */
+  phase: PresetStorePhase = $state('idle');
+
+  /** Monotonic request sequence so stale IPC completions never clobber newer operations. */
+  #reqSeq = 0;
+
   /**
    * Read the engine's current active preset and update `activeId`.
    * Used for mount-time hydration and as the post-commit read-back
-   * step inside `recall()`.
-   *
-   * No-Tauri-context behaviour: when the `@tauri-apps/api/core`
-   * import fails (vite dev / vitest), the call resolves without
-   * touching `activeId` — same fallback path as
-   * `loadedScene.svelte.ts::hydrate`.
+   * step inside `recall()` / `save()`.
    */
   async refresh(): Promise<void> {
+    const reqSeq = ++this.#reqSeq;
+    this.phase = 'loading';
     try {
       const { invoke } = await import('@tauri-apps/api/core');
       const id = await invoke<PresetId | null>('active_preset');
+      if (reqSeq !== this.#reqSeq) return;
       this.activeId = id;
     } catch {
       // Swallow — no Tauri runtime available; `activeId` stays at
       // its previous value and consumers fall back to the default
       // (typically `null` at startup).
+    } finally {
+      if (reqSeq === this.#reqSeq) {
+        this.phase = 'idle';
+      }
     }
   }
 
   /**
    * Dispatch a `recall_preset` for `id` and then refresh `activeId`
    * via `active_preset`. Resolves once the round-trip completes.
-   *
-   * The post-commit refresh mirrors the `dispatchAndRead` shape from
-   * the Lane A.2 control wiring: the engine commits the value, the
-   * UI reflects the engine-returned value (even if the engine
-   * rejected or clamped the input).
    */
   async recall(id: PresetId): Promise<void> {
+    const reqSeq = ++this.#reqSeq;
+    this.phase = 'recalling';
     try {
       const { invoke } = await import('@tauri-apps/api/core');
       await invoke<void>('recall_preset', { id });
-      await this.refresh();
+      if (reqSeq !== this.#reqSeq) return;
+      const active = await invoke<PresetId | null>('active_preset');
+      if (reqSeq !== this.#reqSeq) return;
+      this.activeId = active;
     } catch {
       // Swallow — no Tauri runtime available; `activeId` stays at
       // its previous value. Vite dev / vitest jsdom both hit this
       // path by design.
+    } finally {
+      if (reqSeq === this.#reqSeq) {
+        this.phase = 'idle';
+      }
     }
   }
 
@@ -80,27 +74,40 @@ class PresetStore {
    * Wave 2.4 PERF.C — save the current control snapshot into preset
    * slot `id`. The engine snapshots `ControlStore.values` and also
    * activates the preset at `State::apply_event` time, so the
-   * post-save refresh picks up `id` as the new `activeId` (mirrors
-   * the `recall()` post-commit refresh pattern).
-   *
-   * No-Tauri-context behaviour: same fallback path as `recall()`.
+   * post-save refresh picks up `id` as the new `activeId`.
    */
   async save(id: PresetId): Promise<void> {
+    const reqSeq = ++this.#reqSeq;
+    this.phase = 'saving';
     try {
       const { invoke } = await import('@tauri-apps/api/core');
       await invoke<void>('save_preset', { id });
-      await this.refresh();
+      if (reqSeq !== this.#reqSeq) return;
+      const active = await invoke<PresetId | null>('active_preset');
+      if (reqSeq !== this.#reqSeq) return;
+      this.activeId = active;
     } catch {
       // Swallow — no Tauri runtime available; `activeId` stays at
       // its previous value. Vite dev / vitest jsdom both hit this
       // path by design.
+    } finally {
+      if (reqSeq === this.#reqSeq) {
+        this.phase = 'idle';
+      }
     }
   }
 
   /** Reset the store to the no-preset baseline (test harness). */
   reset(): void {
+    this.#reqSeq += 1;
+    this.phase = 'idle';
     this.activeId = null;
   }
 }
 
 export const presetStore = new PresetStore();
+
+registerStateMachine('preset', () => ({
+  state: presetStore.phase,
+  activeId: presetStore.activeId,
+}));

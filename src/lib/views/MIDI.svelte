@@ -102,8 +102,10 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import { CuePad, type CuePadCell } from '../widgets';
 
   // Tab state, learn-mode state, snap-mode state, devices allowlist state.
+  // `learning` is derived directly from `midiLearnStore.machine` (single
+  // source of truth — eliminates component-local split-brain and stuck timers).
   let activeTab = $state<MidiTabId>('global');
-  let learning = $state<boolean>(false);
+  const learning = $derived(midiLearnStore.machine.kind !== 'idle');
   let learnTarget = $state<string>(MIDI_LEARN_FIXTURE.target);
   let snapMode = $state<'apply' | 'save' | 'clear'>('apply');
   let routeFilter = $state<string>('');
@@ -166,7 +168,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 
   $effect(() => {
     return () => {
-      if (learning || midiLearnStore.state !== 'idle') {
+      if (midiLearnStore.machine.kind !== 'idle') {
         void midiLearnStore.stop();
       }
     };
@@ -195,34 +197,34 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   // is the first allowlisted live device (or the first live device if
   // none allowlisted); if no live devices exist, the legacy fixture-
   // driven panel renders (state stays in 'idle' on the store).
-  function toggleLearn(): void {
-    if (learning) {
-      learning = false;
-      void midiLearnStore.stop();
+  async function toggleLearn(): Promise<void> {
+    if (midiLearnStore.machine.kind !== 'idle') {
+      await midiLearnStore.stop();
       return;
     }
-    learning = true;
     learnTarget = activeTab === 'global' ? MIDI_LEARN_FIXTURE.target : `${activeTab}.target`;
+    // Ensure device enumeration has completed if the operator clicks Learn
+    // immediately on mount.
+    if (midiStore.devices.length === 0) {
+      await midiStore.refresh();
+    }
     // Pick a port to listen on. Prefer an allowlisted device (the
     // operator's explicit "this is the one to listen to"); fall back
-    // to the first live device. If neither exists, the learn panel
-    // surfaces a "No MIDI devices available" message instead of
-    // invoking IPC.
+    // to the first live device. If no device exists, stay cleanly idle
+    // (never start background rAF/interval loops without an active session).
     const target =
       midiStore.devices.find((d) => allowlist.has(d.id)) ?? midiStore.devices[0] ?? null;
     if (target) {
-      void midiLearnStore.start(target.id);
+      await midiLearnStore.start(target.id);
     }
   }
 
   function startLearnOnDevice(deviceId: string): void {
-    learning = true;
     learnTarget = activeTab === 'global' ? MIDI_LEARN_FIXTURE.target : `${activeTab}.target`;
     void midiLearnStore.start(deviceId);
   }
 
   function cancelLearn(): void {
-    learning = false;
     void midiLearnStore.stop();
   }
 
@@ -280,7 +282,6 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       const binding = midiBindingsStore.bind(target, captured);
       void dispatchBindingControl(binding);
     }
-    learning = false;
     void midiLearnStore.stop();
   }
 

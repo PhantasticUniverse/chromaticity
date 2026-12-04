@@ -62,17 +62,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   //   - **OSC pill** — driven by the new `oscHealthStore` which polls
   //     the `osc_health_snapshot` Tauri command every 5 s (Wave 2.1
   //     D.3 shipped the command + bridge type).
-  import { isTauri } from '@tauri-apps/api/core';
-
   import Icon from './Icon.svelte';
-  import {
-    closeOutputWindow,
-    getOutputWindowStatus,
-    monitorIndexForDisplaySetting,
-    openOutputWindow,
-    toggleOutputFullscreen,
-  } from './ipc/output';
-  import { getRecorderStatus, startRecording, stopRecording } from './ipc/recorder';
+  import { monitorIndexForDisplaySetting } from './ipc/output';
   import { fetchGpuRenderStatus } from './ipc/render';
   import { audioSnapshotStore } from './stores/audioSnapshot.svelte';
   import { bpmControlStore } from './stores/bpmControl.svelte';
@@ -84,6 +75,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import { routeStore, type RouteName } from './stores/route.svelte';
   import { settingsStore } from './stores/settings.svelte';
   import { stageDockStore } from './stores/stageDock.svelte';
+  import { stageOutputStatusStore } from './stores/stageOutputStatus.svelte';
   import { transportStore } from './stores/transport.svelte';
   import { AdapterPill, BeatDots, VuStereo, type AdapterPillState } from './widgets';
 
@@ -358,37 +350,23 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     }
   }
 
-  /** Stage output window open state toggled by the GO LIVE button. */
-  let outputWindowOpen = $state(false);
-  /** Whether the open stage output window is fullscreen. */
-  let outputFullscreen = $state(false);
+  /** Stage output window and GO LIVE arming state backed by `stageOutputStatusStore`. */
+  const outputWindowOpen = $derived(stageOutputStatusStore.isOutputOpen);
+  const outputFullscreen = $derived(stageOutputStatusStore.isOutputFullscreen);
+  const goLiveArmed = $derived(stageOutputStatusStore.isGoLiveArmed);
 
-  // While the output is open, follow its real state once a second: it can
-  // be closed from its own title bar or put fullscreen by the system
-  // command (Ctrl-Cmd-F), and in native output mode it has no UI of its
-  // own to report back.
-  // Browser preview has no real output window to follow.
+  // Share the single reference-counted 1 s stage-output & recorder polling loop
+  // owned by `stageOutputStatusStore`, and disarm GO LIVE on unmount.
   $effect(() => {
-    if (!outputWindowOpen || !isTauri()) return;
-    const timer = setInterval(() => {
-      void getOutputWindowStatus()
-        .then((status) => {
-          outputWindowOpen = status.open;
-          outputFullscreen = status.open && status.fullscreen;
-        })
-        .catch(() => {});
-    }, 1000);
-    return () => clearInterval(timer);
+    const release = stageOutputStatusStore.acquirePolling();
+    return () => {
+      release();
+      stageOutputStatusStore.disarmGoLive();
+    };
   });
 
   async function handleOutputFullscreenClick(): Promise<void> {
-    try {
-      const status = await toggleOutputFullscreen();
-      outputWindowOpen = status.open;
-      outputFullscreen = status.open && status.fullscreen;
-    } catch {
-      // Non-fatal in headless / browser preview mode.
-    }
+    await stageOutputStatusStore.toggleOutputFullscreen();
   }
 
   /** OUT pill state — `ok` only when live stage output window is actually open. */
@@ -443,59 +421,14 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     if (snap.local_addr) return `Listening · ${snap.local_addr}`;
     return `Unbound · ${snap.attempted_binds} attempts`;
   });
-  /** Live crash-safe fMP4 recording state backed by `app/shell` recorder IPC. */
-  let isRecording = $state(false);
-  let recordingBusy = $state(false);
+  /** Live crash-safe fMP4 recording state backed by `stageOutputStatusStore`. */
+  const isRecording = $derived(stageOutputStatusStore.isRecording);
 
   /** Reactive 1-click DJ Autopilot active state. */
   const djAutopilotActive = $derived(djAutopilotStore.isActive);
 
-  /** Tell every frame producer (SceneCanvas, Mix) the recorder state. */
-  function announceRecording(next: boolean): void {
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(
-        new CustomEvent('chromaticity:recording-change', { detail: { isRecording: next } }),
-      );
-    }
-  }
-
-  // Follow the recorder once a second (no-ops outside Tauri): a recording
-  // can start or stop without the REC button (a hotkey, OSC, a smoke run),
-  // and frame producers push 30 fps only while they know it is running.
-  $effect(() => {
-    let active = true;
-    const poll = (): void => {
-      void getRecorderStatus().then((status) => {
-        if (!active || !status || recordingBusy) return;
-        if (status.is_recording !== isRecording) {
-          isRecording = status.is_recording;
-          announceRecording(isRecording);
-        }
-      });
-    };
-    poll();
-    const timer = setInterval(poll, 1000);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  });
-
   async function handleRecordToggle(): Promise<void> {
-    if (recordingBusy) return;
-    recordingBusy = true;
-    try {
-      if (isRecording) {
-        const status = await stopRecording();
-        isRecording = status ? status.is_recording : false;
-      } else {
-        const status = await startRecording();
-        isRecording = status ? status.is_recording : false;
-      }
-      announceRecording(isRecording);
-    } finally {
-      recordingBusy = false;
-    }
+    await stageOutputStatusStore.toggleRecording();
   }
 
   /** Delivered frames per second (the stage output's while it is live,
@@ -529,48 +462,10 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   const isWelcomeRoute = $derived(routeStore.current === 'welcome');
   const canToggleStageDock = $derived(stageDockStore.isEligibleRoute(routeStore.current));
 
-  let goLiveArmed = $state(false);
-  let goLiveArmTimer: ReturnType<typeof setTimeout> | null = null;
-
-  function armGoLiveGuard(): void {
-    goLiveArmed = true;
-    if (goLiveArmTimer !== null) clearTimeout(goLiveArmTimer);
-    goLiveArmTimer = setTimeout(() => {
-      goLiveArmed = false;
-      goLiveArmTimer = null;
-    }, 3000);
-  }
-
-  function clearGoLiveGuard(): void {
-    goLiveArmed = false;
-    if (goLiveArmTimer !== null) {
-      clearTimeout(goLiveArmTimer);
-      goLiveArmTimer = null;
-    }
-  }
-
   async function handleGoLiveClick(): Promise<void> {
-    try {
-      if (!goLiveArmed) {
-        armGoLiveGuard();
-        return;
-      }
-      clearGoLiveGuard();
-      if (outputWindowOpen) {
-        const status = await closeOutputWindow();
-        outputWindowOpen = status.open;
-        outputFullscreen = false;
-      } else {
-        const status = await openOutputWindow({
-          fullscreen: false,
-          monitorIndex: monitorIndexForDisplaySetting(settingsStore.snapshot.graphics.display),
-        });
-        outputWindowOpen = status.open;
-        outputFullscreen = status.open && status.fullscreen;
-      }
-    } catch {
-      // Non-fatal in headless / browser preview mode.
-    }
+    await stageOutputStatusStore.handleGoLiveClick({
+      monitorIndex: monitorIndexForDisplaySetting(settingsStore.snapshot.graphics.display),
+    });
   }
 </script>
 

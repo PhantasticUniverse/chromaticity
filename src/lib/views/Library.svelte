@@ -26,6 +26,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import Icon from '../Icon.svelte';
   import type { SceneCard } from '../ipc/bindings';
   import NewSceneModal from '../NewSceneModal.svelte';
+  import { registerStateMachine } from '../state/diagnostics';
   import {
     clearCache,
     fetchBundledSceneCards,
@@ -47,20 +48,53 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import SceneFeedbackBar from '../widgets/SceneFeedbackBar.svelte';
   import SceneStill from '../widgets/SceneStill.svelte';
 
-  let cards = $state<SceneCard[]>([]);
-  let loading = $state(true);
-  let error = $state<string | null>(null);
+  type LibraryCatalogMachine =
+    | { readonly kind: 'loading'; readonly requestId: number; readonly refreshing: boolean }
+    | {
+        readonly kind: 'ready';
+        readonly requestId: number;
+        readonly cards: readonly SceneCard[];
+        readonly refreshing: boolean;
+      }
+    | {
+        readonly kind: 'error';
+        readonly requestId: number;
+        readonly message: string;
+        readonly refreshing: boolean;
+      };
 
+  type LibraryOpenState =
+    | { readonly kind: 'idle' }
+    | { readonly kind: 'opening'; readonly path: string; readonly target: 'perform' | 'author' };
+
+  let catalogRequestSeq = 0;
+  let catalog = $state<LibraryCatalogMachine>({ kind: 'loading', requestId: 0, refreshing: false });
+  let openState = $state<LibraryOpenState>({ kind: 'idle' });
+
+  const cards = $derived<readonly SceneCard[]>(catalog.kind === 'ready' ? catalog.cards : []);
+  const loading = $derived(catalog.kind === 'loading');
+  const error = $derived<string | null>(catalog.kind === 'error' ? catalog.message : null);
   // W22 PR3 header CTAs. `refreshing` drives the refresh-icon spin while
   // a re-scan is in flight; `newSceneOpen` toggles the frozen-frame
   // modal. The marketplace CTA is disabled in browser-mode where
   // `window.__TAURI_INTERNALS__` is absent — the same signal
   // `toIpcError` keys off in `types/ipc-error.ts`.
-  let refreshing = $state(false);
+  const refreshing = $derived(catalog.refreshing);
+  const loadingPath = $derived(openState.kind === 'opening' ? openState.path : null);
+  const isOpening = $derived(openState.kind === 'opening');
   let newSceneOpen = $state(false);
   const tauriAvailable =
     typeof window !== 'undefined' &&
     Object.prototype.hasOwnProperty.call(window, '__TAURI_INTERNALS__');
+
+  registerStateMachine('libraryCatalog', () => ({
+    state: catalog.kind,
+    requestId: catalog.requestId,
+    count: catalog.kind === 'ready' ? catalog.cards.length : 0,
+    refreshing: catalog.refreshing,
+    opening: openState.kind === 'opening' ? openState.target : null,
+    error: catalog.kind === 'error' ? catalog.message : null,
+  }));
 
   const CATEGORIES = [
     'BUILT-IN',
@@ -241,7 +275,14 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   // scenario "drop content in scenes-local, restart, see them on
   // first Library open" still works without coupling loadCards to a
   // sync wait on settings.
-  async function loadCards() {
+  async function loadCards(mode: 'initial' | 'refresh' = 'initial'): Promise<void> {
+    const requestId = ++catalogRequestSeq;
+    if (mode === 'refresh') {
+      catalog = { ...catalog, requestId, refreshing: true };
+    } else if (catalog.kind === 'loading') {
+      catalog = { kind: 'loading', requestId, refreshing: false };
+    }
+
     try {
       const customRoots = settingsStore.snapshot.storage.scene_folders;
       const sources: Array<Promise<SceneCard[]>> = [
@@ -251,6 +292,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       ];
 
       const settled = await Promise.allSettled(sources);
+      if (requestId !== catalogRequestSeq) return;
 
       const merged: SceneCard[] = [];
       const errors: string[] = [];
@@ -289,25 +331,37 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         merged.push(...BUNDLED_LIBRARY_CATALOG);
       }
 
-      cards = merged;
       // Only surface an error when EVERY source failed (merged
       // empty + at least one error) — partial results render as
       // the merged grid.
-      error = merged.length === 0 && errors.length > 0 ? errors.join('; ') : null;
+      if (merged.length === 0 && errors.length > 0) {
+        catalog = {
+          kind: 'error',
+          requestId,
+          message: errors.join('; '),
+          refreshing: false,
+        };
+      } else {
+        catalog = {
+          kind: 'ready',
+          requestId,
+          cards: merged,
+          refreshing: false,
+        };
+      }
     } catch (err) {
+      if (requestId !== catalogRequestSeq) return;
       const parsed = toIpcError(err, 'list_scene_packages');
-      error = parsed.kind === 'invoke_unavailable' ? null : parsed.message;
+      if (parsed.kind === 'invoke_unavailable') {
+        catalog = { kind: 'ready', requestId, cards: [], refreshing: false };
+      } else {
+        catalog = { kind: 'error', requestId, message: parsed.message, refreshing: false };
+      }
     }
   }
 
   $effect(() => {
-    void (async () => {
-      try {
-        await loadCards();
-      } finally {
-        loading = false;
-      }
-    })();
+    void untrack(() => loadCards('initial'));
   });
 
   // Wave 2.8 LIB.LOCAL: kick `settingsStore.load()` so the persisted
@@ -346,24 +400,13 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     if (key === lastCustomRootsKey) return;
     lastCustomRootsKey = key;
     clearCache();
-    void (async () => {
-      try {
-        await loadCards();
-      } finally {
-        loading = false;
-      }
-    })();
+    void untrack(() => loadCards('initial'));
   });
 
-  async function handleRefresh() {
+  async function handleRefresh(): Promise<void> {
     if (refreshing) return;
-    refreshing = true;
     clearCache();
-    try {
-      await loadCards();
-    } finally {
-      refreshing = false;
-    }
+    await loadCards('refresh');
   }
 
   function handleOpenNewScene() {
@@ -403,19 +446,25 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   // dimmed `aria-busy="true"` affordance — `loadedSceneStore.loading`
   // is global and would dim every tile, which the reviewer flagged as
   // confusing on a multi-tile grid.
-  let loadingPath = $state<string | null>(null);
-
-  async function handleSceneOpen(card: SceneCard): Promise<void> {
-    if (loadingPath !== null) return;
-    loadingPath = card.path;
+  async function openSceneCard(card: SceneCard, target: 'perform' | 'author'): Promise<void> {
+    if (openState.kind === 'opening') return;
+    if (target === 'author' && loadedSceneStore.snapshot?.id === card.id) {
+      routeStore.set('author');
+      return;
+    }
+    openState = { kind: 'opening', path: card.path, target };
     try {
       const payload = await loadedSceneStore.load(card.path);
       if (payload) {
-        routeStore.set('perform');
+        routeStore.set(target);
       }
     } finally {
-      loadingPath = null;
+      openState = { kind: 'idle' };
     }
+  }
+
+  async function handleSceneOpen(card: SceneCard): Promise<void> {
+    await openSceneCard(card, 'perform');
   }
 
   function handleSceneKeydown(event: KeyboardEvent, card: SceneCard): void {
@@ -470,20 +519,10 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   function handleOpenInAuthor(): void {
     // The Author view reads `loadedSceneStore.snapshot` for its
     // editor binding; clicking "Open in Author" without a loaded
-    // scene first kicks a `load_scene` IPC and only routes on
-    // success, mirroring the double-click handoff semantics.
+    // scene first kicks a `load_scene` IPC under the shared `openState`
+    // guard and only routes on success.
     if (!selectedCard) return;
-    const loadedId = loadedSceneStore.snapshot?.id;
-    if (loadedId === selectedCard.id) {
-      routeStore.set('author');
-      return;
-    }
-    void (async () => {
-      const payload = await loadedSceneStore.load(selectedCard.path);
-      if (payload) {
-        routeStore.set('author');
-      }
-    })();
+    void openSceneCard(selectedCard, 'author');
   }
 </script>
 
@@ -800,7 +839,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
             type="button"
             class="scene-detail__action scene-detail__action--primary"
             onclick={handleLoadSelected}
-            disabled={loadedSceneStore.loading}
+            disabled={loadedSceneStore.loading || isOpening}
             title="Load this scene into the runtime"
           >
             <Icon name="play" size={12} />
@@ -810,7 +849,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
             type="button"
             class="scene-detail__action"
             onclick={handleOpenInAuthor}
-            disabled={loadedSceneStore.loading}
+            disabled={loadedSceneStore.loading || isOpening}
             title="Open this scene in the Author view"
           >
             <Icon name="edit" size={12} />

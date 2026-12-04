@@ -211,8 +211,8 @@ describe('MIDI view', () => {
     // Panel not yet mounted.
     expect(queryByRole('button', { name: /Close learn panel/i })).toBeNull();
     await fireEvent.click(learnBtn);
-    // Same button now reads "Cancel Learn" with aria-pressed=true.
-    const cancel = getByRole('button', { name: /Cancel Learn/ });
+    // Same button now reads "Cancel Learn" with aria-pressed=true once midiLearnStore transitions.
+    const cancel = await waitFor(() => getByRole('button', { name: /Cancel Learn/ }));
     expect(cancel.getAttribute('aria-pressed')).toBe('true');
     // Learn panel header is now rendered.
     expect(container.querySelector('.midi__panel--learn')).not.toBeNull();
@@ -222,14 +222,20 @@ describe('MIDI view', () => {
     expect(getByRole('button', { name: 'Skip' })).toBeInTheDocument();
     // Round-trip: clicking Cancel Learn closes the panel.
     await fireEvent.click(cancel);
-    expect(container.querySelector('.midi__panel--learn')).toBeNull();
+    await waitFor(() => {
+      expect(container.querySelector('.midi__panel--learn')).toBeNull();
+    });
   });
 
   it('learn-mode panel highlights the auto-detected encoder mode pill', async () => {
     const { container, getByRole } = render(MIDI);
     await fireEvent.click(getByRole('button', { name: /Click to map/ }));
+    await waitFor(() => {
+      expect(container.querySelectorAll('.midi__pill--encoder').length).toBe(
+        RELATIVE_ENCODER_MODES.length,
+      );
+    });
     const pills = container.querySelectorAll('.midi__pill--encoder');
-    expect(pills.length).toBe(RELATIVE_ENCODER_MODES.length);
     const active = Array.from(pills).filter((p) => p.getAttribute('aria-pressed') === 'true');
     expect(active.length).toBe(1);
     // The fixture's detected mode (currently 2's-complement) is the active pill.
@@ -467,12 +473,16 @@ describe('MIDI view', () => {
     const { container, getByRole } = render(MIDI);
     expect(container.querySelector('.midi__toolbar-hint--learn')).toBeNull();
     await fireEvent.click(getByRole('button', { name: /Click to map/ }));
-    const learnHint = container.querySelector('.midi__toolbar-hint--learn');
-    expect(learnHint).not.toBeNull();
-    expect(learnHint?.textContent).toContain('Waiting for input');
+    await waitFor(() => {
+      const learnHint = container.querySelector('.midi__toolbar-hint--learn');
+      expect(learnHint).not.toBeNull();
+      expect(learnHint?.textContent).toContain('Waiting for input');
+    });
     // Cancel learn → hint reverts to the per-tab copy (Global by default).
     await fireEvent.click(getByRole('button', { name: /Cancel Learn/ }));
-    expect(container.querySelector('.midi__toolbar-hint--learn')).toBeNull();
+    await waitFor(() => {
+      expect(container.querySelector('.midi__toolbar-hint--learn')).toBeNull();
+    });
     expect(container.querySelector('.midi__toolbar-hint')?.textContent?.trim()).toBe(
       MIDI_TAB_HINTS.global,
     );
@@ -652,18 +662,24 @@ describe('MIDI view', () => {
   it('learn-mode panel renders the value cell with hex + decimal from the fixture', async () => {
     const { container, getByRole } = render(MIDI);
     await fireEvent.click(getByRole('button', { name: /Click to map/ }));
-    const valueText = container.querySelector('.midi__panel--learn .midi__learn-grid')?.textContent;
-    expect(valueText).toContain(MIDI_LEARN_FIXTURE.valueHex);
-    expect(valueText).toContain(String(MIDI_LEARN_FIXTURE.valueDec));
+    await waitFor(() => {
+      const valueText = container.querySelector(
+        '.midi__panel--learn .midi__learn-grid',
+      )?.textContent;
+      expect(valueText).toContain(MIDI_LEARN_FIXTURE.valueHex);
+      expect(valueText).toContain(String(MIDI_LEARN_FIXTURE.valueDec));
+    });
   });
 
   it('learn-mode panel renders the last-input cell with device, channel, and message from fixture', async () => {
     const { container, getByRole } = render(MIDI);
     await fireEvent.click(getByRole('button', { name: /Click to map/ }));
-    const grid = container.querySelector('.midi__panel--learn .midi__learn-grid');
-    expect(grid?.textContent).toContain(MIDI_LEARN_FIXTURE.lastInputDevice);
-    expect(grid?.textContent).toContain(MIDI_LEARN_FIXTURE.lastInputMessage);
-    expect(grid?.textContent).toContain(`CH ${MIDI_LEARN_FIXTURE.lastInputChannel}`);
+    await waitFor(() => {
+      const grid = container.querySelector('.midi__panel--learn .midi__learn-grid');
+      expect(grid?.textContent).toContain(MIDI_LEARN_FIXTURE.lastInputDevice);
+      expect(grid?.textContent).toContain(MIDI_LEARN_FIXTURE.lastInputMessage);
+      expect(grid?.textContent).toContain(`CH ${MIDI_LEARN_FIXTURE.lastInputChannel}`);
+    });
   });
 
   it('learn-mode history strip renders one row per history fixture entry under reduced motion', async () => {
@@ -671,21 +687,25 @@ describe('MIDI view', () => {
     await fireEvent.click(getByRole('button', { name: /Click to map/ }));
     // Reduced-motion default short-circuits the live ring buffer to the
     // static fixture (5 entries).
-    const histRows = container.querySelectorAll('.midi__history .midi__history-row');
-    expect(histRows.length).toBe(MIDI_HISTORY_FIXTURE.length);
-    expect(histRows.length).toBe(5);
-    // First row is the head row (most recent in the live model, even for
-    // the static seed since the fixture is ordered newest-first).
-    expect(histRows[0]?.classList.contains('midi__history-row--head')).toBe(true);
+    await waitFor(() => {
+      const histRows = container.querySelectorAll('.midi__history .midi__history-row');
+      expect(histRows.length).toBe(MIDI_HISTORY_FIXTURE.length);
+      expect(histRows.length).toBe(5);
+      // First row is the head row (most recent in the live model, even for
+      // the static seed since the fixture is ordered newest-first).
+      expect(histRows[0]?.classList.contains('midi__history-row--head')).toBe(true);
+    });
   });
 
   it('learn-mode encoder pills include all 5 canonical relative-encoder modes in canonical order', async () => {
     const { container, getByRole } = render(MIDI);
     await fireEvent.click(getByRole('button', { name: /Click to map/ }));
-    const pills = container.querySelectorAll('.midi__pill--encoder');
-    expect(pills.length).toBe(5);
-    const labels = Array.from(pills).map((p) => p.textContent?.replace(/\s*✓\s*$/, '').trim());
-    expect(labels).toEqual([...RELATIVE_ENCODER_MODES]);
+    await waitFor(() => {
+      const pills = container.querySelectorAll('.midi__pill--encoder');
+      expect(pills.length).toBe(5);
+      const labels = Array.from(pills).map((p) => p.textContent?.replace(/\s*✓\s*$/, '').trim());
+      expect(labels).toEqual([...RELATIVE_ENCODER_MODES]);
+    });
   });
 
   it('MPE banner does NOT render on non-devices tabs even though Seaboard is mpeWarned', async () => {
@@ -875,9 +895,11 @@ describe('MIDI view', () => {
       // Allow either 'idle' (start failed instantly) or 'listening'.
       expect(['idle', 'listening']).toContain(state);
     });
-    // Cancel — closes the panel.
+    // Cancel — closes the panel once midiLearnStore returns to idle.
     await fireEvent.click(getByRole('button', { name: /Cancel Learn/ }));
-    expect(container.querySelector('.midi__panel--learn')).toBeNull();
+    await waitFor(() => {
+      expect(container.querySelector('.midi__panel--learn')).toBeNull();
+    });
   });
 
   it('stops an active learn session when the MIDI view unmounts', async () => {
@@ -993,5 +1015,28 @@ describe('MIDI view', () => {
     await fireEvent.click(clearBtn);
     expect(midiBindingsStore.bindings).toHaveLength(0);
     expect(container.querySelectorAll('.midi__active-row').length).toBe(0);
+  });
+
+  it('derives learn UI from midiLearnStore.machine and stays idle when start_midi_learn fails', async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'list_midi_devices') return Promise.resolve([...LIVE_DEVICES_FIXTURE]);
+      if (cmd === 'start_midi_learn') return Promise.reject(new Error('port busy'));
+      return Promise.resolve(null);
+    });
+
+    const { container, getByRole } = render(MIDI);
+    await waitFor(() => {
+      expect(midiStore.devices.length).toBe(LIVE_DEVICES_FIXTURE.length);
+    });
+
+    await fireEvent.click(getByRole('button', { name: /Click to map/ }));
+    await waitFor(() => {
+      expect(midiLearnStore.machine.kind).toBe('idle');
+      expect(midiLearnStore.error).toContain('port busy');
+    });
+    expect(container.querySelector('.midi__panel--learn')).toBeNull();
+    expect(getByRole('button', { name: /Click to map/ }).getAttribute('aria-pressed')).toBe(
+      'false',
+    );
   });
 });

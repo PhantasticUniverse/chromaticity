@@ -15,8 +15,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     type GpuCostTelemetryDto,
     type MixProgramLayerDto,
   } from '../ipc/mix';
-  import { clearProgramFrame, getOutputWindowStatus, pushProgramFrame } from '../ipc/output';
-  import { getRecorderStatus, pushRecorderJpegFrame, saveReplayBuffer } from '../ipc/recorder';
+  import { clearProgramFrame, pushProgramFrame } from '../ipc/output';
+  import { pushRecorderJpegFrame, saveReplayBuffer } from '../ipc/recorder';
   import {
     getStreamStatus,
     listStreamAudioDevices,
@@ -122,18 +122,23 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   let confirmDeleteLayerId = $state<string | null>(null);
   let confirmDeleteTimer: ReturnType<typeof setTimeout> | null = null;
 
+  function clearConfirmDeleteTimer(): void {
+    if (confirmDeleteTimer !== null) {
+      clearTimeout(confirmDeleteTimer);
+      confirmDeleteTimer = null;
+    }
+  }
+
   function handleRemoveLayerClick(layerId: string): void {
     if (confirmDeleteLayerId === layerId) {
-      if (confirmDeleteTimer !== null) {
-        clearTimeout(confirmDeleteTimer);
-        confirmDeleteTimer = null;
-      }
+      clearConfirmDeleteTimer();
       confirmDeleteLayerId = null;
+      delete bridgePushStates[layerId];
       videoMixerStore.removeLayer(layerId);
       return;
     }
     confirmDeleteLayerId = layerId;
-    if (confirmDeleteTimer !== null) clearTimeout(confirmDeleteTimer);
+    clearConfirmDeleteTimer();
     confirmDeleteTimer = setTimeout(() => {
       confirmDeleteLayerId = null;
       confirmDeleteTimer = null;
@@ -191,11 +196,16 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     youtubeResolve.kind === 'fallback' ? youtubeResolve.error : null,
   );
 
+  type FramePushPipelineState =
+    | { readonly kind: 'idle' }
+    | { readonly kind: 'encoding' | 'uploading'; readonly token: number };
+
   let disposed = false;
   let replayFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
   let streamRafId: number | null = null;
   let lastStreamFrameAt = 0;
-  let framePushInFlight = false;
+  let nextPushToken = 0;
+  let streamPushState: FramePushPipelineState = { kind: 'idle' };
   let offscreenStreamCanvas: HTMLCanvasElement | null = null;
   let programMirrorChannel: BroadcastChannel | null = null;
   let programMirrorRafId: number | null = null;
@@ -241,29 +251,11 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }
 
   const localRecordingActive = $derived(stageOutputStatusStore.isRecording);
-  let recorderPushInFlight = false;
+  let recorderPushState: FramePushPipelineState = { kind: 'idle' };
   let lastReplayRingPushAt = 0;
 
   $effect(() => {
-    let active = true;
-    void getRecorderStatus().then((status) => {
-      if (active && status) {
-        stageOutputStatusStore.setRecording(status.is_recording);
-      }
-    });
-    const onRecordingChange = (event: Event): void => {
-      const custom = event as CustomEvent<{ isRecording?: boolean }>;
-      stageOutputStatusStore.setRecording(Boolean(custom.detail?.isRecording));
-    };
-    if (typeof window !== 'undefined') {
-      window.addEventListener('chromaticity:recording-change', onRecordingChange);
-    }
-    return () => {
-      active = false;
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('chromaticity:recording-change', onRecordingChange);
-      }
-    };
+    return stageOutputStatusStore.acquirePolling();
   });
 
   function postProgramMirrorFrame(canvas: HTMLCanvasElement): void {
@@ -290,34 +282,61 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     const shouldPushProgram = nativeOutputLive && !mixProgramStore.isActive;
     if (
       (shouldPushRecorder || shouldPushProgram) &&
-      !recorderPushInFlight &&
+      recorderPushState.kind === 'idle' &&
       typeof canvas.toBlob === 'function'
     ) {
       if (shouldPushRecorder) lastReplayRingPushAt = now;
-      recorderPushInFlight = true;
+      const token = ++nextPushToken;
+      recorderPushState = { kind: 'encoding', token };
       // One JPEG serves the recorder / replay ring and the native output.
-      canvas.toBlob(
-        (blob) => {
-          if (!blob || disposed) {
-            recorderPushInFlight = false;
-            return;
-          }
-          void blob
-            .arrayBuffer()
-            .then((buf) => {
-              const bytes = new Uint8Array(buf);
-              return Promise.all([
-                shouldPushRecorder ? pushRecorderJpegFrame(bytes) : null,
-                shouldPushProgram ? pushProgramFrame(bytes) : null,
-              ]);
-            })
-            .finally(() => {
-              recorderPushInFlight = false;
-            });
-        },
-        'image/jpeg',
-        0.82,
-      );
+      try {
+        canvas.toBlob(
+          (blob) => {
+            if (
+              !blob ||
+              disposed ||
+              recorderPushState.kind !== 'encoding' ||
+              recorderPushState.token !== token
+            ) {
+              if (recorderPushState.kind !== 'idle' && recorderPushState.token === token) {
+                recorderPushState = { kind: 'idle' };
+              }
+              return;
+            }
+            recorderPushState = { kind: 'uploading', token };
+            void blob
+              .arrayBuffer()
+              .then((buf) => {
+                if (
+                  disposed ||
+                  recorderPushState.kind !== 'uploading' ||
+                  recorderPushState.token !== token
+                ) {
+                  return null;
+                }
+                const bytes = new Uint8Array(buf);
+                return Promise.all([
+                  shouldPushRecorder ? pushRecorderJpegFrame(bytes) : null,
+                  shouldPushProgram ? pushProgramFrame(bytes) : null,
+                ]);
+              })
+              .catch(() => {
+                // Non-fatal: frame dropped cleanly; release pipeline below.
+              })
+              .finally(() => {
+                if (recorderPushState.kind !== 'idle' && recorderPushState.token === token) {
+                  recorderPushState = { kind: 'idle' };
+                }
+              });
+          },
+          'image/jpeg',
+          0.82,
+        );
+      } catch {
+        if (recorderPushState.token === token) {
+          recorderPushState = { kind: 'idle' };
+        }
+      }
     }
   }
 
@@ -327,7 +346,19 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   let programGpuCanvasEl = $state<HTMLCanvasElement | null>(null);
   let stagedLocalMediaPaths = $state<Record<string, string>>({});
   let bridgeScratchCanvas: HTMLCanvasElement | null = null;
-  const bridgePushInFlight: Record<string, boolean> = {};
+  const bridgePushStates: Record<string, FramePushPipelineState> = {};
+
+  function pruneBridgePushStates(activeLayers: readonly MixLayer[]): void {
+    const activeIds: Record<string, true> = {};
+    for (const layer of activeLayers) {
+      activeIds[layer.id] = true;
+    }
+    for (const id of Object.keys(bridgePushStates)) {
+      if (!activeIds[id]) {
+        delete bridgePushStates[id];
+      }
+    }
+  }
 
   function serializeMixProgramLayers(sourceLayers: readonly MixLayer[]): MixProgramLayerDto[] {
     const out: MixProgramLayerDto[] = [];
@@ -414,7 +445,10 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     width: number,
     height: number,
   ): void {
-    if (disposed || bridgePushInFlight[layer.id] || typeof document === 'undefined') return;
+    const existing = bridgePushStates[layer.id];
+    if (disposed || (existing && existing.kind !== 'idle') || typeof document === 'undefined') {
+      return;
+    }
     if (bridgeScratchCanvas === null) {
       bridgeScratchCanvas = document.createElement('canvas');
     }
@@ -472,33 +506,65 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       const imageData = sctx.getImageData(0, 0, srcW, srcH);
       const payload = packRgbaBridgeFrame(srcW, srcH, imageData.data);
       const layerId = layer.id;
-      bridgePushInFlight[layerId] = true;
-      void pushMixLayerFrame(layerId, payload).finally(() => {
-        delete bridgePushInFlight[layerId];
-      });
+      const token = ++nextPushToken;
+      bridgePushStates[layerId] = { kind: 'uploading', token };
+      void pushMixLayerFrame(layerId, payload)
+        .catch(() => {
+          // Non-fatal: release bridge slot cleanly.
+        })
+        .finally(() => {
+          const cur = bridgePushStates[layerId];
+          if (cur && cur.kind !== 'idle' && cur.token === token) {
+            delete bridgePushStates[layerId];
+          }
+        });
       return;
     }
 
     if (rawMediaEl === null || typeof scratch.toBlob !== 'function') return;
-    sctx.drawImage(rawMediaEl, 0, 0, srcW, srcH);
     const layerId = layer.id;
-    bridgePushInFlight[layerId] = true;
-    scratch.toBlob(
-      (blob) => {
-        if (!blob || disposed) {
-          delete bridgePushInFlight[layerId];
-          return;
-        }
-        void blob
-          .arrayBuffer()
-          .then((buf) => pushMixLayerFrame(layerId, new Uint8Array(buf)))
-          .finally(() => {
-            delete bridgePushInFlight[layerId];
-          });
-      },
-      'image/jpeg',
-      0.82,
-    );
+    const token = ++nextPushToken;
+    bridgePushStates[layerId] = { kind: 'encoding', token };
+    try {
+      sctx.drawImage(rawMediaEl, 0, 0, srcW, srcH);
+      scratch.toBlob(
+        (blob) => {
+          const cur = bridgePushStates[layerId];
+          if (!blob || disposed || !cur || cur.kind !== 'encoding' || cur.token !== token) {
+            if (cur && cur.kind !== 'idle' && cur.token === token) {
+              delete bridgePushStates[layerId];
+            }
+            return;
+          }
+          bridgePushStates[layerId] = { kind: 'uploading', token };
+          void blob
+            .arrayBuffer()
+            .then((buf) => {
+              const latest = bridgePushStates[layerId];
+              if (disposed || !latest || latest.kind !== 'uploading' || latest.token !== token) {
+                return;
+              }
+              return pushMixLayerFrame(layerId, new Uint8Array(buf));
+            })
+            .catch(() => {
+              // Non-fatal: release bridge slot cleanly.
+            })
+            .finally(() => {
+              const latest = bridgePushStates[layerId];
+              if (latest && latest.kind !== 'idle' && latest.token === token) {
+                delete bridgePushStates[layerId];
+              }
+            });
+        },
+        'image/jpeg',
+        0.82,
+      );
+    } catch {
+      const cur = bridgePushStates[layerId];
+      if (cur && cur.token === token) {
+        delete bridgePushStates[layerId];
+      }
+    }
   }
 
   $effect(() => {
@@ -509,6 +575,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       studioMonitor: isStudioMode,
     };
     const sourceLayers = videoMixerStore.blendedProgramLayers;
+    pruneBridgePushStates(sourceLayers);
     const dtos = serializeMixProgramLayers(sourceLayers);
     mixProgramStore.sync(consumers, dtos);
   });
@@ -571,27 +638,6 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         cancelAnimationFrame(rafId);
       }
       mixProgramStore.clearMonitorFrameReady();
-    };
-  });
-
-  $effect(() => {
-    let active = true;
-    const poll = (): void => {
-      void getOutputWindowStatus()
-        .then((status) => {
-          if (active) {
-            stageOutputStatusStore.setNativeOutputLive(status.open && status.native === true);
-          }
-        })
-        .catch(() => {
-          if (active) stageOutputStatusStore.setNativeOutputLive(false);
-        });
-    };
-    poll();
-    const timer = setInterval(poll, 1000);
-    return () => {
-      active = false;
-      clearInterval(timer);
     };
   });
 
@@ -872,7 +918,9 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       cancelAnimationFrame(streamRafId);
     }
     streamRafId = null;
-    framePushInFlight = false;
+    // Invalidate any in-flight stream frame token so late `toBlob` callbacks
+    // drop their payload instead of interleaving frames into a new session.
+    streamPushState = { kind: 'idle' };
   }
 
   function compositeStageToCanvas(width: number, height: number): HTMLCanvasElement | null {
@@ -948,7 +996,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       }
       const activeSession = liveState.sessionSeq;
       const frameIntervalMs = 1000 / Math.max(1, liveState.status.fps || DEFAULT_BROADCAST_FPS);
-      if (!framePushInFlight && now - lastStreamFrameAt >= frameIntervalMs) {
+      if (streamPushState.kind === 'idle' && now - lastStreamFrameAt >= frameIntervalMs) {
         lastStreamFrameAt = now;
         const width = liveState.status.width || DEFAULT_BROADCAST_WIDTH;
         const height = liveState.status.height || DEFAULT_BROADCAST_HEIGHT;
@@ -956,7 +1004,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         // Milestone 4c-3: when the shell GPU program thread is active, it feeds
         // `twitch_stream` directly at 30 fps even while the window is minimised.
         if (!mixProgramStore.isActive && canvas !== null && typeof canvas.toBlob === 'function') {
-          framePushInFlight = true;
+          const token = ++nextPushToken;
+          streamPushState = { kind: 'encoding', token };
           try {
             canvas.toBlob(
               (blob) => {
@@ -964,22 +1013,36 @@ SPDX-FileCopyrightText: 2026 Chromaticity
                   disposed ||
                   liveBroadcastStore.sessionSeq !== activeSession ||
                   !liveBroadcastStore.isLive ||
-                  blob === null
+                  blob === null ||
+                  streamPushState.kind !== 'encoding' ||
+                  streamPushState.token !== token
                 ) {
-                  framePushInFlight = false;
+                  if (streamPushState.kind !== 'idle' && streamPushState.token === token) {
+                    streamPushState = { kind: 'idle' };
+                  }
                   return;
                 }
+                streamPushState = { kind: 'uploading', token };
                 void blob
                   .arrayBuffer()
                   .then((buf) => {
-                    if (disposed || liveBroadcastStore.sessionSeq !== activeSession) return null;
+                    if (
+                      disposed ||
+                      liveBroadcastStore.sessionSeq !== activeSession ||
+                      streamPushState.kind !== 'uploading' ||
+                      streamPushState.token !== token
+                    ) {
+                      return null;
+                    }
                     return pushStreamFrame(new Uint8Array(buf));
                   })
                   .then((pushedCount) => {
                     if (
                       disposed ||
                       liveBroadcastStore.sessionSeq !== activeSession ||
-                      !liveBroadcastStore.isLive
+                      !liveBroadcastStore.isLive ||
+                      streamPushState.kind !== 'uploading' ||
+                      streamPushState.token !== token
                     ) {
                       return;
                     }
@@ -995,15 +1058,22 @@ SPDX-FileCopyrightText: 2026 Chromaticity
                     liveBroadcastStore.recordFramePushed(activeSession, pushedCount);
                     return;
                   })
+                  .catch(() => {
+                    // Non-fatal: release frame-push slot cleanly below.
+                  })
                   .finally(() => {
-                    framePushInFlight = false;
+                    if (streamPushState.kind !== 'idle' && streamPushState.token === token) {
+                      streamPushState = { kind: 'idle' };
+                    }
                   });
               },
               'image/jpeg',
               0.8,
             );
           } catch {
-            framePushInFlight = false;
+            if (streamPushState.token === token) {
+              streamPushState = { kind: 'idle' };
+            }
           }
         }
       }
@@ -1131,6 +1201,12 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     }
     twitchStreamKey = '';
     liveMediaStore.disposeAll();
+    clearConfirmDeleteTimer();
+    cancelStudioFade();
+    recorderPushState = { kind: 'idle' };
+    for (const id of Object.keys(bridgePushStates)) {
+      delete bridgePushStates[id];
+    }
     if (replayFeedbackTimer !== null) {
       clearTimeout(replayFeedbackTimer);
       replayFeedbackTimer = null;
@@ -1587,12 +1663,16 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 
   let fadeTransitionRafId: number | null = null;
 
-  function triggerStudioFade(durationMs = 600): void {
-    if (!isStudioMode) return;
+  function cancelStudioFade(): void {
     if (fadeTransitionRafId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(fadeTransitionRafId);
-      fadeTransitionRafId = null;
     }
+    fadeTransitionRafId = null;
+  }
+
+  function triggerStudioFade(durationMs = 600): void {
+    if (!isStudioMode) return;
+    cancelStudioFade();
     if (typeof requestAnimationFrame !== 'function') {
       videoMixerStore.cutToProgram();
       return;
@@ -1642,6 +1722,12 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 
   async function handleSaveReplay(): Promise<void> {
     if (stageOutputStatusStore.replay === 'saving') return;
+    clearConfirmDeleteTimer();
+    cancelStudioFade();
+    recorderPushState = { kind: 'idle' };
+    for (const id of Object.keys(bridgePushStates)) {
+      delete bridgePushStates[id];
+    }
     if (replayFeedbackTimer !== null) {
       clearTimeout(replayFeedbackTimer);
       replayFeedbackTimer = null;
@@ -1914,7 +2000,10 @@ SPDX-FileCopyrightText: 2026 Chromaticity
               aria-label="Studio transition T-bar"
               data-testid="mix-tbar"
               value={String(videoMixerStore.transitionProgress)}
-              oninput={(e) => videoMixerStore.setTransitionProgress(parseNumericInput(e))}
+              oninput={(e) => {
+                cancelStudioFade();
+                videoMixerStore.setTransitionProgress(parseNumericInput(e));
+              }}
             />
           {/if}
 

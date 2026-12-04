@@ -140,4 +140,42 @@ describe('presetStore', () => {
 
     expect(presetStore.activeId).toBeNull();
   });
+
+  it('registers preset in diagnostics and ignores stale refresh() responses', async () => {
+    let resolveStaleRefresh!: (id: number | null) => void;
+    let activePresetCalls = 0;
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'active_preset') {
+        activePresetCalls += 1;
+        if (activePresetCalls === 1) {
+          return new Promise<number | null>((resolve) => {
+            resolveStaleRefresh = resolve;
+          });
+        }
+        return Promise.resolve(7);
+      }
+      if (cmd === 'recall_preset') return Promise.resolve(undefined);
+      return Promise.reject(new Error(`unexpected ${cmd}`));
+    });
+
+    const { presetStore } = await import('./preset.svelte');
+    const { inspectAllStateMachines } = await import('../state/diagnostics');
+    presetStore.reset();
+
+    const staleRefresh = presetStore.refresh();
+    await vi.waitFor(() => expect(activePresetCalls).toBe(1));
+
+    await presetStore.recall(7);
+    expect(presetStore.activeId).toBe(7);
+
+    // Stale refresh resolves with 1 — must be ignored!
+    resolveStaleRefresh(1);
+    await staleRefresh;
+
+    expect(presetStore.activeId).toBe(7);
+    expect(inspectAllStateMachines().preset).toEqual({
+      state: 'idle',
+      activeId: 7,
+    });
+  });
 });

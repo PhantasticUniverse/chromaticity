@@ -48,6 +48,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 import Library from './Library.svelte';
+import { inspectAllStateMachines } from '../state/diagnostics';
 import { clearCache } from '../stores/library';
 import { libraryFavoritesStore } from '../stores/libraryFavorites.svelte';
 import { libraryRecentStore } from '../stores/libraryRecent.svelte';
@@ -1354,5 +1355,44 @@ describe('Library view', () => {
     await fireEvent.click(favChip);
     expect(favChip).toHaveAttribute('aria-pressed', 'false');
     expect(container.querySelectorAll('.scene-tile').length).toBe(3);
+  });
+
+  it('registers libraryCatalog in diagnostics and ignores stale loadCards() scans', async () => {
+    let resolveFirstScan!: (cards: typeof BUNDLED_CARDS) => void;
+    let scanCall = 0;
+    dispatchInvoke({
+      default_scene_root: () => '/user-root',
+      list_bundled_scene_packages: () => {
+        scanCall += 1;
+        if (scanCall === 1) {
+          return new Promise<typeof BUNDLED_CARDS>((resolve) => {
+            resolveFirstScan = resolve;
+          });
+        }
+        return [BUNDLED_CARDS[0]!];
+      },
+      list_scene_packages: () => [],
+    });
+
+    const { getByRole, container } = render(Library);
+    await waitFor(() => expect(scanCall).toBe(1));
+
+    // Trigger a newer Refresh scan before the first scan completes.
+    await fireEvent.click(getByRole('button', { name: /Refresh Index/i }));
+    await waitFor(() => {
+      expect(container.querySelectorAll('.scene-tile').length).toBe(1);
+    });
+
+    // Now the stale initial scan resolves with 2 cards — must be discarded!
+    resolveFirstScan(BUNDLED_CARDS);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(container.querySelectorAll('.scene-tile').length).toBe(1);
+    expect(inspectAllStateMachines().libraryCatalog).toMatchObject({
+      state: 'ready',
+      count: 1,
+      refreshing: false,
+      opening: null,
+    });
   });
 });

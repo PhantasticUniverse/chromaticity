@@ -2,22 +2,60 @@
 // SPDX-FileCopyrightText: 2026 Chromaticity
 
 /**
- * Explicit state machine tracking the live stage output window, active local
- * recording, rolling replay save status, and adaptive-scaling IPC transitions.
+ * Single explicit state-machine source of truth for:
+ * - `StageOutputMachine`: live stage output window + GO LIVE arm-to-open /
+ *   arm-to-close confirmation timer (`closed | opening | open | closing`).
+ * - `RecorderMachine`: crash-safe fMP4 recorder lifecycle with monotonic
+ *   `reqSeq` (`idle | starting | recording | stopping`) so stale 1 s polls
+ *   never overwrite fresh operator toggles.
+ * - Rolling replay save status and adaptive-scaling IPC transitions.
  *
- * Replaces scattered view-local booleans in `Mix.svelte` and registers with
- * `src/lib/state/diagnostics.ts` so both developers and agents can inspect
- * broadcast/output readiness deterministically via `inspectAllStateMachines()`.
+ * Consumed by `TopBar.svelte`, `Mix.svelte`, and `SceneCanvas.svelte`
+ * (retiring the legacy `chromaticity:recording-change` `CustomEvent` and
+ * duplicate 1 s poll loops), and registered with `src/lib/state/diagnostics.ts`
+ * so both developers and agents can inspect output/recording readiness
+ * deterministically via `inspectAllStateMachines()`.
  */
 
+import { isTauri } from '@tauri-apps/api/core';
 import { untrack } from 'svelte';
 
+import {
+  closeOutputWindow,
+  getOutputWindowStatus,
+  openOutputWindow,
+  toggleOutputFullscreen,
+  type OutputWindowStatus,
+} from '../ipc/output';
+import { getRecorderStatus, startRecording, stopRecording } from '../ipc/recorder';
 import { registerStateMachine } from '../state/diagnostics';
+
+export const GO_LIVE_ARM_WINDOW_MS = 3000;
+export const STAGE_OUTPUT_POLL_INTERVAL_MS = 1000;
 
 export type NativeOutputState = 'unknown' | 'live' | 'closed';
 export type ReplaySaveState = 'idle' | 'saving' | 'saved' | 'preview';
 
+export type StageOutputMachine =
+  | { readonly kind: 'closed'; readonly armedToOpenUntilMs: number | null }
+  | { readonly kind: 'opening' }
+  | {
+      readonly kind: 'open';
+      readonly fullscreen: boolean;
+      readonly native: boolean;
+      readonly armedToCloseUntilMs: number | null;
+    }
+  | { readonly kind: 'closing' };
+
+export type RecorderMachine =
+  | { readonly kind: 'idle' }
+  | { readonly kind: 'starting'; readonly reqSeq: number }
+  | { readonly kind: 'recording'; readonly reqSeq: number }
+  | { readonly kind: 'stopping'; readonly reqSeq: number };
+
 export interface StageOutputSnapshot {
+  readonly stageOutput: StageOutputMachine;
+  readonly recorder: RecorderMachine;
   readonly nativeOutput: NativeOutputState;
   readonly recording: boolean;
   readonly replay: ReplaySaveState;
@@ -25,18 +63,62 @@ export interface StageOutputSnapshot {
 }
 
 class StageOutputStatusStore {
+  private stageOutputState = $state<StageOutputMachine>({
+    kind: 'closed',
+    armedToOpenUntilMs: null,
+  });
+  private recorderState = $state<RecorderMachine>({ kind: 'idle' });
   private nativeOutputState = $state<NativeOutputState>('unknown');
-  private recordingState = $state<boolean>(false);
   private replayState = $state<ReplaySaveState>('idle');
   private adaptivePendingState = $state<boolean>(false);
+
+  #outputReqSeq = 0;
+  #recorderReqSeq = 0;
+  #armTimer: ReturnType<typeof setTimeout> | null = null;
+  #pollTimer: ReturnType<typeof setInterval> | null = null;
+  #pollConsumers = 0;
 
   constructor() {
     registerStateMachine('stageOutputStatus', () => ({
       state: this.nativeOutputState,
-      recording: this.recordingState,
+      stageOutput: this.stageOutputState.kind,
+      fullscreen: this.isOutputFullscreen,
+      goLiveArmed: this.isGoLiveArmed,
+      recorder: this.recorderState.kind,
+      recording: this.isRecording,
       replay: this.replayState,
       adaptivePending: this.adaptivePendingState,
     }));
+  }
+
+  get stageOutput(): StageOutputMachine {
+    return this.stageOutputState;
+  }
+
+  get recorder(): RecorderMachine {
+    return this.recorderState;
+  }
+
+  get isOutputOpen(): boolean {
+    return this.stageOutputState.kind === 'open';
+  }
+
+  get isOutputFullscreen(): boolean {
+    return this.stageOutputState.kind === 'open' && this.stageOutputState.fullscreen;
+  }
+
+  get isOutputBusy(): boolean {
+    return this.stageOutputState.kind === 'opening' || this.stageOutputState.kind === 'closing';
+  }
+
+  get isGoLiveArmed(): boolean {
+    if (this.stageOutputState.kind === 'closed') {
+      return this.stageOutputState.armedToOpenUntilMs !== null;
+    }
+    if (this.stageOutputState.kind === 'open') {
+      return this.stageOutputState.armedToCloseUntilMs !== null;
+    }
+    return false;
   }
 
   get nativeOutput(): NativeOutputState {
@@ -48,7 +130,11 @@ class StageOutputStatusStore {
   }
 
   get isRecording(): boolean {
-    return this.recordingState;
+    return this.recorderState.kind === 'recording';
+  }
+
+  get isRecordingBusy(): boolean {
+    return this.recorderState.kind === 'starting' || this.recorderState.kind === 'stopping';
   }
 
   get replay(): ReplaySaveState {
@@ -61,11 +147,198 @@ class StageOutputStatusStore {
 
   get snapshot(): StageOutputSnapshot {
     return {
+      stageOutput: this.stageOutputState,
+      recorder: this.recorderState,
       nativeOutput: this.nativeOutputState,
-      recording: this.recordingState,
+      recording: this.isRecording,
       replay: this.replayState,
       adaptivePending: this.adaptivePendingState,
     };
+  }
+
+  /**
+   * Reference-counted 1 s polling loop shared across `TopBar`, `Mix`, and
+   * `SceneCanvas`. Returns a release callback suitable for Svelte `$effect`
+   * cleanup; stops the timer when the last consumer unmounts.
+   */
+  acquirePolling(): () => void {
+    return untrack(() => {
+      this.#pollConsumers += 1;
+      if (this.#pollConsumers === 1) {
+        const tick = (): void => {
+          void this.pollRecorderStatus();
+          void this.pollOutputStatus();
+        };
+        tick();
+        this.#pollTimer = setInterval(tick, STAGE_OUTPUT_POLL_INTERVAL_MS);
+      }
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        this.#pollConsumers = Math.max(0, this.#pollConsumers - 1);
+        if (this.#pollConsumers === 0 && this.#pollTimer !== null) {
+          clearInterval(this.#pollTimer);
+          this.#pollTimer = null;
+        }
+      };
+    });
+  }
+
+  /** Poll the backend stage output window status (no-op outside Tauri). */
+  async pollOutputStatus(): Promise<void> {
+    if (!isTauri()) return;
+    if (this.isOutputBusy) return;
+    const reqSeq = ++this.#outputReqSeq;
+    try {
+      const status = await getOutputWindowStatus();
+      if (reqSeq !== this.#outputReqSeq) return;
+      this.#applyOutputStatus(status, true);
+    } catch {
+      if (reqSeq !== this.#outputReqSeq) return;
+      this.setNativeOutputLive(false);
+    }
+  }
+
+  /**
+   * Two-step armed GO LIVE button handler:
+   * - First click arms (`closed` -> armed to open; `open` -> armed to close)
+   *   for `GO_LIVE_ARM_WINDOW_MS`.
+   * - Second click while armed transitions through `opening` / `closing` so
+   *   rapid double-clicks cannot trigger overlapping IPC calls.
+   */
+  async handleGoLiveClick(options?: { monitorIndex?: number | undefined }): Promise<void> {
+    const current = this.stageOutputState;
+    if (current.kind === 'opening' || current.kind === 'closing') {
+      return;
+    }
+
+    if (current.kind === 'closed') {
+      if (current.armedToOpenUntilMs === null) {
+        this.#armGoLive();
+        return;
+      }
+      this.disarmGoLive();
+      const reqSeq = ++this.#outputReqSeq;
+      untrack(() => {
+        this.stageOutputState = { kind: 'opening' };
+      });
+      try {
+        const status = await openOutputWindow({
+          fullscreen: false,
+          monitorIndex: options?.monitorIndex,
+        });
+        if (reqSeq !== this.#outputReqSeq) return;
+        this.#applyOutputStatus(status, false);
+      } catch {
+        if (reqSeq !== this.#outputReqSeq) return;
+        untrack(() => {
+          this.stageOutputState = { kind: 'closed', armedToOpenUntilMs: null };
+        });
+      }
+      return;
+    }
+
+    // current.kind === 'open'
+    if (current.armedToCloseUntilMs === null) {
+      this.#armGoLive();
+      return;
+    }
+    this.disarmGoLive();
+    const prevFullscreen = current.fullscreen;
+    const prevNative = current.native;
+    const reqSeq = ++this.#outputReqSeq;
+    untrack(() => {
+      this.stageOutputState = { kind: 'closing' };
+    });
+    try {
+      const status = await closeOutputWindow();
+      if (reqSeq !== this.#outputReqSeq) return;
+      this.#applyOutputStatus(status, false);
+    } catch {
+      if (reqSeq !== this.#outputReqSeq) return;
+      untrack(() => {
+        this.stageOutputState = {
+          kind: 'open',
+          fullscreen: prevFullscreen,
+          native: prevNative,
+          armedToCloseUntilMs: null,
+        };
+      });
+    }
+  }
+
+  /** Toggle fullscreen on an open stage output window. */
+  async toggleOutputFullscreen(): Promise<void> {
+    if (this.stageOutputState.kind !== 'open') return;
+    const reqSeq = ++this.#outputReqSeq;
+    try {
+      const status = await toggleOutputFullscreen();
+      if (reqSeq !== this.#outputReqSeq) return;
+      this.#applyOutputStatus(status, true);
+    } catch {
+      // Non-fatal in headless / browser preview mode.
+    }
+  }
+
+  /** Clear any active GO LIVE arm timer and disarm the button. */
+  disarmGoLive(): void {
+    this.#clearArmTimer();
+    untrack(() => {
+      if (
+        this.stageOutputState.kind === 'closed' &&
+        this.stageOutputState.armedToOpenUntilMs !== null
+      ) {
+        this.stageOutputState = { kind: 'closed', armedToOpenUntilMs: null };
+      } else if (
+        this.stageOutputState.kind === 'open' &&
+        this.stageOutputState.armedToCloseUntilMs !== null
+      ) {
+        this.stageOutputState = {
+          kind: 'open',
+          fullscreen: this.stageOutputState.fullscreen,
+          native: this.stageOutputState.native,
+          armedToCloseUntilMs: null,
+        };
+      }
+    });
+  }
+
+  /** Poll recorder status; stale responses are discarded via monotonic `reqSeq`. */
+  async pollRecorderStatus(): Promise<void> {
+    if (this.isRecordingBusy) return;
+    const reqSeq = ++this.#recorderReqSeq;
+    const status = await getRecorderStatus();
+    if (reqSeq !== this.#recorderReqSeq || !status) return;
+    untrack(() => {
+      this.recorderState = status.is_recording ? { kind: 'recording', reqSeq } : { kind: 'idle' };
+    });
+  }
+
+  /** Toggle local fMP4 recording with monotonic `reqSeq` and in-flight guard. */
+  async toggleRecording(): Promise<void> {
+    if (this.isRecordingBusy) return;
+    const reqSeq = ++this.#recorderReqSeq;
+    const wasRecording = this.recorderState.kind === 'recording';
+    untrack(() => {
+      this.recorderState = wasRecording
+        ? { kind: 'stopping', reqSeq }
+        : { kind: 'starting', reqSeq };
+    });
+    try {
+      const status = wasRecording ? await stopRecording() : await startRecording();
+      if (reqSeq !== this.#recorderReqSeq) return;
+      untrack(() => {
+        this.recorderState = status?.is_recording
+          ? { kind: 'recording', reqSeq }
+          : { kind: 'idle' };
+      });
+    } catch {
+      if (reqSeq !== this.#recorderReqSeq) return;
+      untrack(() => {
+        this.recorderState = wasRecording ? { kind: 'recording', reqSeq } : { kind: 'idle' };
+      });
+    }
   }
 
   setNativeOutputLive(live: boolean): void {
@@ -75,8 +348,9 @@ class StageOutputStatusStore {
   }
 
   setRecording(active: boolean): void {
+    const reqSeq = ++this.#recorderReqSeq;
     untrack(() => {
-      this.recordingState = active;
+      this.recorderState = active ? { kind: 'recording', reqSeq } : { kind: 'idle' };
     });
   }
 
@@ -93,11 +367,82 @@ class StageOutputStatusStore {
   }
 
   reset(): void {
+    this.#outputReqSeq += 1;
+    this.#recorderReqSeq += 1;
+    this.#clearArmTimer();
+    if (this.#pollTimer !== null) {
+      clearInterval(this.#pollTimer);
+      this.#pollTimer = null;
+    }
+    this.#pollConsumers = 0;
     untrack(() => {
+      this.stageOutputState = { kind: 'closed', armedToOpenUntilMs: null };
+      this.recorderState = { kind: 'idle' };
       this.nativeOutputState = 'unknown';
-      this.recordingState = false;
       this.replayState = 'idle';
       this.adaptivePendingState = false;
+    });
+  }
+
+  #armGoLive(): void {
+    this.#clearArmTimer();
+    const untilMs = Date.now() + GO_LIVE_ARM_WINDOW_MS;
+    untrack(() => {
+      if (this.stageOutputState.kind === 'closed') {
+        this.stageOutputState = { kind: 'closed', armedToOpenUntilMs: untilMs };
+      } else if (this.stageOutputState.kind === 'open') {
+        this.stageOutputState = {
+          kind: 'open',
+          fullscreen: this.stageOutputState.fullscreen,
+          native: this.stageOutputState.native,
+          armedToCloseUntilMs: untilMs,
+        };
+      }
+    });
+    this.#armTimer = setTimeout(() => {
+      this.#armTimer = null;
+      this.disarmGoLive();
+    }, GO_LIVE_ARM_WINDOW_MS);
+  }
+
+  #clearArmTimer(): void {
+    if (this.#armTimer !== null) {
+      clearTimeout(this.#armTimer);
+      this.#armTimer = null;
+    }
+  }
+
+  #applyOutputStatus(status: OutputWindowStatus, preserveArm: boolean): void {
+    const isNative = status.open && status.native === true;
+    untrack(() => {
+      if (status.open) {
+        const armedToCloseUntilMs =
+          preserveArm && this.stageOutputState.kind === 'open'
+            ? this.stageOutputState.armedToCloseUntilMs
+            : null;
+        if (armedToCloseUntilMs === null) {
+          this.#clearArmTimer();
+        }
+        this.stageOutputState = {
+          kind: 'open',
+          fullscreen: status.fullscreen,
+          native: isNative,
+          armedToCloseUntilMs,
+        };
+      } else {
+        const armedToOpenUntilMs =
+          preserveArm && this.stageOutputState.kind === 'closed'
+            ? this.stageOutputState.armedToOpenUntilMs
+            : null;
+        if (armedToOpenUntilMs === null) {
+          this.#clearArmTimer();
+        }
+        this.stageOutputState = {
+          kind: 'closed',
+          armedToOpenUntilMs,
+        };
+      }
+      this.nativeOutputState = isNative ? 'live' : 'closed';
     });
   }
 }

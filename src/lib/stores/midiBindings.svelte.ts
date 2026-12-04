@@ -7,8 +7,9 @@
  * Maps learned `MidiLearnEventPayload` signatures (device + channel + kind +
  * number) to concrete scene/meta control targets (`controlId`), persisted in
  * `localStorage`, and subscribes to the Rust `midi_performance_event` stream
- * (`start_midi_performance_listener`) so incoming MIDI CC/Note events drive
- * controls live during performance.
+ * (`start_midi_performance_listener`) via an explicit `MidiListenerMachine`
+ * with monotonic `sessionId` so concurrent `startListening()` calls never leak
+ * `#unlisten` handles or double-fire bindings.
  */
 
 import { dispatchAndRead } from './control';
@@ -17,6 +18,11 @@ import { registerStateMachine } from '../state';
 
 export const MIDI_BINDINGS_STORAGE_KEY = 'chromaticity.midi.bindings.v1';
 export const MIDI_PERFORMANCE_EVENT = 'midi_performance_event';
+
+export type MidiListenerMachine =
+  | { readonly kind: 'idle' }
+  | { readonly kind: 'starting'; readonly sessionId: number }
+  | { readonly kind: 'listening'; readonly sessionId: number; readonly activePorts: number };
 
 export interface MidiControlBinding {
   readonly id: string;
@@ -53,12 +59,32 @@ function loadPersistedBindings(): MidiControlBinding[] {
   }
 }
 
+function safeUnlisten(fn: (() => void) | null): void {
+  if (fn === null) return;
+  try {
+    fn();
+  } catch {
+    // Tauri's unlisten may throw during teardown; swallow cleanly.
+  }
+}
+
 class MidiBindingsStore {
   bindings = $state<readonly MidiControlBinding[]>(loadPersistedBindings());
-  listening = $state<boolean>(false);
-  activePorts = $state<number>(0);
+  listener = $state<MidiListenerMachine>({ kind: 'idle' });
 
+  #sessionId = 0;
   #unlisten: (() => void) | null = null;
+  #startPromise: Promise<number> | null = null;
+
+  /** Back-compat projection: `true` only when actively listening. */
+  get listening(): boolean {
+    return this.listener.kind === 'listening';
+  }
+
+  /** Back-compat projection: active port count when listening, else `0`. */
+  get activePorts(): number {
+    return this.listener.kind === 'listening' ? this.listener.activePorts : 0;
+  }
 
   /** Bind a learned MIDI event to `target`, replacing any prior binding on that target or event key. */
   bind(target: string, event: MidiLearnEventPayload): MidiControlBinding {
@@ -71,7 +97,7 @@ class MidiBindingsStore {
     };
     this.bindings = [...this.bindings.filter((b) => b.id !== id && b.target !== target), entry];
     this.#persist();
-    if (!this.listening) {
+    if (this.listener.kind === 'idle') {
       void this.startListening();
     }
     return entry;
@@ -108,36 +134,74 @@ class MidiBindingsStore {
   /**
    * Start persistent live MIDI performance listening across all connected
    * host MIDI input ports via `start_midi_performance_listener`.
+   *
+   * Coalesces concurrent calls while `'starting'` and guards async completion
+   * with a monotonic `sessionId` so `#unlisten` is never leaked or doubled.
    */
   async startListening(): Promise<number> {
-    if (this.listening) return this.activePorts;
-    try {
-      const [{ invoke }, { listen }] = await Promise.all([
-        import('@tauri-apps/api/core'),
-        import('@tauri-apps/api/event'),
-      ]);
-      const unlisten = await listen<MidiLearnEventPayload>(MIDI_PERFORMANCE_EVENT, (ev) => {
-        this.dispatchIncomingEvent(ev.payload);
-      });
-      const count = await invoke<number>('start_midi_performance_listener');
-      this.#unlisten = unlisten;
-      this.activePorts = count;
-      this.listening = true;
-      return count;
-    } catch {
-      // Outside Tauri (browser preview / Vitest): stay cleanly idle.
-      return 0;
+    if (this.listener.kind === 'listening') {
+      return this.listener.activePorts;
     }
+    if (this.listener.kind === 'starting' && this.#startPromise !== null) {
+      return this.#startPromise;
+    }
+
+    const sessionId = ++this.#sessionId;
+    this.listener = { kind: 'starting', sessionId };
+
+    const run = (async (): Promise<number> => {
+      let unlisten: (() => void) | null = null;
+      try {
+        const [{ invoke }, { listen }] = await Promise.all([
+          import('@tauri-apps/api/core'),
+          import('@tauri-apps/api/event'),
+        ]);
+        if (sessionId !== this.#sessionId) return 0;
+
+        unlisten = await listen<MidiLearnEventPayload>(MIDI_PERFORMANCE_EVENT, (ev) => {
+          if (sessionId !== this.#sessionId) return;
+          this.dispatchIncomingEvent(ev.payload);
+        });
+        if (sessionId !== this.#sessionId) {
+          safeUnlisten(unlisten);
+          return 0;
+        }
+
+        const count = await invoke<number>('start_midi_performance_listener');
+        if (sessionId !== this.#sessionId) {
+          safeUnlisten(unlisten);
+          return 0;
+        }
+
+        safeUnlisten(this.#unlisten);
+        this.#unlisten = unlisten;
+        this.listener = { kind: 'listening', sessionId, activePorts: count };
+        return count;
+      } catch {
+        safeUnlisten(unlisten);
+        if (sessionId === this.#sessionId) {
+          this.listener = { kind: 'idle' };
+        }
+        // Outside Tauri (browser preview / Vitest): stay cleanly idle.
+        return 0;
+      } finally {
+        if (sessionId === this.#sessionId) {
+          this.#startPromise = null;
+        }
+      }
+    })();
+
+    this.#startPromise = run;
+    return run;
   }
 
   /** Stop the persistent background MIDI performance listener. */
   async stopListening(): Promise<void> {
-    if (this.#unlisten !== null) {
-      this.#unlisten();
-      this.#unlisten = null;
-    }
-    this.listening = false;
-    this.activePorts = 0;
+    this.#sessionId += 1;
+    this.#startPromise = null;
+    safeUnlisten(this.#unlisten);
+    this.#unlisten = null;
+    this.listener = { kind: 'idle' };
     try {
       const { invoke } = await import('@tauri-apps/api/core');
       await invoke<void>('stop_midi_performance_listener');
@@ -147,12 +211,11 @@ class MidiBindingsStore {
   }
 
   reset(): void {
-    if (this.#unlisten !== null) {
-      this.#unlisten();
-      this.#unlisten = null;
-    }
-    this.listening = false;
-    this.activePorts = 0;
+    this.#sessionId += 1;
+    this.#startPromise = null;
+    safeUnlisten(this.#unlisten);
+    this.#unlisten = null;
+    this.listener = { kind: 'idle' };
     this.bindings = [];
     if (typeof localStorage !== 'undefined') {
       try {
@@ -177,6 +240,7 @@ export const midiBindingsStore = new MidiBindingsStore();
 
 registerStateMachine('midiBindings', () => ({
   count: midiBindingsStore.bindings.length,
+  state: midiBindingsStore.listener.kind,
   listening: midiBindingsStore.listening,
   activePorts: midiBindingsStore.activePorts,
 }));

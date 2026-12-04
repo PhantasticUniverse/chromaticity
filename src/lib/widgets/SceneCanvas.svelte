@@ -67,10 +67,11 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import { untrack } from 'svelte';
 
   import { RENDERERS, type SceneKind, type SceneRendererControls } from './scene-renderers';
-  import { getRecorderStatus, pushRecorderJpegFrame } from '../ipc/recorder';
+  import { pushRecorderJpegFrame } from '../ipc/recorder';
   import { fetchGpuFrame, fetchGpuRenderStatus, type GpuFrameConsumer } from '../ipc/render';
   import { audioSnapshotStore } from '../stores/audioSnapshot.svelte';
   import { loadedSceneStore } from '../stores/loadedScene.svelte';
+  import { stageOutputStatusStore } from '../stores/stageOutputStatus.svelte';
 
   type Props = {
     kind?: SceneKind;
@@ -358,7 +359,6 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     let gpuInFlight = false;
     let lastGpuFrame: ImageData | null = null;
     let gpuOffscreen: HTMLCanvasElement | null = null;
-    let recordingActive = false;
     let recPushInFlight = false;
     let lastRecPushAt = 0;
     let effectDisposed = false;
@@ -366,16 +366,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     const isMixMounted = (): boolean =>
       Boolean((globalThis as { __chromaticityMixMounted?: boolean }).__chromaticityMixMounted);
 
-    const onRecordingChange = (event: Event): void => {
-      const custom = event as CustomEvent<{ isRecording?: boolean }>;
-      recordingActive = Boolean(custom.detail?.isRecording);
-    };
-    if (isGpuLive && typeof window !== 'undefined') {
-      void getRecorderStatus().then((status) => {
-        if (status) recordingActive = status.is_recording;
-      });
-      window.addEventListener('chromaticity:recording-change', onRecordingChange);
-    }
+    const releaseStagePolling = isGpuLive ? stageOutputStatusStore.acquirePolling() : null;
 
     const pushFrameIfRecording = (sourceCanvas: HTMLCanvasElement): void => {
       if (
@@ -387,6 +378,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         return;
       }
       const now = performance.now();
+      const recordingActive = untrack(() => stageOutputStatusStore.isRecording);
       const minIntervalMs = recordingActive ? 33 : 100;
       if (now - lastRecPushAt < minIntervalMs) return;
       lastRecPushAt = now;
@@ -510,9 +502,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       effectDisposed = true;
       cancelAnimationFrame(raf);
       ro?.disconnect();
-      if (isGpuLive && typeof window !== 'undefined') {
-        window.removeEventListener('chromaticity:recording-change', onRecordingChange);
-      }
+      releaseStagePolling?.();
     };
   });
 </script>

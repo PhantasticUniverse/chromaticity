@@ -22,6 +22,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 import { SNAP_SLOT_COUNT, snapStore } from './snap.svelte';
+import { inspectAllStateMachines } from '../state/diagnostics';
 
 describe('snapStore', () => {
   beforeEach(() => {
@@ -150,5 +151,38 @@ describe('snapStore', () => {
     expect(snapStore.activeSlot).toBeNull();
     expect(snapStore.saved.every((s) => s === false)).toBe(true);
     expect(snapStore.error).toBeNull();
+  });
+
+  it('registers snap in diagnostics and ignores stale refresh() responses', async () => {
+    let resolveStaleActive!: (slot: number | null) => void;
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'active_snap_slot') {
+        return new Promise<number | null>((resolve) => {
+          resolveStaleActive = resolve;
+        });
+      }
+      if (cmd === 'snap_slot_saved') return Promise.resolve(false);
+      if (cmd === 'recall_snap') return Promise.resolve(undefined);
+      return Promise.reject(new Error(`unexpected ${cmd}`));
+    });
+
+    const staleRefresh = snapStore.refresh();
+    await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith('active_snap_slot'));
+
+    // Newer recall(5) completes while refresh() is still pending.
+    await snapStore.recall(5);
+    expect(snapStore.activeSlot).toBe(5);
+
+    // Late refresh resolves with engine slot 1 (SnapBar slot 2) — must be ignored!
+    resolveStaleActive(1);
+    await staleRefresh;
+
+    expect(snapStore.activeSlot).toBe(5);
+    expect(inspectAllStateMachines().snap).toEqual({
+      state: 'idle',
+      activeSlot: 5,
+      savedCount: 0,
+      error: null,
+    });
   });
 });

@@ -41,6 +41,7 @@ import { within } from '@testing-library/dom';
 import { cleanup, fireEvent, render } from '@testing-library/svelte';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // Wave 2.1 Lane A.4 — invoke mock for the preset-rail click +
@@ -642,9 +643,10 @@ describe('Perform view', () => {
    * have both settled.
    */
   async function flushMicrotasks(): Promise<void> {
-    for (let i = 0; i < 10; i += 1) {
+    for (let i = 0; i < 20; i += 1) {
       await Promise.resolve();
     }
+    await tick();
   }
 
   it('clicking Next dispatches advance_playlist with step +1', async () => {
