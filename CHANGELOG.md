@@ -129,6 +129,23 @@ development. Highlights since initial scaffolding:
   UI/UX/IA audit remediations (WCAG AA contrast lift, TopBar stability, Perform
   media-strip unclipping, 2-step Mix layer delete confirmation, unobstructed
   Library artwork, and 2-column OSC route table).
+- High-severity implicit state-machine hardening across Rust shell and Svelte 5
+  frontend: explicit `StreamLifecycle`/`StreamTransport`, single-mutex
+  `RecorderSession`, `NativeOutputState` with `Drop` & `Release`/`Acquire`,
+  generation-gated `ProgramThreadState` + `WebcamLayerState`, dead-worker
+  recovery in `ScriptHost`, unified `StageOutputMachine`/`RecorderMachine` in
+  `stageOutputStatusStore` (retiring `chromaticity:recording-change`),
+  coalesced `MidiListenerMachine`, unified `MIDI.svelte` Learn state,
+  token-tagged Mix frame-push pipelines + timer/auto-fade cleanup, and
+  sequenced/registered `libraryCatalog`, `snap`, and `preset` stores (35
+  registered frontend state machines).
+- Connection & Rig Setup Wizard (`setupWizardStore` + `SetupWizard.svelte`):
+  goal-driven 6-profile onboarding modal registered in `overlayStack` and
+  `diagnostics.ts`, with live empirical self-tests across Audio/DJ isolation,
+  Stage Output, Camera/Media, MIDI/Clock, OSC/DMX/Footswitch, and
+  Recording/Broadcast, honest planned-transport disclosures, entry points in
+  Welcome/Settings/Help, corrected `Welcome.svelte` Link copy, and 0-violation
+  WCAG 2.2 AA corpus coverage.
 - OSC sender allowlist and rate limits (ADR-013 §2–3): **Allowed senders** in
   the OSC view takes addresses or CIDR blocks and drops datagrams from anyone
   else; each OSC address is limited to 100 msg/s and the adapter to 1000 msg/s.

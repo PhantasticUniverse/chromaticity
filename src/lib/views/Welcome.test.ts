@@ -21,9 +21,11 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import Welcome from './Welcome.svelte';
 import { routeStore } from '../stores/route.svelte';
+import { setupWizardStore } from '../stores/setupWizard.svelte';
 
 describe('Welcome view', () => {
   afterEach(() => {
+    setupWizardStore.close();
     routeStore.set('perform');
     cleanup();
   });
@@ -74,11 +76,21 @@ describe('Welcome view', () => {
     expect(routeStore.current).toBe('import');
   });
 
-  it('renders the audio / MIDI / Ableton Link hint row', () => {
+  it('renders the audio / MIDI / clock sync hint row with honest Link planned copy', () => {
     const { getByText } = render(Welcome);
     expect(getByText(/Audio input required/)).toBeInTheDocument();
     expect(getByText(/MIDI optional/)).toBeInTheDocument();
-    expect(getByText(/Ableton Link supported/)).toBeInTheDocument();
+    expect(getByText(/MIDI Clock 0xF8 · Link planned/)).toBeInTheDocument();
+  });
+
+  it('Run Setup Wizard CTA opens setupWizardStore with entrySource=welcome', async () => {
+    const { getByRole } = render(Welcome);
+    const btn = getByRole('button', { name: 'Run Setup Wizard' });
+    await fireEvent.click(btn);
+    expect(setupWizardStore.machine.kind).toBe('selecting_profile');
+    if (setupWizardStore.machine.kind === 'selecting_profile') {
+      expect(setupWizardStore.machine.entrySource).toBe('welcome');
+    }
   });
 
   it('renders the decorative blob background marked aria-hidden', () => {

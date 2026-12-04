@@ -105,6 +105,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import { midiStore } from '../stores/midiStore.svelte';
   import { sceneFeedbackStore } from '../stores/sceneFeedback.svelte';
   import { settingsStore } from '../stores/settings.svelte';
+  import { setupWizardStore } from '../stores/setupWizard.svelte';
   import ThemeSwitcher from '../ThemeSwitcher.svelte';
   import { ControlGroup, Fader, Meter, OutputRoutingTile, TabSegment } from '../widgets';
   import SceneStill from '../widgets/SceneStill.svelte';
@@ -687,7 +688,16 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 <section class="settings">
   <div class="settings__main">
     <header class="settings__header">
-      <h1>Settings</h1>
+      <div class="settings__header-row">
+        <h1>Settings</h1>
+        <button
+          type="button"
+          class="settings__wizard-btn"
+          onclick={() => setupWizardStore.open('settings')}
+        >
+          Run Setup Wizard
+        </button>
+      </div>
       <p class="settings__intro">
         Operator preferences, devices, output, storage, tempo sync, hotkey reference, and
         diagnostics. Changes are saved automatically.
@@ -1995,10 +2005,36 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     margin-bottom: var(--space-2xl);
   }
 
+  .settings__header-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-md);
+    flex-wrap: wrap;
+    margin-bottom: var(--space-sm);
+  }
+
   .settings__header h1 {
-    margin: 0 0 var(--space-sm) 0;
+    margin: 0;
     font-size: var(--font-size-display-md);
     font-weight: 700;
+  }
+
+  .settings__wizard-btn {
+    padding: var(--space-xs) var(--space-md);
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--color-primary);
+    background: var(--color-primary);
+    color: var(--color-on-primary);
+    font-family: var(--font-family-sans);
+    font-size: var(--font-size-body-sm);
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .settings__wizard-btn:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 2px;
   }
 
   .settings__intro {

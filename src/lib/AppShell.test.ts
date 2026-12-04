@@ -21,8 +21,10 @@ import { cleanup, fireEvent, render } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import AppShell from './AppShell.svelte';
+import { overlayStack } from './state';
 import { capabilitiesStore, type CapabilitiesSnapshot } from './stores/capabilities.svelte';
 import { routeStore } from './stores/route.svelte';
+import { setupWizardStore } from './stores/setupWizard.svelte';
 
 function stubMatchMedia(): void {
   vi.stubGlobal('matchMedia', (query: string) => ({
@@ -45,6 +47,8 @@ describe('AppShell orchestration', () => {
   });
 
   afterEach(() => {
+    setupWizardStore.close();
+    overlayStack.reset();
     routeStore.set('perform');
     capabilitiesStore.setSnapshot(SEED_CAPABILITIES);
     cleanup();
@@ -174,5 +178,22 @@ describe('AppShell orchestration', () => {
     fireEvent.keyDown(window, { key: 'k', metaKey: true });
     expect(container.querySelector('.command-palette')).toBeNull();
     expect(document.querySelector('.command-palette')).toBeNull();
+  });
+
+  it('mounts SetupWizard, syncs overlayStack setup-wizard, and closes cleanly on Escape', async () => {
+    const { queryByRole, getByRole } = render(AppShell);
+    expect(queryByRole('dialog', { name: 'Connection & Rig Setup Wizard' })).toBeNull();
+
+    setupWizardStore.open('welcome');
+    await vi.waitFor(() => {
+      expect(getByRole('dialog', { name: 'Connection & Rig Setup Wizard' })).toBeInTheDocument();
+      expect(overlayStack.isOpen('setup-wizard')).toBe(true);
+    });
+
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    await vi.waitFor(() => {
+      expect(setupWizardStore.isOpen).toBe(false);
+      expect(overlayStack.isOpen('setup-wizard')).toBe(false);
+    });
   });
 });

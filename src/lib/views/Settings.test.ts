@@ -74,6 +74,7 @@ import type { AudioDevicePayload } from '../ipc/bindings/AudioDevicePayload';
 import { audioDevicesStore } from '../stores/audioDevices.svelte';
 import { audioSnapshotStore } from '../stores/audioSnapshot.svelte';
 import { DEFAULT_SETTINGS, settingsStore } from '../stores/settings.svelte';
+import { setupWizardStore } from '../stores/setupWizard.svelte';
 
 function getSection(container: HTMLElement, heading: string): HTMLElement {
   const headings = Array.from(
@@ -958,5 +959,16 @@ describe('Settings view', () => {
       rightChannel: 9,
     });
     expect(pairSelect.value).toBe('8-9');
+  });
+
+  it('Run Setup Wizard button opens setupWizardStore with entrySource=settings', async () => {
+    const { getByRole } = render(Settings);
+    const btn = getByRole('button', { name: 'Run Setup Wizard' });
+    await fireEvent.click(btn);
+    expect(setupWizardStore.machine.kind).toBe('selecting_profile');
+    if (setupWizardStore.machine.kind === 'selecting_profile') {
+      expect(setupWizardStore.machine.entrySource).toBe('settings');
+    }
+    setupWizardStore.close();
   });
 });

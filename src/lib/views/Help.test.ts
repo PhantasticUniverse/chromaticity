@@ -33,6 +33,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 
 import Help from './Help.svelte';
 import { HELP_PAGES, helpStore } from '../stores/helpStore.svelte';
+import { setupWizardStore } from '../stores/setupWizard.svelte';
 
 describe('Help view', () => {
   beforeEach(() => {
@@ -46,6 +47,7 @@ describe('Help view', () => {
   });
 
   afterEach(() => {
+    setupWizardStore.close();
     cleanup();
   });
 
@@ -102,6 +104,16 @@ describe('Help view', () => {
     for (const page of HELP_PAGES) {
       expect(page.htmlPath.startsWith('help/')).toBe(true);
       expect(page.htmlPath.endsWith('.html')).toBe(true);
+    }
+  });
+
+  it('Run Setup Wizard button opens setupWizardStore with entrySource=help', async () => {
+    const { getByRole } = render(Help);
+    const btn = getByRole('button', { name: 'Run Setup Wizard' });
+    await fireEvent.click(btn);
+    expect(setupWizardStore.machine.kind).toBe('selecting_profile');
+    if (setupWizardStore.machine.kind === 'selecting_profile') {
+      expect(setupWizardStore.machine.entrySource).toBe('help');
     }
   });
 });

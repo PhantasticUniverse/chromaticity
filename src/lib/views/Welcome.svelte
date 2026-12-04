@@ -37,6 +37,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import Icon from '../Icon.svelte';
   import { playlistStore } from '../stores/playlist.svelte';
   import { routeStore } from '../stores/route.svelte';
+  import { setupWizardStore } from '../stores/setupWizard.svelte';
 
   function launchQuickStart(): void {
     const firstCue = playlistStore.cuesFor(playlistStore.activePlaylistId)[0];
@@ -74,6 +75,16 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       A VJ engine built for live performance. Pick a starting point to get your stage running in
       under a minute.
     </p>
+
+    <div class="welcome__wizard-cta">
+      <button
+        type="button"
+        class="welcome-card__cta welcome-card__cta--primary welcome__wizard-btn"
+        onclick={() => setupWizardStore.open('welcome')}
+      >
+        Run Setup Wizard
+      </button>
+    </div>
 
     <div class="welcome__cards">
       <article class="welcome-card">
@@ -116,7 +127,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       </span>
       <span class="welcome__hint-sep" aria-hidden="true">·</span>
       <span class="welcome__hint-item">
-        <Icon name="link" size={12} /> Ableton Link supported
+        <Icon name="link" size={12} /> MIDI Clock 0xF8 · Link planned
       </span>
     </p>
   </div>
@@ -235,11 +246,23 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }
 
   .welcome__subtitle {
-    margin: 0 auto var(--space-3xl) auto;
+    margin: 0 auto var(--space-lg) auto;
     max-width: 520px;
     font-size: var(--font-size-body-md);
     line-height: 1.5;
     color: var(--color-text-2);
+  }
+
+  .welcome__wizard-cta {
+    display: flex;
+    justify-content: center;
+    margin-bottom: var(--space-2xl);
+  }
+
+  .welcome__wizard-btn {
+    width: auto;
+    min-width: 220px;
+    padding: var(--space-sm) var(--space-xl);
   }
 
   /* ---------------- Quick-start card grid --------------------------------- */

@@ -112,6 +112,9 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   // state, threaded the way `BUNDLE-PROVENANCE-v0.2-beta.md` line 32
   // describes ("WatermarkOverlay threaded into Perform live Preview
   // via ChromaCtx.licensed").
+  import { untrack } from 'svelte';
+
+  import SetupWizard from './components/SetupWizard.svelte';
   import ConsoleDrawer from './ConsoleDrawer.svelte';
   import { SETLIST_FIXTURE } from './data/setlist-fixtures';
   import { setControl } from './ipc';
@@ -129,6 +132,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import { midiBindingsStore } from './stores/midiBindings.svelte';
   import { playlistStore } from './stores/playlist.svelte';
   import { routeStore, type RouteName } from './stores/route.svelte';
+  import { setupWizardStore } from './stores/setupWizard.svelte';
   import { snapStore } from './stores/snap.svelte';
   import { stageDockStore } from './stores/stageDock.svelte';
   import TopBar from './TopBar.svelte';
@@ -454,7 +458,23 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   });
 
   $effect(() => {
+    const wizardOpen = setupWizardStore.isOpen;
+    untrack(() => {
+      if (wizardOpen) {
+        overlayStack.open('setup-wizard');
+      } else {
+        overlayStack.close('setup-wizard');
+      }
+    });
+  });
+
+  $effect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && overlayStack.top === 'setup-wizard') {
+        event.preventDefault();
+        setupWizardStore.close();
+        return;
+      }
       if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey) {
         if (event.key === 'k' || event.key === 'K') {
           event.preventDefault();
@@ -484,7 +504,13 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       }
       if (event.metaKey || event.ctrlKey || event.altKey) return;
       if (isEditableTarget(event.target)) return;
-      if (overlayStack.isOpen('command-palette') || overlayStack.isOpen('hotkeys')) return;
+      if (
+        overlayStack.isOpen('command-palette') ||
+        overlayStack.isOpen('hotkeys') ||
+        overlayStack.isOpen('setup-wizard')
+      ) {
+        return;
+      }
 
       if (event.key === 'b' || event.key === 'B') {
         if (!event.repeat) {
@@ -552,6 +578,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', releaseStrobeSafe);
       overlayStack.close('command-palette');
+      overlayStack.close('setup-wizard');
     };
   });
 </script>
@@ -745,6 +772,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   onClose={() => overlayStack.close('command-palette')}
   commands={commandPaletteActions}
 />
+
+<SetupWizard />
 
 <WatermarkOverlay visible={watermarkVisible} />
 

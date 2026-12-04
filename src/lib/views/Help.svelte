@@ -27,6 +27,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import { resolveResource } from '@tauri-apps/api/path';
 
   import { helpStore, HELP_PAGES } from '../stores/helpStore.svelte';
+  import { setupWizardStore } from '../stores/setupWizard.svelte';
 
   const RAW_DOCS = import.meta.glob<string>('../../../docs/user/docs/*.md', {
     query: '?raw',
@@ -172,6 +173,9 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 <section class="help">
   <aside class="help__sidebar" aria-label="Help pages">
     <h1 class="help__title">Help</h1>
+    <button type="button" class="help__wizard-btn" onclick={() => setupWizardStore.open('help')}>
+      Run Setup Wizard
+    </button>
     <ul class="help__pagelist">
       {#each HELP_PAGES as page (page.slug)}
         <li>
@@ -299,6 +303,22 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     font-family: var(--font-family-display);
     font-size: var(--font-size-display-sm);
     color: var(--color-text-0);
+  }
+  .help__wizard-btn {
+    width: 100%;
+    padding: var(--space-sm) var(--space-md);
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--color-primary);
+    background: var(--color-primary);
+    color: var(--color-on-primary);
+    font-family: var(--font-family-sans);
+    font-size: var(--font-size-body-sm);
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .help__wizard-btn:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 2px;
   }
   .help__pagelist {
     list-style: none;

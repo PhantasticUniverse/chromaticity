@@ -59,6 +59,7 @@ const { invokeMock, convertFileSrcMock, resolveResourceMock } = vi.hoisted(() =>
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: invokeMock,
   convertFileSrc: convertFileSrcMock,
+  isTauri: () => false,
 }));
 
 // Wave 1d-α PR 1 added the Help view, which imports `resolveResource`
@@ -69,7 +70,9 @@ vi.mock('@tauri-apps/api/path', () => ({
 }));
 
 /* eslint-disable import/order */
+import SetupWizard from '../../components/SetupWizard.svelte';
 import { CHROMA_FIXTURE_NATIVE } from '../../data/scene-fixtures';
+import { setupWizardStore } from '../../stores/setupWizard.svelte';
 import AudioUniforms from '../../views/AudioUniforms.svelte';
 import Author from '../../views/Author.svelte';
 import Help from '../../views/Help.svelte';
@@ -204,5 +207,26 @@ describe('EV-ACCESSIBILITY-AA WCAG 2.2 AA corpus', () => {
     const baselineNames = new Set(BASELINE.map((b: BaselineEntry) => b.view));
     const viewNames = new Set(VIEWS.map((v) => v.name));
     expect(baselineNames).toEqual(viewNames);
+  });
+
+  test('SetupWizard modal has 0 WCAG AA violations across profile selection and active step', async () => {
+    setupWizardStore.open('welcome');
+    try {
+      const { container } = render(SetupWizard);
+      const profileReport = await runAxeAudit(container, 'SetupWizard-profile');
+      expect(
+        profileReport.findings.length,
+        `SetupWizard profile selection findings: ${JSON.stringify(profileReport.findings)}`,
+      ).toBe(0);
+
+      setupWizardStore.startTesting();
+      const stepReport = await runAxeAudit(container, 'SetupWizard-step');
+      expect(
+        stepReport.findings.length,
+        `SetupWizard active step findings: ${JSON.stringify(stepReport.findings)}`,
+      ).toBe(0);
+    } finally {
+      setupWizardStore.close();
+    }
   });
 });

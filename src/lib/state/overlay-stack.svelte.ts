@@ -12,7 +12,8 @@ export type OverlayId =
   | 'command-palette'
   | 'console'
   | 'author-backup'
-  | 'author-compare';
+  | 'author-compare'
+  | 'setup-wizard';
 
 /**
  * Single explicit overlay stack replacing scattered `open` booleans across

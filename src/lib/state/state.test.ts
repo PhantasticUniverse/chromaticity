@@ -98,6 +98,12 @@ describe('OverlayStack', () => {
     overlayStack.toggle('command-palette');
     expect(overlayStack.top).toBeNull();
     expect(overlayStack.closeTop()).toBeNull();
+
+    overlayStack.open('setup-wizard');
+    expect(overlayStack.isOpen('setup-wizard')).toBe(true);
+    expect(overlayStack.top).toBe('setup-wizard');
+    expect(overlayStack.closeTop()).toBe('setup-wizard');
+    expect(overlayStack.isOpen('setup-wizard')).toBe(false);
   });
 });
 
