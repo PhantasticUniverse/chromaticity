@@ -173,9 +173,10 @@ pub enum ShellRuntime {
     /// Initial state prior to Tauri bootstrap (or in runtime-free tests).
     #[default]
     Unbootstrapped,
-    /// Active production runtime owning both background thread handles.
+    /// Active production runtime owning all background thread handles.
     Running {
         scheduler_thread: SchedulerThreadHandle,
+        broadcast_audio_thread: Option<crate::broadcast_audio::BroadcastAudioHandle>,
         audio: Option<AudioRuntimeHandle>,
     },
     /// Explicitly shut down or dropped.
@@ -187,10 +188,13 @@ impl core::fmt::Debug for ShellRuntime {
         match self {
             Self::Unbootstrapped => f.write_str("ShellRuntime::Unbootstrapped"),
             Self::Running {
-                scheduler_thread, ..
+                scheduler_thread,
+                broadcast_audio_thread,
+                ..
             } => f
                 .debug_struct("ShellRuntime::Running")
                 .field("scheduler_thread", scheduler_thread)
+                .field("broadcast_audio_thread", broadcast_audio_thread)
                 .field("audio", &"<AudioRuntimeHandle>")
                 .finish(),
             Self::Stopped => f.write_str("ShellRuntime::Stopped"),
@@ -232,7 +236,9 @@ impl ShellRuntime {
 
     fn stop_scheduler_first(&mut self) {
         if let Self::Running {
-            scheduler_thread, ..
+            scheduler_thread,
+            broadcast_audio_thread,
+            ..
         } = self
         {
             // Explicit ordered teardown in code:
@@ -240,6 +246,12 @@ impl ShellRuntime {
             //    stops accessing AppState before the audio runtime
             //    tears down.
             scheduler_thread.shutdown_inner();
+            // 2. Stop and join the broadcast-audio clock thread next so it
+            //    stops touching `AppState::broadcast_audio` and
+            //    `AppState::broadcast_mixer` before `audio` drops.
+            if let Some(mut broadcast_audio) = broadcast_audio_thread.take() {
+                broadcast_audio.shutdown();
+            }
         }
     }
 }
@@ -264,6 +276,166 @@ impl Drop for ShellRuntime {
 /// Nothing drains it yet; at one `RuntimeUptime` per second this is
 /// about an hour of history.
 const OBSERVABILITY_BUFFER_CAPACITY: usize = 4096;
+
+/// Unified OSC inbound adapter and canonical route registry state (R-M10).
+///
+/// Holding both `routes` and `adapter` behind a single [`Mutex`] eliminates
+/// the TOCTOU rollback window between route-registry mutations and live
+/// adapter bindings.
+pub struct OscSubsystemState {
+    pub routes: OscRouteRegistry,
+    pub adapter: UdpOscAdapter,
+}
+
+impl OscSubsystemState {
+    /// Atomically bind `route` to `target` in both the route registry and the
+    /// live UDP adapter. If the adapter rejects `target`, restores the route's
+    /// prior binding before returning the error.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `target` is empty, `route` is unknown, or the
+    /// adapter rejects the bind target syntax.
+    pub fn bind_route(&mut self, route: &str, target: &str) -> Result<(), String> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err("bind target must not be empty".to_string());
+        }
+        let previous_target = self
+            .routes
+            .snapshot()
+            .into_iter()
+            .find(|entry| entry.canonical == route)
+            .and_then(|entry| entry.bind_target);
+
+        self.routes
+            .bind(route, trimmed)
+            .map_err(|err| err.to_string())?;
+        if let Err(err) = self.adapter.bind_route(route, trimmed) {
+            match previous_target {
+                Some(prev) => {
+                    let _ = self.routes.bind(route, &prev);
+                }
+                None => {
+                    let _ = self.routes.unbind(route);
+                }
+            }
+            return Err(err.to_string());
+        }
+        Ok(())
+    }
+
+    /// Atomically clear the bind target for `route` in both the route registry
+    /// and the live UDP adapter.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `route` is not in the canonical route registry.
+    pub fn unbind_route(&mut self, route: &str) -> Result<(), String> {
+        self.routes.unbind(route).map_err(|err| err.to_string())?;
+        self.adapter.unbind_route(route);
+        Ok(())
+    }
+}
+
+/// Explicit lifecycle state for the outbound OSC UDP sender (R-M10).
+///
+/// Distinguishes operator-disabled outbound transmission from a host-parse or
+/// socket-bind failure instead of conflating both into `Option::None`.
+#[derive(Debug)]
+pub enum OscSenderState {
+    /// Outbound OSC transmission is disabled by operator settings.
+    Disabled,
+    /// Outbound OSC socket is bound and ready to emit packets.
+    Bound(OscSender),
+    /// Outbound OSC is enabled, but host parsing or UDP bind failed.
+    BindFailed(String),
+}
+
+impl OscSenderState {
+    /// Explicit state label (`"disabled"`, `"bound"`, or `"bind_failed"`).
+    #[must_use]
+    pub fn state_name(&self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Bound(_) => "bound",
+            Self::BindFailed(_) => "bind_failed",
+        }
+    }
+
+    /// Legacy `inspect_state_machines` diagnostic label (`"ready"` or `"unavailable"`).
+    #[must_use]
+    pub fn diagnostic_label(&self) -> &'static str {
+        match self {
+            Self::Bound(_) => "ready",
+            Self::Disabled | Self::BindFailed(_) => "unavailable",
+        }
+    }
+
+    /// Return `true` iff the outbound UDP sender is currently bound.
+    #[must_use]
+    pub fn is_bound(&self) -> bool {
+        matches!(self, Self::Bound(_))
+    }
+
+    /// Borrow the bound [`OscSender`], if any.
+    #[must_use]
+    pub fn as_sender(&self) -> Option<&OscSender> {
+        match self {
+            Self::Bound(sender) => Some(sender),
+            Self::Disabled | Self::BindFailed(_) => None,
+        }
+    }
+
+    /// Mutably borrow the bound [`OscSender`], if any.
+    #[must_use]
+    pub fn as_sender_mut(&mut self) -> Option<&mut OscSender> {
+        match self {
+            Self::Bound(sender) => Some(sender),
+            Self::Disabled | Self::BindFailed(_) => None,
+        }
+    }
+
+    /// Return the compat-alias emit count (0 when not bound).
+    #[must_use]
+    pub fn compat_alias_emits(&self) -> u64 {
+        match self {
+            Self::Bound(sender) => sender.compat_alias_emits(),
+            Self::Disabled | Self::BindFailed(_) => 0,
+        }
+    }
+
+    /// Return the bind failure diagnostic message when in [`Self::BindFailed`].
+    #[must_use]
+    pub fn failure_reason(&self) -> Option<&str> {
+        match self {
+            Self::BindFailed(reason) => Some(reason.as_str()),
+            Self::Disabled | Self::Bound(_) => None,
+        }
+    }
+}
+
+/// Unified adaptive resolution scaling state (R-M10).
+///
+/// Consolidates the hysteresis controller, enable toggle, and logical base
+/// render target dimensions under a single [`Mutex`] so telemetry reads and
+/// frame-cost updates observe a consistent snapshot.
+#[derive(Debug)]
+pub struct AdaptiveScaleState {
+    pub controller: chromaticity_render::gpu_cost::AdaptiveScaleController,
+    pub enabled: bool,
+    pub base_size: (u32, u32),
+}
+
+impl Default for AdaptiveScaleState {
+    fn default() -> Self {
+        Self {
+            controller: chromaticity_render::gpu_cost::AdaptiveScaleController::default(),
+            enabled: true,
+            base_size: (1920, 1080),
+        }
+    }
+}
 
 pub struct AppState {
     /// Canonical runtime state guarded behind a mutex so command
@@ -339,22 +511,13 @@ pub struct AppState {
     /// dispatch refactor against it; at that point the engine surface
     /// widens in a single coordinated PR.
     pub loaded_scene: Mutex<Option<LoadedSceneRecord>>,
-    /// Operator-facing OSC route binding registry.
+    /// Unified OSC inbound adapter and canonical route binding registry (R-M10).
     ///
-    /// Wave 2.1 Lane D.3.
-    /// Seeded from
-    /// [`chromaticity_osc_adapter::route_registry::OscRouteRegistry::with_default_seed`]
-    /// in [`Self::new`] so the OSC view's routes table renders against
-    /// the canonical UX subset (matching the v0.2-beta bundle fixture)
-    /// immediately on app launch. The `bind_target` field on each entry
-    /// is mutated by `bind_osc_route` / `unbind_osc_route` IPC handlers;
-    /// the seed table itself is immutable across the registry's lifetime.
-    ///
-    /// Bind / unbind survives the process lifetime only; restoring
-    /// bindings across restart is a future-wave concern (would extend
-    /// either the settings document or grow a sibling
-    /// `osc-bindings.toml` document).
-    pub osc_routes: Mutex<OscRouteRegistry>,
+    /// Holding both under one mutex eliminates the TOCTOU rollback window
+    /// between `OscRouteRegistry` edits and `UdpOscAdapter` route bindings.
+    /// The adapter never mutates [`Self::state`] while polling; its dispatch
+    /// sink appends [`OscDispatchAction`]s into [`Self::osc_dispatch_queue`].
+    pub osc: Mutex<OscSubsystemState>,
     /// Bundled scene resource root (`<AppBundle>/Resources/scenes`).
     ///
     /// Installed during Tauri setup when resource-dir resolution is
@@ -363,24 +526,10 @@ pub struct AppState {
     /// into `.chroma` packages without widening the runtime command
     /// bus.
     pub bundled_scene_root: Mutex<Option<PathBuf>>,
-    /// Live UDP OSC adapter owned by the shell.
+    /// Explicit outbound OSC sender state machine (R-M10).
     ///
-    /// The adapter itself never mutates [`Self::state`] while polling.
-    /// Instead, its dispatch sink appends [`OscDispatchAction`]s into
-    /// [`Self::osc_dispatch_queue`]. The scheduler thread calls the
-    /// OSC poll helper after dropping the runtime state lock, then
-    /// drains queued actions through the command bus / shell scene
-    /// loader in a separate step.
-    pub osc_adapter: Mutex<UdpOscAdapter>,
-    /// Outbound OSC sender owned by the shell.
-    ///
-    /// Wraps a non-blocking UDP send socket targeting the
-    /// operator-configured host:port (ADR-013 §1 loopback default).
-    /// `None` when the initial bind fails (e.g. all ephemeral ports
-    /// exhausted); the failure is logged and the runtime continues
-    /// without outbound OSC. [`configure_live_osc_adapter`]
-    /// replaces the sender when the operator changes outbound settings.
-    pub osc_sender: Mutex<Option<OscSender>>,
+    /// Distinguishes `Disabled`, `Bound(OscSender)`, and `BindFailed(String)`.
+    pub osc_sender: Mutex<OscSenderState>,
     /// Queue of actions emitted by [`Self::osc_adapter`]'s sink.
     pub osc_dispatch_queue: Arc<Mutex<Vec<OscDispatchAction>>>,
     /// Current audio noise-floor gate threshold value.
@@ -409,13 +558,9 @@ pub struct AppState {
     pub gpu_renderer: Mutex<crate::render::GpuPreviewEngine>,
     /// Explicit native stage-output lifecycle state machine (milestone 1b).
     pub native_output: Mutex<crate::native_output::NativeOutputState>,
-    /// Hysteresis-guarded adaptive resolution scale controller driven by live
-    /// GPU frame times (`chromaticity_render::gpu_cost::AdaptiveScaleController`).
-    pub adaptive_scale: Mutex<chromaticity_render::gpu_cost::AdaptiveScaleController>,
-    /// Whether adaptive resolution scaling is enabled for live output.
-    pub adaptive_scale_enabled: AtomicBool,
-    /// Logical base `(width, height)` target used to compute scaled dimensions.
-    pub adaptive_base_size: Mutex<(u32, u32)>,
+    /// Unified adaptive resolution scaling state (controller, enabled toggle,
+    /// and logical base render target size) behind a single mutex (R-M10).
+    pub adaptive_scale: Mutex<AdaptiveScaleState>,
     /// Live multi-layer GPU compositor stack (`chromaticity_render::compositor::LayerStack`).
     pub compositor_stack: Mutex<chromaticity_render::compositor::LayerStack>,
     /// Live BPM override and beatmatch phase-scrub state applied to GPU uniforms.
@@ -445,6 +590,8 @@ pub struct AppState {
     pub replay_jpeg_ring: Mutex<std::collections::VecDeque<crate::commands::recorder::ReplayFrame>>,
     /// Latest scene-media frame (`chroma_Media`) pushed from the webview.
     pub scene_media: Mutex<crate::commands::media::SceneMediaSlot>,
+    /// Explicit lifecycle state machine for the localhost YouTube media proxy (R-M9).
+    pub youtube_proxy: Mutex<crate::commands::mix::YouTubeProxyState>,
     /// Managed live Twitch RTMPS/RTMP `ffmpeg` publisher child process and state machine.
     pub twitch_stream: Mutex<crate::commands::stream::TwitchStreamProcess>,
     /// Live QuickJS `script.js` host (ADR-012 sandboxed worker).
@@ -554,16 +701,18 @@ impl AppState {
             queue: Arc::clone(&osc_dispatch_queue),
         }));
         // Attempt to construct the initial outbound sender. Failure
-        // (e.g. all ephemeral ports exhausted) is non-fatal: the
-        // field stays `None` and outbound sends are silently skipped
-        // until `configure_live_osc_adapter` succeeds.
-        let osc_sender = OscSender::new().map(Some).unwrap_or_else(|err| {
-            eprintln!(
-                "[chromaticity-shell] osc outbound sender init failed: {err}; \
-                 outbound OSC disabled until settings configure"
-            );
-            None
-        });
+        // (e.g. all ephemeral ports exhausted) is non-fatal and recorded
+        // explicitly as `OscSenderState::BindFailed`.
+        let osc_sender = match OscSender::new() {
+            Ok(sender) => OscSenderState::Bound(sender),
+            Err(err) => {
+                eprintln!(
+                    "[chromaticity-shell] osc outbound sender init failed: {err}; \
+                     outbound OSC disabled until settings configure"
+                );
+                OscSenderState::BindFailed(err.to_string())
+            }
+        };
         Self {
             state: Mutex::new(State::default()),
             bus: InMemoryBus::in_memory(),
@@ -574,20 +723,18 @@ impl AppState {
             midi_learn_handle: Mutex::new(None),
             midi_perf_handles: Mutex::new(Vec::new()),
             loaded_scene: Mutex::new(None),
-            osc_routes: Mutex::new(OscRouteRegistry::with_default_seed()),
+            osc: Mutex::new(OscSubsystemState {
+                routes: OscRouteRegistry::with_default_seed(),
+                adapter: osc_adapter,
+            }),
             bundled_scene_root: Mutex::new(None),
-            osc_adapter: Mutex::new(osc_adapter),
             osc_sender: Mutex::new(osc_sender),
             osc_dispatch_queue,
             audio_threshold: Mutex::new(0.0_f32),
             audio_threshold_handle: chromaticity_audio::AudioThresholdHandle::default(),
             gpu_renderer: Mutex::new(crate::render::GpuPreviewEngine::new()),
             native_output: Mutex::new(crate::native_output::NativeOutputState::default()),
-            adaptive_scale: Mutex::new(
-                chromaticity_render::gpu_cost::AdaptiveScaleController::default(),
-            ),
-            adaptive_scale_enabled: AtomicBool::new(true),
-            adaptive_base_size: Mutex::new((1920, 1080)),
+            adaptive_scale: Mutex::new(AdaptiveScaleState::default()),
             compositor_stack: Mutex::new(chromaticity_render::compositor::LayerStack::new()),
             bpm_override: Mutex::new(crate::render::BpmOverrideState::default()),
             audio_channel_pair: Arc::new(Mutex::new(
@@ -602,6 +749,7 @@ impl AppState {
             replay_buffer: Mutex::new(chromaticity_runtime::recorder::ReplayBuffer::default()),
             replay_jpeg_ring: Mutex::new(std::collections::VecDeque::new()),
             scene_media: Mutex::new(crate::commands::media::SceneMediaSlot::default()),
+            youtube_proxy: Mutex::new(crate::commands::mix::YouTubeProxyState::Stopped),
             twitch_stream: Mutex::new(crate::commands::stream::TwitchStreamProcess::new()),
             script_host: Mutex::new(crate::script_host::ScriptHost::new()),
             entitlement_token: Mutex::new(None),
@@ -760,6 +908,17 @@ impl AppState {
         audio: AudioRuntimeHandle,
         scheduler_thread: SchedulerThreadHandle,
     ) {
+        self.install_runtime_handles(audio, scheduler_thread, None);
+    }
+
+    /// Install the audio runtime, scheduler-tick thread, and optional
+    /// broadcast-audio clock thread handles into [`Self::runtime`].
+    pub fn install_runtime_handles(
+        &self,
+        audio: AudioRuntimeHandle,
+        scheduler_thread: SchedulerThreadHandle,
+        broadcast_audio_thread: Option<crate::broadcast_audio::BroadcastAudioHandle>,
+    ) {
         let mut guard = match self.runtime.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -769,6 +928,7 @@ impl AppState {
         }
         *guard = ShellRuntime::Running {
             scheduler_thread,
+            broadcast_audio_thread,
             audio: Some(audio),
         };
     }
@@ -865,11 +1025,7 @@ impl AppState {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            if guard.is_some() {
-                "ready"
-            } else {
-                "unavailable"
-            }
+            guard.diagnostic_label()
         };
         let crash_resume = {
             let guard = match self.crash_resume_status.lock() {
@@ -947,15 +1103,12 @@ impl AppState {
         };
         let mix_program_mailboxes = self.program_mailboxes.len();
         let mix_program_texture_ready = self.program_output.latest().is_some();
-        let adaptive_scale_enabled = self
-            .adaptive_scale_enabled
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let adaptive_scale_tier = {
+        let (adaptive_scale_enabled, adaptive_scale_tier) = {
             let guard = match self.adaptive_scale.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            guard.tier().label()
+            (guard.enabled, guard.controller.tier().label())
         };
         let scene_media = {
             let guard = match self.scene_media.lock() {
@@ -1171,28 +1324,16 @@ impl AppState {
     }
 
     /// Record a measured GPU frame time and base render target dimensions into
-    /// [`Self::adaptive_scale`] and [`Self::adaptive_base_size`].
+    /// [`Self::adaptive_scale`].
     pub fn record_gpu_frame_cost(&self, base_width: u32, base_height: u32, frame_time_ms: f32) {
+        let mut guard = match self.adaptive_scale.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
         if base_width > 0 && base_height > 0 {
-            match self.adaptive_base_size.lock() {
-                Ok(mut guard) => {
-                    *guard = (base_width, base_height);
-                }
-                Err(poisoned) => {
-                    let mut guard = poisoned.into_inner();
-                    *guard = (base_width, base_height);
-                }
-            }
+            guard.base_size = (base_width, base_height);
         }
-        match self.adaptive_scale.lock() {
-            Ok(mut ctrl) => {
-                let _ = ctrl.record_frame(frame_time_ms);
-            }
-            Err(poisoned) => {
-                let mut ctrl = poisoned.into_inner();
-                let _ = ctrl.record_frame(frame_time_ms);
-            }
-        }
+        let _ = guard.controller.record_frame(frame_time_ms);
     }
 }
 
@@ -1208,6 +1349,8 @@ impl Drop for AppState {
             Err(p) => p.into_inner(),
         };
         stream_guard.terminate_child();
+        drop(stream_guard);
+        crate::commands::mix::shutdown_youtube_proxy(self);
     }
 }
 
@@ -1382,21 +1525,38 @@ mod app_state_pins {
         assert!(!rt.is_running());
 
         let (sched, sched_flag) = spawn_test_scheduler("test-shell-runtime-order");
+        let broadcast_flag = Arc::new(AtomicBool::new(false));
+        let broadcast_flag_thread = Arc::clone(&broadcast_flag);
+        let broadcast_join = thread::Builder::new()
+            .name("test-shell-runtime-broadcast".into())
+            .spawn(move || {
+                while !broadcast_flag_thread.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            })
+            .unwrap();
+        let broadcast_handle = crate::broadcast_audio::BroadcastAudioHandle::new(
+            broadcast_join,
+            Arc::clone(&broadcast_flag),
+        );
         let audio = AudioRuntime::new(AudioRuntimeConfig::default()).spawn();
         rt = ShellRuntime::Running {
             scheduler_thread: sched,
+            broadcast_audio_thread: Some(broadcast_handle),
             audio: Some(audio),
         };
         assert_eq!(rt.state_name(), "running");
         assert!(rt.is_running());
         assert!(!sched_flag.load(Ordering::Relaxed));
+        assert!(!broadcast_flag.load(Ordering::Acquire));
 
         // Explicit shutdown transitions to Stopped and joins scheduler
-        // before dropping audio.
+        // and broadcast_audio before dropping audio.
         rt.shutdown();
         assert_eq!(rt.state_name(), "stopped");
         assert!(!rt.is_running());
         assert!(sched_flag.load(Ordering::Relaxed));
+        assert!(broadcast_flag.load(Ordering::Acquire));
 
         // Idempotent second shutdown stays Stopped.
         rt.shutdown();
@@ -1499,7 +1659,7 @@ mod app_state_pins {
             scene,
             path: scene_path,
         });
-        *app_state.osc_sender.lock().unwrap() = None;
+        *app_state.osc_sender.lock().unwrap() = super::OscSenderState::Disabled;
 
         let active = app_state.inspect_state_machines_snapshot();
         assert_eq!(active["runtime"], "running");

@@ -266,12 +266,18 @@ pub fn run() -> Result<(), tauri::Error> {
             let shutdown = Arc::new(AtomicBool::new(false));
             let shutdown_for_thread = Arc::clone(&shutdown);
             // (d) Broadcast audio clock: drains the PCM tap into the
-            // BroadcastMixer every 10 ms. Stops with the scheduler's flag.
-            if let Err(err) =
-                broadcast_audio::spawn(app.handle().clone(), Arc::clone(&shutdown))
-            {
-                eprintln!("[chromaticity-shell] broadcast audio thread not started: {err}");
-            }
+            // BroadcastMixer every 10 ms. Owned by `ShellRuntime::Running` so
+            // shutdown signals and joins it cleanly alongside the scheduler.
+            let broadcast_audio_thread = match broadcast_audio::spawn(
+                app.handle().clone(),
+                Arc::clone(&shutdown),
+            ) {
+                Ok(handle) => Some(handle),
+                Err(err) => {
+                    eprintln!("[chromaticity-shell] broadcast audio thread not started: {err}");
+                    None
+                }
+            };
             let app_handle = app.handle().clone();
             let mut scheduler_owned = scheduler;
             let crash_resume_path_for_thread = crash_resume_path;
@@ -404,7 +410,11 @@ pub fn run() -> Result<(), tauri::Error> {
             // + bounded join) and the audio runtime second.
             let scheduler_thread = crate::state::SchedulerThreadHandle::new(join, shutdown);
             let app_state = app.state::<AppState>();
-            app_state.install_audio_and_scheduler(audio_handle, scheduler_thread);
+            app_state.install_runtime_handles(
+                audio_handle,
+                scheduler_thread,
+                broadcast_audio_thread,
+            );
 
             // Smoke-test aids (unset in normal use): arm a scene directly on
             // the GPU engine, and open the stage output window at launch.
@@ -630,7 +640,7 @@ pub fn run() -> Result<(), tauri::Error> {
                 };
                 stream_guard.stop();
                 drop(stream_guard);
-                commands::mix::shutdown_youtube_proxy();
+                commands::mix::shutdown_youtube_proxy(app_state.inner());
             }
         });
     Ok(())

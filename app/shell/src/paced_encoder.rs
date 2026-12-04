@@ -201,9 +201,10 @@ impl PacedEncoder {
             let error = Arc::clone(&feeder_error);
             let counters = Arc::clone(&counters);
             let frames = Arc::clone(&frames);
+            let stop = Arc::clone(&stop);
             std::thread::Builder::new()
                 .name("chromaticity-encoder-audio".into())
-                .spawn(move || write_audio(listener, &audio_rx, &error, &counters, &frames))
+                .spawn(move || write_audio(listener, &audio_rx, &stop, &error, &counters, &frames))
         };
         let writer = match writer {
             Ok(t) => t,
@@ -230,6 +231,7 @@ impl PacedEncoder {
         let thread = match thread {
             Ok(t) => t,
             Err(e) => {
+                stop.store(true, Ordering::Release);
                 audio.remove_sink(sink_id);
                 let _ = child.kill();
                 let _ = child.wait();
@@ -377,13 +379,22 @@ fn append_stderr(tail: &mut Vec<u8>, bytes: &[u8]) {
 
 impl Drop for PacedEncoder {
     /// An encoder dropped without [`PacedEncoder::finish`] (an app exit, a
-    /// replaced stream) must not leave ffmpeg running: stop the feeder and
-    /// kill the child. Its threads end once their pipes break.
+    /// replaced stream) must not leave ffmpeg or worker threads running:
+    /// signal stop, kill and reap the child (unblocking any pipe/socket
+    /// write), and join both feeder and audio-writer threads cleanly.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if matches!(self.child.try_wait(), Ok(None)) {
             let _ = self.child.kill();
             let _ = self.child.wait();
+        }
+        // Joining the feeder first drops its `ChildStdin` and `audio_tx`,
+        // closing the audio channel so the writer thread exits cleanly.
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
         }
     }
 }
@@ -393,6 +404,16 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     }
+}
+
+/// Result of a single non-blocking accept attempt on [`AudioListener`].
+enum AudioAcceptOutcome {
+    /// Accepted the single expected connection; the listener is now closed.
+    Connected(Box<dyn Write + Send>),
+    /// No connection is ready yet (`ErrorKind::WouldBlock`).
+    WouldBlock,
+    /// The listener has already accepted its single connection and closed.
+    Closed,
 }
 
 /// The private socket ffmpeg reads the program audio from (see the module
@@ -464,39 +485,46 @@ impl AudioListener {
         }
     }
 
-    /// The connection, once ffmpeg has made it (`None` while waiting).
-    /// The listener is closed and its socket file removed on the first
-    /// connection.
-    fn try_accept(&mut self) -> std::io::Result<Option<Box<dyn Write + Send>>> {
+    /// Attempt one non-blocking accept on the private audio socket.
+    ///
+    /// Returns [`AudioAcceptOutcome::Connected`] once ffmpeg connects (closing
+    /// the listener and removing the socket file), [`AudioAcceptOutcome::WouldBlock`]
+    /// while waiting for ffmpeg, or [`AudioAcceptOutcome::Closed`] if the
+    /// listener has already accepted its single connection.
+    fn try_accept(&mut self) -> std::io::Result<AudioAcceptOutcome> {
         match self {
             #[cfg(unix)]
             Self::Unix { listener, .. } => {
                 let Some(l) = listener.as_ref() else {
-                    return Ok(None);
+                    return Ok(AudioAcceptOutcome::Closed);
                 };
                 match l.accept() {
                     Ok((stream, _)) => {
                         stream.set_nonblocking(false)?;
                         *listener = None;
                         self.cleanup();
-                        Ok(Some(Box::new(stream)))
+                        Ok(AudioAcceptOutcome::Connected(Box::new(stream)))
                     }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(None),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        Ok(AudioAcceptOutcome::WouldBlock)
+                    }
                     Err(e) => Err(e),
                 }
             }
             #[cfg(not(unix))]
             Self::Tcp { listener, .. } => {
                 let Some(l) = listener.as_ref() else {
-                    return Ok(None);
+                    return Ok(AudioAcceptOutcome::Closed);
                 };
                 match l.accept() {
                     Ok((stream, _)) => {
                         stream.set_nonblocking(false)?;
                         *listener = None;
-                        Ok(Some(Box::new(stream)))
+                        Ok(AudioAcceptOutcome::Connected(Box::new(stream)))
                     }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(None),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        Ok(AudioAcceptOutcome::WouldBlock)
+                    }
                     Err(e) => Err(e),
                 }
             }
@@ -551,19 +579,27 @@ struct Feeder {
 fn write_audio(
     mut listener: AudioListener,
     blocks: &std::sync::mpsc::Receiver<Vec<u8>>,
+    stop: &AtomicBool,
     error: &Mutex<Option<String>>,
     counters: &FeedCounters,
     frames: &AtomicU64,
 ) {
     let started = Instant::now();
     let mut socket = loop {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
         match listener.try_accept() {
-            Ok(Some(s)) => break s,
-            Ok(None) if started.elapsed() <= CONNECT_TIMEOUT => {
+            Ok(AudioAcceptOutcome::Connected(s)) => break s,
+            Ok(AudioAcceptOutcome::WouldBlock) if started.elapsed() <= CONNECT_TIMEOUT => {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            Ok(None) => {
+            Ok(AudioAcceptOutcome::WouldBlock) => {
                 *lock(error) = Some("ffmpeg never connected for audio".into());
+                return;
+            }
+            Ok(AudioAcceptOutcome::Closed) => {
+                *lock(error) = Some("audio socket closed before ffmpeg connected".into());
                 return;
             }
             Err(e) => {
@@ -678,6 +714,10 @@ impl Feeder {
 #[cfg(test)]
 #[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod tests {
+    //! Evidence: EV-DETERMINISM (T1) — paced encoder audio socket single-use
+    //! state machine (`AudioAcceptOutcome`), clean thread teardown, and stderr
+    //! secret-redaction framing.
+
     use super::*;
 
     #[cfg(unix)]
@@ -690,17 +730,25 @@ mod tests {
         let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "socket directory mode");
         assert!(
-            listener.try_accept().unwrap().is_none(),
+            matches!(
+                listener.try_accept().unwrap(),
+                AudioAcceptOutcome::WouldBlock
+            ),
             "nobody connected yet"
         );
         let _client = std::os::unix::net::UnixStream::connect(&path).unwrap();
         let mut accepted = None;
         for _ in 0..100 {
-            accepted = listener.try_accept().unwrap();
-            if accepted.is_some() {
-                break;
+            match listener.try_accept().unwrap() {
+                AudioAcceptOutcome::Connected(s) => {
+                    accepted = Some(s);
+                    break;
+                }
+                AudioAcceptOutcome::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                AudioAcceptOutcome::Closed => panic!("listener closed before accepting"),
             }
-            std::thread::sleep(Duration::from_millis(5));
         }
         assert!(accepted.is_some());
         assert!(
@@ -711,7 +759,41 @@ mod tests {
             std::os::unix::net::UnixStream::connect(&path).is_err(),
             "no second connection"
         );
-        assert!(listener.try_accept().unwrap().is_none());
+        assert!(
+            matches!(listener.try_accept().unwrap(), AudioAcceptOutcome::Closed),
+            "subsequent accept must report Closed, not WouldBlock"
+        );
+    }
+
+    #[test]
+    fn write_audio_exits_promptly_when_stopped_before_connect() {
+        let listener = AudioListener::bind().unwrap();
+        let (_tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let error = Arc::new(Mutex::new(None));
+        let error_bg = Arc::clone(&error);
+        let counters = Arc::new(FeedCounters::default());
+        let counters_bg = Arc::clone(&counters);
+        let frames = Arc::new(AtomicU64::new(0));
+        let frames_bg = Arc::clone(&frames);
+
+        let handle = std::thread::Builder::new()
+            .name("test-write-audio-stop".into())
+            .spawn(move || {
+                write_audio(listener, &rx, &stop_bg, &error_bg, &counters_bg, &frames_bg);
+            })
+            .unwrap();
+
+        std::thread::sleep(Duration::from_millis(20));
+        let started = Instant::now();
+        stop.store(true, Ordering::Release);
+        handle.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "write_audio should exit immediately on stop instead of waiting for CONNECT_TIMEOUT"
+        );
+        assert!(error.lock().unwrap().is_none());
     }
 
     #[test]

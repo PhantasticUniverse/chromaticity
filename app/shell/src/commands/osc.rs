@@ -44,7 +44,6 @@ use chromaticity_observability::catalog::OscPacketOutcome;
 use chromaticity_osc_adapter::adapter::{OscAdapter, OscHealthState as AdapterOscHealthState};
 use chromaticity_osc_adapter::bindings::{OscDispatchAction, OscRuntimeCommand};
 use chromaticity_osc_adapter::limits::SourceAllowlist;
-use chromaticity_osc_adapter::route_registry::OscRouteError;
 use chromaticity_osc_adapter::sender::{OscArg, OscSender};
 use chromaticity_runtime::{
     Command, CommandBus, ControlId as RuntimeControlId, ControlValue as RuntimeControlValue,
@@ -57,7 +56,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use tauri::State;
 
-use crate::state::AppState;
+use crate::state::{AppState, OscSenderState};
 
 const BUNDLED_USER_FACING_SCENE_SUBDIRS: &[&str] = &["library", "welcome", "examples"];
 
@@ -72,20 +71,18 @@ pub fn osc_health_snapshot(app_state: State<'_, AppState>) -> Result<OscHealthSn
 /// Inner implementation pulled out so unit tests can exercise the
 /// same body the Tauri command shell wraps.
 fn osc_health_snapshot_impl(app: &AppState) -> Result<OscHealthSnapshot, String> {
-    let adapter = match app.osc_adapter.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
     let compat_alias_emits = {
         let sender_guard = match app.osc_sender.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        sender_guard
-            .as_ref()
-            .map(|s| s.compat_alias_emits())
-            .unwrap_or(0)
+        sender_guard.compat_alias_emits()
     };
+    let osc = match app.osc.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let adapter = &osc.adapter;
     Ok(OscHealthSnapshot {
         state: bridge_health_state(adapter.health_state()),
         attempted_binds: adapter.attempted_binds(),
@@ -114,11 +111,12 @@ fn bridge_health_state(state: AdapterOscHealthState) -> OscHealthState {
 /// [`AppState`] directly so unit tests can exercise the seam without
 /// a Tauri runtime.
 fn osc_routes_snapshot_impl(app: &AppState) -> Result<Vec<OscRoutePayload>, String> {
-    let guard = match app.osc_routes.lock() {
+    let guard = match app.osc.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
     Ok(guard
+        .routes
         .snapshot()
         .into_iter()
         .map(OscRoutePayload::from)
@@ -129,57 +127,22 @@ fn osc_routes_snapshot_impl(app: &AppState) -> Result<Vec<OscRoutePayload>, Stri
 /// [`AppState`] directly so unit tests can exercise the seam without
 /// a Tauri runtime.
 fn bind_osc_route_impl(app: &AppState, route: &str, target: &str) -> Result<(), String> {
-    let trimmed = target.trim();
-    if trimmed.is_empty() {
-        return Err("bind target must not be empty".to_string());
-    }
-    {
-        let mut guard = match app.osc_routes.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        guard
-            .bind(route, trimmed)
-            .map_err(|err: OscRouteError| err.to_string())?;
-    }
-
-    let adapter_result = {
-        let mut adapter = match app.osc_adapter.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        adapter.bind_route(route, trimmed)
+    let mut osc = match app.osc.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
     };
-    if let Err(err) = adapter_result {
-        let mut guard = match app.osc_routes.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        let _ = guard.unbind(route);
-        return Err(err.to_string());
-    }
-    Ok(())
+    osc.bind_route(route, target)
 }
 
 /// Inner implementation for [`unbind_osc_route`]; takes a borrowed
 /// [`AppState`] directly so unit tests can exercise the seam without
 /// a Tauri runtime.
 fn unbind_osc_route_impl(app: &AppState, route: &str) -> Result<(), String> {
-    {
-        let mut guard = match app.osc_routes.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        guard
-            .unbind(route)
-            .map_err(|err: OscRouteError| err.to_string())?;
-    }
-    let mut adapter = match app.osc_adapter.lock() {
+    let mut osc = match app.osc.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    adapter.unbind_route(route);
-    Ok(())
+    osc.unbind_route(route)
 }
 
 fn runtime_command_from_osc(command: OscRuntimeCommand) -> Result<Command, String> {
@@ -271,13 +234,7 @@ fn dispatch_osc_action_impl(app: &AppState, action: OscDispatchAction) -> Result
 /// and to ensure future alias additions are automatically exercised.
 pub(crate) fn apply_audio_threshold_and_announce(app: &AppState, value: f32) {
     let stored = app.store_audio_threshold(value);
-    let mut guard = match app.osc_sender.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    if let Some(sender) = guard.as_mut() {
-        emit_osc_with_dual(app, sender, "/audio/threshold", &[OscArg::Float(stored)]);
-    }
+    emit_osc_with_dual(app, "/audio/threshold", &[OscArg::Float(stored)]);
 }
 
 /// Return `true` when the dual-emit window is currently open.
@@ -354,12 +311,12 @@ fn chrono_free_now_rfc3339() -> String {
 /// `compat_alias`, which means `emit_with_compat_alias` will
 /// short-circuit to canonical-only emission.
 fn resolve_compat_alias(address: &str, app: &AppState) -> Option<String> {
-    let registry = match app.osc_routes.lock() {
+    let osc = match app.osc.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
     // Walk all entries; match by static prefix of the template.
-    for entry in registry.snapshot() {
+    for entry in osc.routes.snapshot() {
         let static_pfx = canonical_static_prefix(&entry.canonical);
         if let Some(suffix) = address.strip_prefix(static_pfx) {
             if let Some(alias_template) = entry.compat_alias {
@@ -387,19 +344,10 @@ fn canonical_static_prefix(template: &str) -> &str {
 /// Emit an outbound OSC message, automatically applying the compat-alias
 /// dual-emit window from the current settings.
 ///
-/// Resolves the `compat_alias` for `address` from the route registry,
-/// evaluates `dual_emit_active`, and delegates to
-/// [`OscSender::emit_with_compat_alias`]. Returns `true` if the
-/// canonical send succeeded.
-///
-/// Callers hold the `osc_sender` mutex guard themselves; this function
-/// takes a `&mut OscSender` directly to avoid a second lock acquisition.
-pub(crate) fn emit_osc_with_dual(
-    app: &AppState,
-    sender: &mut OscSender,
-    address: &str,
-    args: &[OscArg],
-) -> bool {
+/// Resolves `dual_emit_active` and the `compat_alias` before acquiring
+/// `AppState::osc_sender` so no two OSC/settings locks are ever held
+/// simultaneously. Returns `true` if the canonical send succeeded.
+pub(crate) fn emit_osc_with_dual(app: &AppState, address: &str, args: &[OscArg]) -> bool {
     let active = {
         let settings = match app.settings.lock() {
             Ok(g) => g,
@@ -408,6 +356,13 @@ pub(crate) fn emit_osc_with_dual(
         dual_emit_active(&settings.osc)
     };
     let alias = resolve_compat_alias(address, app);
+    let mut guard = match app.osc_sender.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let Some(sender) = guard.as_sender_mut() else {
+        return false;
+    };
     let (canonical_sent, _alias_sent) =
         sender.emit_with_compat_alias(address, args, alias.as_deref(), active);
     canonical_sent
@@ -433,44 +388,39 @@ pub(crate) fn configure_live_osc_adapter(app: &AppState) -> Result<(), String> {
         };
         guard.osc.clone()
     };
-    let route_snapshot = {
-        let guard = match app.osc_routes.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        guard.snapshot()
-    };
 
     // Parse before touching the live adapter so a bad entry leaves the
     // current binding and allowlist in place.
     let allowlist =
         SourceAllowlist::parse(&settings.allowed_sources).map_err(|err| err.to_string())?;
 
-    // --- Inbound adapter ---
-    let mut adapter = match app.osc_adapter.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    adapter.set_allowlist(allowlist);
-    adapter.clear_route_bindings();
-    for route in route_snapshot {
-        if let Some(target) = route.bind_target.as_deref() {
-            adapter
-                .bind_route(&route.canonical, target)
+    // --- Inbound adapter + route bindings (single lock, no TOCTOU) ---
+    {
+        let mut osc = match app.osc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let route_snapshot = osc.routes.snapshot();
+        osc.adapter.set_allowlist(allowlist);
+        osc.adapter.clear_route_bindings();
+        for route in route_snapshot {
+            if let Some(target) = route.bind_target.as_deref() {
+                osc.adapter
+                    .bind_route(&route.canonical, target)
+                    .map_err(|err| err.to_string())?;
+            }
+        }
+        osc.adapter.unbind().map_err(|err| err.to_string())?;
+        if settings.rx_enabled {
+            let ip: IpAddr = settings
+                .local_ip
+                .parse()
+                .map_err(|err| format!("invalid OSC listen IP {}: {err}", settings.local_ip))?;
+            osc.adapter
+                .bind(SocketAddr::new(ip, settings.port))
                 .map_err(|err| err.to_string())?;
         }
     }
-    adapter.unbind().map_err(|err| err.to_string())?;
-    if settings.rx_enabled {
-        let ip: IpAddr = settings
-            .local_ip
-            .parse()
-            .map_err(|err| format!("invalid OSC listen IP {}: {err}", settings.local_ip))?;
-        adapter
-            .bind(SocketAddr::new(ip, settings.port))
-            .map_err(|err| err.to_string())?;
-    }
-    drop(adapter);
 
     // --- Outbound sender (ADR-013 §1 / §6) ---
     configure_osc_sender(app, &settings);
@@ -481,63 +431,55 @@ pub(crate) fn configure_live_osc_adapter(app: &AppState) -> Result<(), String> {
 /// (Re-)create the outbound [`OscSender`] from the OSC settings
 /// snapshot and install it into [`AppState::osc_sender`].
 ///
-/// Best-effort: a bind failure for the sender's ephemeral local
-/// socket is logged to stderr and the slot is set to `None`.
-/// Callers must not treat a `None` slot as fatal — outbound sends
-/// simply no-op until the operator's settings are valid.
+/// Explicitly distinguishes [`OscSenderState::Disabled`] from
+/// [`OscSenderState::BindFailed`] so diagnostics never conflate an
+/// operator-disabled sender with a broken host or socket bind.
 fn configure_osc_sender(app: &AppState, settings: &chromaticity_runtime::settings::OscSettings) {
     if !settings.tx_enabled {
-        // Operator has disabled outbound transmission. Install None
-        // so subsequent emit calls short-circuit immediately.
         let mut guard = match app.osc_sender.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        *guard = None;
+        *guard = OscSenderState::Disabled;
         return;
     }
     let out_ip: IpAddr = match settings.out_host.parse() {
         Ok(ip) => ip,
         Err(err) => {
-            eprintln!(
-                "[chromaticity-shell] invalid OSC outbound host '{}': {err}; \
-                 outbound OSC disabled",
-                settings.out_host,
-            );
+            let msg = format!("invalid OSC outbound host '{}': {err}", settings.out_host);
+            eprintln!("[chromaticity-shell] {msg}; outbound OSC unavailable");
             let mut guard = match app.osc_sender.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            *guard = None;
+            *guard = OscSenderState::BindFailed(msg);
             return;
         }
     };
     let target = SocketAddr::new(out_ip, settings.out_port);
-    let new_sender = match OscSender::with_target(target) {
-        Ok(s) => Some(s),
+    let next_state = match OscSender::with_target(target) {
+        Ok(s) => OscSenderState::Bound(s),
         Err(err) => {
-            eprintln!(
-                "[chromaticity-shell] osc outbound sender bind failed for \
-                 {target}: {err}; outbound OSC disabled",
-            );
-            None
+            let msg = format!("osc outbound sender bind failed for {target}: {err}");
+            eprintln!("[chromaticity-shell] {msg}; outbound OSC unavailable");
+            OscSenderState::BindFailed(msg)
         }
     };
     let mut guard = match app.osc_sender.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    *guard = new_sender;
+    *guard = next_state;
 }
 
 /// Poll the live UDP adapter once. The caller must not hold
 /// `AppState::state`; adapter dispatch only queues actions.
 pub(crate) fn poll_live_osc_adapter(app: &AppState) -> Result<(), String> {
-    let mut adapter = match app.osc_adapter.lock() {
+    let mut osc = match app.osc.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    adapter.poll().map_err(|err| err.to_string())
+    osc.adapter.poll().map_err(|err| err.to_string())
 }
 
 /// Drain OSC actions queued by the adapter sink and apply them through
@@ -762,11 +704,11 @@ mod tests {
     }
 
     fn bind_app_osc_ephemeral(app: &AppState) -> SocketAddr {
-        let mut adapter = app.osc_adapter.lock().expect("osc adapter lock");
-        adapter
+        let mut osc = app.osc.lock().expect("osc subsystem lock");
+        osc.adapter
             .bind("127.0.0.1:0".parse().expect("loopback socket addr"))
             .expect("bind ephemeral osc adapter");
-        adapter.local_addr().expect("bound adapter local addr")
+        osc.adapter.local_addr().expect("bound adapter local addr")
     }
 
     fn encode_osc_message(addr: &str, args: &[f32]) -> Vec<u8> {
@@ -954,7 +896,7 @@ mod tests {
             settings.osc.allowed_sources = vec!["10.0.0.0/8".to_string()];
         }
         configure_live_osc_adapter(&app).expect("valid settings configure");
-        let bound = app.osc_adapter.lock().unwrap().local_addr().unwrap();
+        let bound = app.osc.lock().unwrap().adapter.local_addr().unwrap();
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
         let packet = rosc::encoder::encode(&rosc::OscPacket::Message(rosc::OscMessage {
             addr: "/controls/scene/hue".to_string(),
@@ -965,7 +907,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
         let mut snapshot = osc_health_snapshot_impl(&app).unwrap();
         while snapshot.allowlist_rejected == 0 && std::time::Instant::now() < deadline {
-            app.osc_adapter.lock().unwrap().poll().unwrap();
+            app.osc.lock().unwrap().adapter.poll().unwrap();
             std::thread::yield_now();
             snapshot = osc_health_snapshot_impl(&app).unwrap();
         }
@@ -984,9 +926,9 @@ mod tests {
         app.settings.lock().unwrap().osc.allowed_sources = vec!["10.0.0/8".to_string()];
         let err = configure_live_osc_adapter(&app).expect_err("malformed entry rejected");
         assert!(err.contains("10.0.0/8"), "{err}");
-        let adapter = app.osc_adapter.lock().unwrap();
-        assert_eq!(adapter.local_addr(), Some(bound), "binding kept");
-        assert!(adapter.allowlist_is_empty(), "previous allowlist kept");
+        let osc = app.osc.lock().unwrap();
+        assert_eq!(osc.adapter.local_addr(), Some(bound), "binding kept");
+        assert!(osc.adapter.allowlist_is_empty(), "previous allowlist kept");
     }
 
     #[test]
@@ -1310,11 +1252,12 @@ mod tests {
         // Point the sender at our receiver.
         {
             let mut guard = app.osc_sender.lock().expect("osc sender lock");
-            *guard = chromaticity_osc_adapter::sender::OscSender::with_target(recv_addr)
-                .map(Some)
-                .unwrap_or(None);
+            *guard = match chromaticity_osc_adapter::sender::OscSender::with_target(recv_addr) {
+                Ok(s) => OscSenderState::Bound(s),
+                Err(err) => OscSenderState::BindFailed(err.to_string()),
+            };
         }
-        if app.osc_sender.lock().expect("osc sender lock").is_none() {
+        if !app.osc_sender.lock().expect("osc sender lock").is_bound() {
             eprintln!("skipping announce test; sender bind unavailable");
             return;
         }
@@ -1392,7 +1335,7 @@ mod tests {
         {
             let mut guard = app.osc_sender.lock().expect("osc sender lock");
             match chromaticity_osc_adapter::sender::OscSender::with_target(recv_addr) {
-                Ok(s) => *guard = Some(s),
+                Ok(s) => *guard = OscSenderState::Bound(s),
                 Err(e) => {
                     eprintln!("skipping compat_alias_emits test; sender bind failed: {e}");
                     return;
@@ -1413,7 +1356,7 @@ mod tests {
         // Emit one alias send directly through the sender.
         {
             let mut guard = app.osc_sender.lock().expect("osc sender lock");
-            if let Some(sender) = guard.as_mut() {
+            if let Some(sender) = guard.as_sender_mut() {
                 // Emit with an alias address; dual_emit_active=true so the
                 // alias datagram fires and the counter increments.
                 sender.emit_with_compat_alias("/scenes/demo", &[], Some("/scene/demo"), true);
@@ -1544,5 +1487,61 @@ mod tests {
         // Year must be plausible (>=2026).
         let year: u32 = now[..4].parse().expect("year is numeric");
         assert!(year >= 2026, "year must be >= 2026 in test: {year}");
+    }
+
+    #[test]
+    fn bind_osc_route_failure_atomically_preserves_prior_binding() {
+        // Evidence: EV-INTEGRATION-MATRIX (T1) — R-M10 single-lock OSC route
+        // bind rollback restores the previous target instead of leaving the
+        // route unbound when adapter validation rejects a replacement target.
+        let app = AppState::new();
+        bind_osc_route_impl(&app, "/presets/{name}", "preset:7")
+            .expect("initial valid bind succeeds");
+
+        let err = bind_osc_route_impl(&app, "/presets/{name}", "not-a-valid-target")
+            .expect_err("malformed target must be rejected by adapter");
+        assert!(!err.is_empty());
+
+        let routes = osc_routes_snapshot_impl(&app).expect("routes snapshot");
+        let entry = routes
+            .iter()
+            .find(|r| r.canonical == "/presets/{name}")
+            .expect("preset route present");
+        assert_eq!(
+            entry.bind_target.as_deref(),
+            Some("preset:7"),
+            "failed rebind must restore previous binding atomically"
+        );
+    }
+
+    #[test]
+    fn osc_sender_state_distinguishes_disabled_and_bind_failed() {
+        // Evidence: EV-INTEGRATION-MATRIX (T1) — R-M10 explicit OscSenderState
+        // never conflates operator-disabled TX with a host/socket bind failure.
+        let app = AppState::new();
+        let mut settings = app.settings.lock().unwrap().osc.clone();
+
+        settings.tx_enabled = false;
+        configure_osc_sender(&app, &settings);
+        {
+            let guard = app.osc_sender.lock().unwrap();
+            assert_eq!(guard.state_name(), "disabled");
+            assert_eq!(guard.diagnostic_label(), "unavailable");
+            assert!(guard.failure_reason().is_none());
+        }
+
+        settings.tx_enabled = true;
+        settings.out_host = "not-an-ip-address".to_string();
+        configure_osc_sender(&app, &settings);
+        {
+            let guard = app.osc_sender.lock().unwrap();
+            assert_eq!(guard.state_name(), "bind_failed");
+            assert_eq!(guard.diagnostic_label(), "unavailable");
+            assert!(
+                guard
+                    .failure_reason()
+                    .is_some_and(|r| r.contains("not-an-ip-address"))
+            );
+        }
     }
 }

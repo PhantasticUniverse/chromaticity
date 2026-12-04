@@ -21,7 +21,8 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::State;
 
@@ -170,38 +171,37 @@ fn supported_blend_modes() -> Vec<String> {
         .collect()
 }
 
-/// Inner implementation for [`get_gpu_cost_telemetry`], unit-testable without
-/// a Tauri runtime.
-pub fn get_gpu_cost_telemetry_impl(app: &AppState) -> Result<GpuCostTelemetryDto, String> {
-    let adaptive_enabled = app.adaptive_scale_enabled.load(Ordering::Relaxed);
-    let (base_w, base_h) = match app.adaptive_base_size.lock() {
-        Ok(g) => *g,
-        Err(p) => *p.into_inner(),
-    };
-    let ctrl = match app.adaptive_scale.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-
-    let tier = ctrl.tier().label().to_string();
-    let ema_ms = ctrl.ema_ms();
-    let (current_scale, scaled_width, scaled_height) = if adaptive_enabled {
-        let (sw, sh) = ctrl.scaled_dimensions(base_w, base_h);
-        (ctrl.scale(), sw, sh)
+fn build_gpu_cost_telemetry(state: &crate::state::AdaptiveScaleState) -> GpuCostTelemetryDto {
+    let (base_w, base_h) = state.base_size;
+    let tier = state.controller.tier().label().to_string();
+    let ema_ms = state.controller.ema_ms();
+    let (current_scale, scaled_width, scaled_height) = if state.enabled {
+        let (sw, sh) = state.controller.scaled_dimensions(base_w, base_h);
+        (state.controller.scale(), sw, sh)
     } else {
         let even_w = (base_w & !1).max(chromaticity_render::gpu_cost::MIN_SCALED_DIMENSION);
         let even_h = (base_h & !1).max(chromaticity_render::gpu_cost::MIN_SCALED_DIMENSION);
         (1.0_f32, even_w, even_h)
     };
 
-    Ok(GpuCostTelemetryDto {
+    GpuCostTelemetryDto {
         tier,
         ema_ms,
         current_scale,
         scaled_width,
         scaled_height,
-        adaptive_enabled,
-    })
+        adaptive_enabled: state.enabled,
+    }
+}
+
+/// Inner implementation for [`get_gpu_cost_telemetry`], unit-testable without
+/// a Tauri runtime.
+pub fn get_gpu_cost_telemetry_impl(app: &AppState) -> Result<GpuCostTelemetryDto, String> {
+    let state = match app.adaptive_scale.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    Ok(build_gpu_cost_telemetry(&state))
 }
 
 /// Inner implementation for [`set_adaptive_scale_enabled`], unit-testable
@@ -210,8 +210,12 @@ pub fn set_adaptive_scale_enabled_impl(
     app: &AppState,
     enabled: bool,
 ) -> Result<GpuCostTelemetryDto, String> {
-    app.adaptive_scale_enabled.store(enabled, Ordering::Relaxed);
-    get_gpu_cost_telemetry_impl(app)
+    let mut state = match app.adaptive_scale.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    state.enabled = enabled;
+    Ok(build_gpu_cost_telemetry(&state))
 }
 
 /// Inner implementation for [`get_compositor_capabilities`], unit-testable
@@ -548,30 +552,197 @@ const YOUTUBE_PROXY_MAX_HEADER_LINES: usize = 64;
 const YOUTUBE_PROXY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const YOUTUBE_PROXY_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Best-effort join timeout for the YouTube proxy accept thread on shutdown/drop.
+const YOUTUBE_PROXY_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Polling cadence inside [`YouTubeProxyState::shutdown`].
+const YOUTUBE_PROXY_JOIN_POLL_STEP: Duration = Duration::from_millis(10);
+
+/// Cached upstream stream metadata registered on the local YouTube media proxy.
 #[derive(Debug, Clone)]
-struct ProxiedYouTubeStream {
+pub struct ProxiedYouTubeStream {
     upstream_url: String,
     total_len: u64,
     inserted_at: Instant,
 }
 
-struct YouTubeProxyServer {
-    port: u16,
-    session_token: String,
-    streams: Arc<Mutex<HashMap<String, ProxiedYouTubeStream>>>,
-    shutdown: Arc<AtomicBool>,
+type ProxiedYouTubeStreamMap = Arc<Mutex<HashMap<String, ProxiedYouTubeStream>>>;
+type RunningProxyHandle = (u16, String, ProxiedYouTubeStreamMap);
+
+/// Explicit lifecycle state machine for the localhost YouTube Range-clamping
+/// media proxy server owned by [`AppState`] (R-M9).
+#[derive(Default)]
+pub enum YouTubeProxyState {
+    /// Proxy accept loop has not been started or has been shut down.
+    #[default]
+    Stopped,
+    /// Proxy listener is bound on `127.0.0.1:<port>` with an active accept thread.
+    Running {
+        port: u16,
+        session_token: String,
+        streams: ProxiedYouTubeStreamMap,
+        stop: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    },
 }
 
-static YOUTUBE_PROXY: OnceLock<Result<YouTubeProxyServer, String>> = OnceLock::new();
+impl std::fmt::Debug for YouTubeProxyState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stopped => f.write_str("YouTubeProxyState::Stopped"),
+            Self::Running {
+                port, stop, thread, ..
+            } => f
+                .debug_struct("YouTubeProxyState::Running")
+                .field("port", port)
+                .field("stop_signalled", &stop.load(Ordering::Acquire))
+                .field("thread_alive", &thread.is_some())
+                .finish(),
+        }
+    }
+}
+
+impl YouTubeProxyState {
+    /// Deterministic state label for diagnostics.
+    #[must_use]
+    pub fn state_name(&self) -> &'static str {
+        match self {
+            Self::Stopped => "stopped",
+            Self::Running { .. } => "running",
+        }
+    }
+
+    /// Return `true` iff the localhost proxy listener is currently running.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        matches!(self, Self::Running { .. })
+    }
+
+    /// Return the bound loopback port when running.
+    #[must_use]
+    pub fn port(&self) -> Option<u16> {
+        match self {
+            Self::Running { port, .. } => Some(*port),
+            Self::Stopped => None,
+        }
+    }
+
+    /// Ensure the localhost proxy is running and return `(port, session_token, streams)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the loopback TCP listener cannot bind or the accept
+    /// thread cannot be spawned.
+    pub(crate) fn ensure_running(&mut self) -> Result<RunningProxyHandle, String> {
+        if let Self::Running {
+            port,
+            session_token,
+            streams,
+            ..
+        } = self
+        {
+            return Ok((*port, session_token.clone(), Arc::clone(streams)));
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|err| format!("failed to bind YouTube media proxy: {err}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|err| format!("failed to read YouTube media proxy port: {err}"))?
+            .port();
+        let session_token = generate_proxy_session_token();
+        let streams: Arc<Mutex<HashMap<String, ProxiedYouTubeStream>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let active_conns = Arc::new(AtomicUsize::new(0));
+
+        let streams_bg = Arc::clone(&streams);
+        let stop_bg = Arc::clone(&stop);
+        let token_bg = session_token.clone();
+        let thread = std::thread::Builder::new()
+            .name("chromaticity-yt-proxy".to_string())
+            .spawn(move || {
+                for mut incoming in listener.incoming().flatten() {
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+                    if prev >= YOUTUBE_PROXY_MAX_CONCURRENT_REQUESTS {
+                        active_conns.fetch_sub(1, Ordering::AcqRel);
+                        let _ = incoming.set_write_timeout(Some(Duration::from_millis(200)));
+                        let _ = incoming.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        continue;
+                    }
+                    let guard = ActiveConnGuard(Arc::clone(&active_conns));
+                    let streams_conn = Arc::clone(&streams_bg);
+                    let token_conn = token_bg.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("chromaticity-yt-proxy-req".to_string())
+                        .spawn(move || {
+                            let _guard = guard;
+                            handle_youtube_proxy_connection(incoming, &streams_conn, &token_conn);
+                        });
+                }
+            })
+            .map_err(|err| format!("failed to spawn YouTube media proxy thread: {err}"))?;
+        eprintln!("[chromaticity][youtube] local media proxy listening on 127.0.0.1:{port}");
+        let streams_ret = Arc::clone(&streams);
+        let token_ret = session_token.clone();
+        *self = Self::Running {
+            port,
+            session_token,
+            streams,
+            stop,
+            thread: Some(thread),
+        };
+        Ok((port, token_ret, streams_ret))
+    }
+
+    /// Signal the accept loop to stop, nudge `accept()` with a bounded loopback
+    /// connect, and join the accept thread cleanly. Idempotent when already `Stopped`.
+    pub fn shutdown(&mut self) {
+        self.stop_running();
+        *self = Self::Stopped;
+    }
+
+    fn stop_running(&mut self) {
+        if let Self::Running {
+            port, stop, thread, ..
+        } = self
+        {
+            stop.store(true, Ordering::Release);
+            if let Some(handle) = thread.take() {
+                // Nudge the blocking accept() with a bounded timeout so exit can never hang.
+                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], *port));
+                let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+                let deadline = Instant::now() + YOUTUBE_PROXY_JOIN_TIMEOUT;
+                while Instant::now() < deadline {
+                    if handle.is_finished() {
+                        let _ = handle.join();
+                        return;
+                    }
+                    std::thread::sleep(YOUTUBE_PROXY_JOIN_POLL_STEP);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for YouTubeProxyState {
+    fn drop(&mut self) {
+        self.stop_running();
+    }
+}
 
 /// Shut down the local YouTube media proxy accept loop cleanly on app exit.
-pub fn shutdown_youtube_proxy() {
-    if let Some(Ok(server)) = YOUTUBE_PROXY.get() {
-        server.shutdown.store(true, Ordering::Release);
-        // Nudge the blocking accept() with a bounded timeout so exit can never hang.
-        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], server.port));
-        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
-    }
+pub fn shutdown_youtube_proxy(app: &AppState) {
+    let mut guard = match app.youtube_proxy.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    guard.shutdown();
 }
 
 /// Generate a per-session unpredictable hex token using OS-seeded `RandomState` + time + PID.
@@ -1112,70 +1283,22 @@ fn handle_youtube_proxy_connection(
     let _ = stream.write_all(resp.as_bytes());
 }
 
-fn ensure_youtube_proxy() -> Result<&'static YouTubeProxyServer, String> {
-    let init = YOUTUBE_PROXY.get_or_init(|| {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .map_err(|err| format!("failed to bind YouTube media proxy: {err}"))?;
-        let port = listener
-            .local_addr()
-            .map_err(|err| format!("failed to read YouTube media proxy port: {err}"))?
-            .port();
-        let session_token = generate_proxy_session_token();
-        let streams: Arc<Mutex<HashMap<String, ProxiedYouTubeStream>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let active_conns = Arc::new(AtomicUsize::new(0));
-
-        let streams_bg = Arc::clone(&streams);
-        let shutdown_bg = Arc::clone(&shutdown);
-        let token_bg = session_token.clone();
-        std::thread::Builder::new()
-            .name("chromaticity-yt-proxy".to_string())
-            .spawn(move || {
-                for mut incoming in listener.incoming().flatten() {
-                    if shutdown_bg.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let prev = active_conns.fetch_add(1, Ordering::AcqRel);
-                    if prev >= YOUTUBE_PROXY_MAX_CONCURRENT_REQUESTS {
-                        active_conns.fetch_sub(1, Ordering::AcqRel);
-                        let _ = incoming.set_write_timeout(Some(Duration::from_millis(200)));
-                        let _ = incoming.write_all(
-                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        );
-                        continue;
-                    }
-                    let guard = ActiveConnGuard(Arc::clone(&active_conns));
-                    let streams_conn = Arc::clone(&streams_bg);
-                    let token_conn = token_bg.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("chromaticity-yt-proxy-req".to_string())
-                        .spawn(move || {
-                            let _guard = guard;
-                            handle_youtube_proxy_connection(incoming, &streams_conn, &token_conn);
-                        });
-                }
-            })
-            .map_err(|err| format!("failed to spawn YouTube media proxy thread: {err}"))?;
-        eprintln!("[chromaticity][youtube] local media proxy listening on 127.0.0.1:{port}");
-        Ok(YouTubeProxyServer {
-            port,
-            session_token,
-            streams,
-            shutdown,
-        })
-    });
-    match init {
-        Ok(server) => Ok(server),
-        Err(msg) => Err(msg.clone()),
-    }
+fn ensure_youtube_proxy(app: &AppState) -> Result<RunningProxyHandle, String> {
+    let mut guard = match app.youtube_proxy.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    guard.ensure_running()
 }
 
 /// Resolve a direct playable HTTPS video stream URL for a validated YouTube
 /// video ID using `yt-dlp` and expose it through Chromaticity's localhost
 /// Range-clamping proxy (`127.0.0.1`) so WKWebView/AVFoundation never hits
 /// `403 Forbidden` on open-ended Range requests and canvas capture stays CORS-clean.
-pub fn resolve_youtube_stream_impl(video_id: &str) -> Result<YouTubeStreamDto, String> {
+pub fn resolve_youtube_stream_impl(
+    app: &AppState,
+    video_id: &str,
+) -> Result<YouTubeStreamDto, String> {
     let trimmed = video_id.trim();
     if !is_valid_youtube_video_id(trimmed) {
         return Err("invalid YouTube video ID (expected 11 characters)".to_string());
@@ -1231,9 +1354,9 @@ pub fn resolve_youtube_stream_impl(video_id: &str) -> Result<YouTubeStreamDto, S
         return Ok(resolved);
     }
     let total_len = probe_upstream_content_length(&resolved.stream_url)?;
-    let proxy = ensure_youtube_proxy()?;
+    let (proxy_port, proxy_token, proxy_streams) = ensure_youtube_proxy(app)?;
     {
-        let mut map = match proxy.streams.lock() {
+        let mut map = match proxy_streams.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
@@ -1255,13 +1378,11 @@ pub fn resolve_youtube_stream_impl(video_id: &str) -> Result<YouTubeStreamDto, S
             },
         );
     }
-    resolved.stream_url = format!(
-        "http://127.0.0.1:{}/video/{}/{trimmed}.mp4",
-        proxy.port, proxy.session_token
-    );
+    resolved.stream_url =
+        format!("http://127.0.0.1:{proxy_port}/video/{proxy_token}/{trimmed}.mp4",);
     eprintln!(
-        "[chromaticity][youtube] resolved {trimmed}: {} ({total_len} bytes via 127.0.0.1:{}/video/[REDACTED]/{trimmed}.mp4)",
-        resolved.title, proxy.port
+        "[chromaticity][youtube] resolved {trimmed}: {} ({total_len} bytes via 127.0.0.1:{proxy_port}/video/[REDACTED]/{trimmed}.mp4)",
+        resolved.title
     );
     Ok(resolved)
 }
@@ -1270,8 +1391,11 @@ pub fn resolve_youtube_stream_impl(video_id: &str) -> Result<YouTubeStreamDto, S
 /// `Mix.svelte` can render it in a native `<video>` element (bypassing
 /// WKWebView iframe Error 153 and enabling direct canvas compositing).
 #[tauri::command]
-pub fn resolve_youtube_stream(video_id: String) -> Result<YouTubeStreamDto, String> {
-    resolve_youtube_stream_impl(&video_id)
+pub fn resolve_youtube_stream(
+    app_state: State<'_, AppState>,
+    video_id: String,
+) -> Result<YouTubeStreamDto, String> {
+    resolve_youtube_stream_impl(app_state.inner(), &video_id)
 }
 
 /// Serializable chroma-key filter parameters for [`MixProgramLayerDto`].
@@ -1711,10 +1835,11 @@ mod mix_ipc_tests {
 
     #[test]
     fn youtube_video_id_validation_and_output_parsing() {
+        let app = AppState::new();
         assert!(is_valid_youtube_video_id("8aBvuRwcbds"));
         assert!(!is_valid_youtube_video_id("short"));
         assert!(!is_valid_youtube_video_id("8aBvuRwcbds;rm"));
-        assert!(resolve_youtube_stream_impl("bad;id").is_err());
+        assert!(resolve_youtube_stream_impl(&app, "bad;id").is_err());
 
         let parsed = parse_yt_dlp_output(
             "8aBvuRwcbds",
@@ -1728,6 +1853,31 @@ mod mix_ipc_tests {
             "https://rr3.googlevideo.com/videoplayback?itag=18"
         );
         assert!(parse_yt_dlp_output("8aBvuRwcbds", "Title only\n").is_err());
+    }
+
+    #[test]
+    fn youtube_proxy_state_transitions_start_reuse_and_shutdown_cleanly() {
+        let app = AppState::new();
+        assert_eq!(app.youtube_proxy.lock().unwrap().state_name(), "stopped");
+        assert!(!app.youtube_proxy.lock().unwrap().is_running());
+
+        let (port1, token1, _streams1) = ensure_youtube_proxy(&app).expect("start proxy");
+        assert!(port1 > 0);
+        assert!(!token1.is_empty());
+        assert_eq!(app.youtube_proxy.lock().unwrap().state_name(), "running");
+        assert_eq!(app.youtube_proxy.lock().unwrap().port(), Some(port1));
+
+        // Second call reuses the running listener and session token.
+        let (port2, token2, _streams2) = ensure_youtube_proxy(&app).expect("reuse proxy");
+        assert_eq!(port1, port2);
+        assert_eq!(token1, token2);
+
+        // Explicit shutdown stops and joins cleanly, and is idempotent.
+        shutdown_youtube_proxy(&app);
+        assert_eq!(app.youtube_proxy.lock().unwrap().state_name(), "stopped");
+        assert!(app.youtube_proxy.lock().unwrap().port().is_none());
+        shutdown_youtube_proxy(&app);
+        assert_eq!(app.youtube_proxy.lock().unwrap().state_name(), "stopped");
     }
 
     fn sample_layer_dto(id: &str, blend_mode: &str) -> MixLayerSpecDto {

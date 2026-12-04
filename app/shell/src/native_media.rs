@@ -206,12 +206,48 @@ fn validate_stream_url(url: &str) -> Result<(), String> {
 /// Sequence number and tightly-packed RGBA8 bytes of one decoded video frame.
 type DecodedVideoFrame = (u64, Arc<Vec<u8>>);
 
+/// Explicit lifecycle state of a background native media stream
+/// ([`FfmpegVideoDecoder`] or [`NativeWebcamCapture`]) (R-M7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaStreamState {
+    /// Stream worker is actively decoding or capturing frames.
+    Running,
+    /// Stream reached end-of-file cleanly without an explicit stop request.
+    Eof,
+    /// Stream terminated due to an I/O, decoder, or device error.
+    Faulted(String),
+    /// Stream was explicitly stopped by its owner.
+    Stopped,
+}
+
+impl MediaStreamState {
+    /// Deterministic state label for diagnostics.
+    #[must_use]
+    pub fn state_name(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Eof => "eof",
+            Self::Faulted(_) => "faulted",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
+fn set_stream_state(slot: &Mutex<MediaStreamState>, next: MediaStreamState) {
+    let mut guard = match slot.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    *guard = next;
+}
+
 /// Background `ffmpeg` rawvideo (`rgba`) decoder for a single Mix video or
 /// YouTube layer.
 pub struct FfmpegVideoDecoder {
     source: VideoSource,
     size: (u32, u32),
     latest: Arc<Mutex<Option<DecodedVideoFrame>>>,
+    state: Arc<Mutex<MediaStreamState>>,
     stop: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
     thread: Option<JoinHandle<()>>,
@@ -292,33 +328,43 @@ impl FfmpegVideoDecoder {
         let mut spawned = cmd
             .spawn()
             .map_err(|err| format!("failed to spawn ffmpeg rawvideo decoder: {err}"))?;
-        let stdout = spawned
-            .stdout
-            .take()
-            .ok_or_else(|| "ffmpeg rawvideo stdout pipe unavailable".to_string())?;
+        let Some(stdout) = spawned.stdout.take() else {
+            let _ = spawned.kill();
+            let _ = spawned.wait();
+            return Err("ffmpeg rawvideo stdout pipe unavailable".to_string());
+        };
 
         let latest = Arc::new(Mutex::new(None));
+        let state = Arc::new(Mutex::new(MediaStreamState::Running));
         let stop = Arc::new(AtomicBool::new(false));
         let child = Arc::new(Mutex::new(Some(spawned)));
 
         let thread = {
             let latest = Arc::clone(&latest);
-            let stop = Arc::clone(&stop);
-            let child = Arc::clone(&child);
+            let state = Arc::clone(&state);
+            let stop_for_thread = Arc::clone(&stop);
+            let child_for_thread = Arc::clone(&child);
             let frame_len = (w as usize) * (h as usize) * 4;
-            std::thread::Builder::new()
+            match std::thread::Builder::new()
                 .name("chromaticity-ffmpeg-video".into())
                 .spawn(move || {
-                    read_rawvideo_loop(stdout, frame_len, &latest, &stop);
+                    read_rawvideo_loop(stdout, frame_len, &latest, &state, &stop_for_thread);
+                    kill_and_reap(&child_for_thread);
+                }) {
+                Ok(t) => t,
+                Err(err) => {
+                    stop.store(true, Ordering::Release);
                     kill_and_reap(&child);
-                })
-                .map_err(|err| format!("failed to spawn ffmpeg reader thread: {err}"))?
+                    return Err(format!("failed to spawn ffmpeg reader thread: {err}"));
+                }
+            }
         };
 
         Ok(Self {
             source,
             size: (w, h),
             latest,
+            state,
             stop,
             child,
             thread: Some(thread),
@@ -337,6 +383,15 @@ impl FfmpegVideoDecoder {
         self.size
     }
 
+    /// Current lifecycle state of the background decoder stream.
+    #[must_use]
+    pub fn state(&self) -> MediaStreamState {
+        match self.state.lock() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        }
+    }
+
     /// Clone the newest decoded `(seq, Arc<Vec<u8>>)` RGBA8 frame, if any.
     #[must_use]
     pub fn latest(&self) -> Option<(u64, Arc<Vec<u8>>)> {
@@ -350,7 +405,8 @@ impl FfmpegVideoDecoder {
 
 impl Drop for FfmpegVideoDecoder {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        set_stream_state(&self.state, MediaStreamState::Stopped);
         kill_and_reap(&self.child);
         if let Some(thread) = self.thread.take() {
             std::thread::spawn(move || {
@@ -371,29 +427,47 @@ fn kill_and_reap(child_slot: &Mutex<Option<Child>>) {
     }
 }
 
-fn read_rawvideo_loop(
-    mut stdout: std::process::ChildStdout,
+fn read_rawvideo_loop<R: Read>(
+    mut stdout: R,
     frame_len: usize,
     latest: &Mutex<Option<DecodedVideoFrame>>,
+    state: &Mutex<MediaStreamState>,
     stop: &AtomicBool,
 ) {
     let mut seq = 0u64;
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Acquire) {
         let mut buf = vec![0u8; frame_len];
-        if stdout.read_exact(&mut buf).is_err() {
-            break;
+        match stdout.read_exact(&mut buf) {
+            Ok(()) => {
+                seq = seq.saturating_add(1);
+                let mut guard = match latest.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                *guard = Some((seq, Arc::new(buf)));
+            }
+            Err(err) => {
+                let next = if stop.load(Ordering::Acquire) {
+                    MediaStreamState::Stopped
+                } else if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                    MediaStreamState::Eof
+                } else {
+                    MediaStreamState::Faulted(err.to_string())
+                };
+                set_stream_state(state, next);
+                return;
+            }
         }
-        seq = seq.saturating_add(1);
-        let mut guard = match latest.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        *guard = Some((seq, Arc::new(buf)));
     }
+    set_stream_state(state, MediaStreamState::Stopped);
 }
 
 /// Sequence number, pixel dimensions, and RGBA8 bytes of one webcam frame.
 type DecodedWebcamFrame = (u64, (u32, u32), Arc<Vec<u8>>);
+
+/// Consecutive webcam frame capture errors before transitioning to
+/// [`MediaStreamState::Faulted`].
+const MAX_CONSECUTIVE_WEBCAM_ERRORS: u32 = 30;
 
 /// Background native webcam capture powered by `nokhwa` (`input-native`:
 /// CoreMediaIO/AVFoundation on macOS, Media Foundation on Windows, V4L2 on
@@ -401,6 +475,7 @@ type DecodedWebcamFrame = (u64, (u32, u32), Arc<Vec<u8>>);
 pub struct NativeWebcamCapture {
     device_index: u32,
     latest: Arc<Mutex<Option<DecodedWebcamFrame>>>,
+    state: Arc<Mutex<MediaStreamState>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -416,11 +491,13 @@ impl NativeWebcamCapture {
     /// to the webview bridge mailbox).
     pub fn start(device_index: u32) -> Result<Self, String> {
         let latest = Arc::new(Mutex::new(None));
+        let state = Arc::new(Mutex::new(MediaStreamState::Running));
         let stop = Arc::new(AtomicBool::new(false));
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
         let thread = {
             let latest = Arc::clone(&latest);
+            let state = Arc::clone(&state);
             let stop = Arc::clone(&stop);
             std::thread::Builder::new()
                 .name("chromaticity-nokhwa-webcam".into())
@@ -435,23 +512,43 @@ impl NativeWebcamCapture {
                         match nokhwa::Camera::new(CameraIndex::Index(device_index), requested) {
                             Ok(cam) => cam,
                             Err(err) => {
-                                let _ = init_tx
-                                    .send(Err(format!("nokhwa open camera {device_index}: {err}")));
+                                let msg = format!("nokhwa open camera {device_index}: {err}");
+                                set_stream_state(&state, MediaStreamState::Faulted(msg.clone()));
+                                let _ = init_tx.send(Err(msg));
                                 return;
                             }
                         };
                     if let Err(err) = camera.open_stream() {
-                        let _ =
-                            init_tx.send(Err(format!("nokhwa start stream {device_index}: {err}")));
+                        let msg = format!("nokhwa start stream {device_index}: {err}");
+                        set_stream_state(&state, MediaStreamState::Faulted(msg.clone()));
+                        let _ = init_tx.send(Err(msg));
                         return;
                     }
                     let _ = init_tx.send(Ok(()));
 
                     let mut seq = 0u64;
-                    while !stop.load(Ordering::Relaxed) {
-                        let Ok(frame) = camera.frame() else {
-                            std::thread::sleep(std::time::Duration::from_millis(16));
-                            continue;
+                    let mut consecutive_errors = 0u32;
+                    while !stop.load(Ordering::Acquire) {
+                        let frame = match camera.frame() {
+                            Ok(f) => {
+                                consecutive_errors = 0;
+                                f
+                            }
+                            Err(err) => {
+                                consecutive_errors = consecutive_errors.saturating_add(1);
+                                if consecutive_errors >= MAX_CONSECUTIVE_WEBCAM_ERRORS {
+                                    set_stream_state(
+                                        &state,
+                                        MediaStreamState::Faulted(format!(
+                                            "nokhwa frame capture failed ({consecutive_errors} consecutive errors): {err}"
+                                        )),
+                                    );
+                                    let _ = camera.stop_stream();
+                                    return;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(16));
+                                continue;
+                            }
                         };
                         if let Ok(img) = frame.decode_image::<RgbAFormat>() {
                             let dims = img.dimensions();
@@ -464,6 +561,7 @@ impl NativeWebcamCapture {
                             *guard = Some((seq, dims, bytes));
                         }
                     }
+                    set_stream_state(&state, MediaStreamState::Stopped);
                     let _ = camera.stop_stream();
                 })
                 .map_err(|err| format!("spawn nokhwa webcam thread: {err}"))?
@@ -473,12 +571,20 @@ impl NativeWebcamCapture {
             Ok(Ok(())) => Ok(Self {
                 device_index,
                 latest,
+                state,
                 stop,
                 thread: Some(thread),
             }),
-            Ok(Err(err)) => Err(err),
+            Ok(Err(err)) => {
+                let _ = thread.join();
+                Err(err)
+            }
             Err(_) => {
-                stop.store(true, Ordering::Relaxed);
+                stop.store(true, Ordering::Release);
+                set_stream_state(
+                    &state,
+                    MediaStreamState::Faulted("nokhwa camera initialization timed out".into()),
+                );
                 Err("nokhwa camera initialization timed out".into())
             }
         }
@@ -488,6 +594,15 @@ impl NativeWebcamCapture {
     #[must_use]
     pub fn device_index(&self) -> u32 {
         self.device_index
+    }
+
+    /// Current lifecycle state of the webcam capture stream.
+    #[must_use]
+    pub fn state(&self) -> MediaStreamState {
+        match self.state.lock() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        }
     }
 
     /// Clone the newest decoded `(seq, (w, h), Arc<Vec<u8>>)` RGBA8 frame, if any.
@@ -505,7 +620,8 @@ impl NativeWebcamCapture {
 
 impl Drop for NativeWebcamCapture {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        set_stream_state(&self.state, MediaStreamState::Stopped);
         if let Some(thread) = self.thread.take() {
             std::thread::spawn(move || {
                 let _ = thread.join();
@@ -521,12 +637,15 @@ mod tests {
     //! static image (PNG/RGBA), and ffmpeg rawvideo decoders produce valid
     //! straight-alpha RGBA8 frames for the Mix program compositor.
 
+    use std::io;
     use std::process::Command;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
 
     use super::{
-        FfmpegVideoDecoder, TextRenderer, VideoSource, decode_image_file, is_supported_image_path,
-        validate_stream_url,
+        FfmpegVideoDecoder, MediaStreamState, TextRenderer, VideoSource, decode_image_file,
+        is_supported_image_path, read_rawvideo_loop, validate_stream_url,
     };
 
     #[test]
@@ -638,5 +757,60 @@ mod tests {
             "center pixel should be opaque blue, got {:?}",
             &bytes[center..center + 4]
         );
+    }
+
+    #[test]
+    fn read_rawvideo_loop_reports_eof_after_clean_stream_end() {
+        let data = vec![42u8; 16]; // 1 frame of 16 bytes, then EOF.
+        let latest = Mutex::new(None);
+        let state = Mutex::new(MediaStreamState::Running);
+        let stop = AtomicBool::new(false);
+
+        read_rawvideo_loop(io::Cursor::new(data), 16, &latest, &state, &stop);
+
+        assert_eq!(*state.lock().unwrap(), MediaStreamState::Eof);
+        assert_eq!(state.lock().unwrap().state_name(), "eof");
+        let (seq, frame) = latest.lock().unwrap().clone().expect("one frame decoded");
+        assert_eq!(seq, 1);
+        assert_eq!(frame.len(), 16);
+    }
+
+    #[test]
+    fn read_rawvideo_loop_reports_faulted_on_io_error() {
+        struct BrokenPipeReader;
+        impl io::Read for BrokenPipeReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "decoder pipe broken",
+                ))
+            }
+        }
+
+        let latest = Mutex::new(None);
+        let state = Mutex::new(MediaStreamState::Running);
+        let stop = AtomicBool::new(false);
+
+        read_rawvideo_loop(BrokenPipeReader, 16, &latest, &state, &stop);
+
+        let final_state = state.lock().unwrap().clone();
+        assert_eq!(final_state.state_name(), "faulted");
+        assert!(
+            matches!(final_state, MediaStreamState::Faulted(msg) if msg.contains("decoder pipe broken")),
+            "expected Faulted with error detail"
+        );
+    }
+
+    #[test]
+    fn read_rawvideo_loop_reports_stopped_when_stop_flag_is_set() {
+        let data = vec![0u8; 32];
+        let latest = Mutex::new(None);
+        let state = Mutex::new(MediaStreamState::Running);
+        let stop = AtomicBool::new(true);
+
+        read_rawvideo_loop(io::Cursor::new(data), 16, &latest, &state, &stop);
+
+        assert_eq!(*state.lock().unwrap(), MediaStreamState::Stopped);
+        assert!(latest.lock().unwrap().is_none());
     }
 }

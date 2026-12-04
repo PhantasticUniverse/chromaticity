@@ -334,6 +334,67 @@ impl BroadcastAudio {
     }
 }
 
+/// Best-effort join timeout for the broadcast-audio thread on shutdown/drop.
+const BROADCAST_AUDIO_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Polling cadence inside [`BroadcastAudioHandle::shutdown`].
+const BROADCAST_AUDIO_JOIN_POLL_STEP: Duration = Duration::from_millis(10);
+
+/// Drop-guarded handle owning the spawned broadcast-audio thread and its
+/// shutdown signal (R-M5).
+pub struct BroadcastAudioHandle {
+    join: Option<JoinHandle<()>>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for BroadcastAudioHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BroadcastAudioHandle")
+            .field("running", &self.join.is_some())
+            .field("shutdown_signalled", &self.shutdown.load(Ordering::Acquire))
+            .finish()
+    }
+}
+
+impl BroadcastAudioHandle {
+    /// Wrap a spawned broadcast-audio thread and its shutdown flag.
+    #[must_use]
+    pub fn new(join: JoinHandle<()>, shutdown: Arc<AtomicBool>) -> Self {
+        Self {
+            join: Some(join),
+            shutdown,
+        }
+    }
+
+    /// Borrow the shutdown flag observed by the thread.
+    #[must_use]
+    pub fn shutdown_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shutdown)
+    }
+
+    /// Signal the broadcast-audio thread to exit and perform a bounded join.
+    /// Idempotent when called more than once.
+    pub fn shutdown(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(handle) = self.join.take() {
+            let deadline = Instant::now() + BROADCAST_AUDIO_JOIN_TIMEOUT;
+            while Instant::now() < deadline {
+                if handle.is_finished() {
+                    let _ = handle.join();
+                    return;
+                }
+                std::thread::sleep(BROADCAST_AUDIO_JOIN_POLL_STEP);
+            }
+        }
+    }
+}
+
+impl Drop for BroadcastAudioHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 /// Run [`BroadcastAudio::step`] every 10 ms until `shutdown` is set. A
 /// late wake-up runs the missed blocks back to back, up to 50 ms; beyond
 /// that the clock resynchronises (the gap is padded by the sinks).
@@ -341,8 +402,9 @@ impl BroadcastAudio {
 /// # Errors
 ///
 /// Returns the spawn error if the thread cannot be created.
-pub fn spawn(app: AppHandle, shutdown: Arc<AtomicBool>) -> std::io::Result<JoinHandle<()>> {
-    std::thread::Builder::new()
+pub fn spawn(app: AppHandle, shutdown: Arc<AtomicBool>) -> std::io::Result<BroadcastAudioHandle> {
+    let shutdown_for_thread = Arc::clone(&shutdown);
+    let join = std::thread::Builder::new()
         .name("chromaticity-broadcast-audio".into())
         .spawn(move || {
             let period = Duration::from_millis(10);
@@ -351,7 +413,7 @@ pub fn spawn(app: AppHandle, shutdown: Arc<AtomicBool>) -> std::io::Result<JoinH
             let mut next = Instant::now() + period;
             let log_stats = std::env::var("CHROMA_AUDIO_STATS").is_ok_and(|v| v == "1");
             let mut next_log = Instant::now() + Duration::from_secs(5);
-            while !shutdown.load(Ordering::Acquire) {
+            while !shutdown_for_thread.load(Ordering::Acquire) {
                 if log_stats && Instant::now() >= next_log {
                     next_log += Duration::from_secs(5);
                     let state = app.state::<crate::state::AppState>();
@@ -374,7 +436,8 @@ pub fn spawn(app: AppHandle, shutdown: Arc<AtomicBool>) -> std::io::Result<JoinH
                 );
                 next += period;
             }
-        })
+        })?;
+    Ok(BroadcastAudioHandle::new(join, shutdown))
 }
 
 /// One `CHROMA_AUDIO_STATS=1` line: tap counters and the live meters.
@@ -416,6 +479,9 @@ fn log_stats_line(audio: &BroadcastAudio, mixer: &Mutex<BroadcastMixer>) {
 #[cfg(test)]
 #[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod tests {
+    //! Evidence: EV-AUDIO-ROUTING-MATRIX (T1) — broadcast audio mixer clock,
+    //! drift steering, sink routing, and Drop-guarded thread shutdown.
+
     use super::*;
     use chromaticity_audio::mixer::BusConfig;
 
@@ -682,5 +748,41 @@ mod tests {
         assert!(silent.iter().all(|&v| v == 0.0));
         assert_eq!(audio.tap.stats().underrun_frames as usize, BLOCK_FRAMES);
         assert_eq!(audio.blocks(), 3);
+    }
+
+    #[test]
+    fn broadcast_audio_handle_drop_signals_and_joins_within_timeout() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_for_thread = Arc::clone(&shutdown);
+        let ticks = Arc::new(AtomicU64::new(0));
+        let ticks_for_thread = Arc::clone(&ticks);
+
+        let join = std::thread::Builder::new()
+            .name("test-broadcast-audio-handle".into())
+            .spawn(move || {
+                while !shutdown_for_thread.load(Ordering::Acquire) {
+                    ticks_for_thread.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+            .unwrap();
+        let handle = BroadcastAudioHandle::new(join, Arc::clone(&shutdown));
+        let observed_flag = handle.shutdown_flag();
+        assert!(!observed_flag.load(Ordering::Acquire));
+
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(ticks.load(Ordering::Relaxed) > 0);
+
+        let started = Instant::now();
+        drop(handle);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "BroadcastAudioHandle::drop should join promptly"
+        );
+        assert!(observed_flag.load(Ordering::Acquire));
+
+        let post = ticks.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(post, ticks.load(Ordering::Relaxed));
     }
 }
