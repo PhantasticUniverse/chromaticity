@@ -23,7 +23,8 @@ export const DEV_MODE_BUFFER_STORAGE_KEY = 'chromaticity.devMode.buffer.v1';
 export const DEV_LOG_MAX_ENTRIES = 2000;
 export const DEV_LOG_PERSISTED_TAIL = 250;
 
-const SENSITIVE_KEY_PATTERN = /key|token|secret|password|auth/i;
+const SENSITIVE_KEY_PATTERN =
+  /key|token|secret|password|passphrase|authorization|credential|auth_?(?:header|token|key|pass)/i;
 const REDACTED_VALUE = '[REDACTED]';
 
 export type DevModeState =
