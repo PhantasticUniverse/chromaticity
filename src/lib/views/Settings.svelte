@@ -97,6 +97,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import { audioDevicesStore } from '../stores/audioDevices.svelte';
   import { audioSnapshotStore } from '../stores/audioSnapshot.svelte';
   import { consoleStore } from '../stores/console.svelte';
+  import { devSessionLogStore } from '../stores/devSessionLog.svelte';
   import { loadedSceneStore } from '../stores/loadedScene.svelte';
   import { midiStore } from '../stores/midiStore.svelte';
   import { sceneFeedbackStore } from '../stores/sceneFeedback.svelte';
@@ -292,6 +293,19 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       value: 'Planned',
     },
   ]);
+
+  async function handleExportDevSessionLog(): Promise<void> {
+    let shellMachines: Record<string, unknown> | null = null;
+    try {
+      const result = await invoke<Record<string, unknown> | null | undefined>(
+        'inspect_state_machines',
+      );
+      shellMachines = result ?? null;
+    } catch {
+      shellMachines = null;
+    }
+    devSessionLogStore.downloadReport(shellMachines);
+  }
 
   /* ----- Audio Device — persisted via settingsStore -----
    * The form fields below read live from `settingsStore.snapshot.audio`
@@ -2045,6 +2059,59 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       <p class="settings__hint">
         System telemetry and adapter health metrics for live performance troubleshooting.
       </p>
+
+      <div class="settings__dev-mode" data-testid="settings-dev-mode-card">
+        <div class="settings__dev-mode-header">
+          <div class="settings__dev-mode-title-group">
+            <span class="settings__dev-mode-title">Dev Mode — Session Diagnostics Logger</span>
+            <span
+              class="settings__dev-mode-status"
+              class:active={devSessionLogStore.isEnabled}
+              data-testid="settings-dev-mode-status"
+            >
+              {devSessionLogStore.isEnabled
+                ? `Active · ${devSessionLogStore.entryCount} events`
+                : 'Off'}
+            </span>
+          </div>
+          <button
+            type="button"
+            class="settings__pill-toggle"
+            class:on={devSessionLogStore.isEnabled}
+            aria-pressed={devSessionLogStore.isEnabled}
+            aria-label="Dev mode session logging"
+            data-testid="settings-dev-mode-toggle"
+            onclick={() => devSessionLogStore.toggle()}
+          >
+            <span class="settings__pill-thumb"></span>
+          </button>
+        </div>
+        <p class="settings__dev-mode-desc">
+          Records timestamped audio, scene, output, stream, recorder, MIDI, and error events
+          (secrets redacted) for post-session review.
+        </p>
+        <div class="settings__dev-mode-actions">
+          <button
+            type="button"
+            class="settings__btn settings__btn--ghost"
+            data-testid="settings-dev-mode-export"
+            onclick={() => void handleExportDevSessionLog()}
+            title="Download structured JSON session diagnostics report"
+          >
+            <Icon name="save" size={12} /> Export Session Log (.json)
+          </button>
+          <button
+            type="button"
+            class="settings__btn settings__btn--ghost"
+            data-testid="settings-dev-mode-clear"
+            disabled={devSessionLogStore.entryCount === 0}
+            onclick={() => devSessionLogStore.clear()}
+            title="Clear buffered session diagnostic events"
+          >
+            Clear
+          </button>
+        </div>
+      </div>
     </article>
   </aside>
 </section>
@@ -2943,6 +3010,53 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     text-overflow: ellipsis;
     white-space: nowrap;
     min-width: 0;
+  }
+
+  .settings__dev-mode {
+    margin-top: var(--space-md);
+    padding: var(--space-md);
+    border: 1px solid var(--color-line-2);
+    border-radius: var(--radius-md);
+    background: var(--color-bg-2);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-sm);
+  }
+  .settings__dev-mode-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-sm);
+  }
+  .settings__dev-mode-title-group {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .settings__dev-mode-title {
+    font-size: var(--font-size-body-sm);
+    font-weight: 600;
+    color: var(--color-text-1);
+  }
+  .settings__dev-mode-status {
+    font-family: var(--font-family-mono);
+    font-size: var(--font-size-mono-sm);
+    color: var(--color-text-3);
+  }
+  .settings__dev-mode-status.active {
+    color: var(--color-signal-green, var(--color-accent-1));
+  }
+  .settings__dev-mode-desc {
+    margin: 0;
+    font-size: var(--font-size-body-xs, var(--font-size-body-sm));
+    color: var(--color-text-2);
+    line-height: 1.45;
+  }
+  .settings__dev-mode-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-xs);
   }
 
   /* ----- Wave 2.7 Lane SET.D: Reset-to-Defaults button + confirm modal ----- */

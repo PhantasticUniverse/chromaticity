@@ -115,6 +115,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import { untrack } from 'svelte';
 
   import SetupWizard from './components/SetupWizard.svelte';
+  import TwitchChatDock from './components/TwitchChatDock.svelte';
   import ConsoleDrawer from './ConsoleDrawer.svelte';
   import { SETLIST_FIXTURE } from './data/setlist-fixtures';
   import { setControl } from './ipc';
@@ -136,6 +137,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import { snapStore } from './stores/snap.svelte';
   import { stageDockStore } from './stores/stageDock.svelte';
   import { stageOutputStatusStore } from './stores/stageOutputStatus.svelte';
+  import { twitchChatStore } from './stores/twitchChat.svelte';
   import TopBar from './TopBar.svelte';
   import AudioUniforms from './views/AudioUniforms.svelte';
   import Author from './views/Author.svelte';
@@ -216,6 +218,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   let mixVisited = $state(false);
   const showStageDockToggle = $derived(stageDockStore.isEligibleRoute(routeStore.current));
   const stageDockVisible = $derived(showStageDockToggle && stageDockStore.open);
+  const twitchChatVisible = $derived(twitchChatStore.dockOpen);
   const stageDockKind = $derived(
     sceneKindFromMetadata({
       id: loadedSceneStore.snapshot?.id ?? 'glitch',
@@ -410,6 +413,12 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       label: 'View: Toggle Stage Monitor Dock',
       meta: 'MONITOR',
       onSelect: () => stageDockStore.toggle(),
+    },
+    {
+      id: 'toggle-twitch-chat-dock',
+      label: 'View: Toggle Twitch Chat Dock',
+      meta: 'TWITCH CHAT',
+      onSelect: () => twitchChatStore.toggleDock(),
     },
   ];
 
@@ -644,7 +653,12 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         {/each}
       </nav>
     {/if}
-    <div class="app-shell__workspace" class:app-shell__workspace--docked={stageDockVisible}>
+    <div
+      class="app-shell__workspace"
+      class:app-shell__workspace--docked={stageDockVisible && !twitchChatVisible}
+      class:app-shell__workspace--chat={twitchChatVisible && !stageDockVisible}
+      class:app-shell__workspace--both={stageDockVisible && twitchChatVisible}
+    >
       <div
         class="app-shell__view"
         class:app-shell__view--perform={routeStore.current === 'perform' ||
@@ -761,6 +775,9 @@ SPDX-FileCopyrightText: 2026 Chromaticity
             </button>
           </footer>
         </aside>
+      {/if}
+      {#if twitchChatVisible}
+        <TwitchChatDock />
       {/if}
     </div>
     {#if routeStore.current === 'perform'}
@@ -893,6 +910,12 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }
   .app-shell__workspace--docked {
     grid-template-columns: minmax(0, 1fr) 260px;
+  }
+  .app-shell__workspace--chat {
+    grid-template-columns: minmax(0, 1fr) 310px;
+  }
+  .app-shell__workspace--both {
+    grid-template-columns: minmax(0, 1fr) 260px 310px;
   }
   .app-shell__view {
     overflow: auto;

@@ -127,7 +127,8 @@ export const SETUP_PROFILES: readonly SetupProfileDescriptor[] = [
   {
     id: 'broadcast_mix',
     label: 'Twitch / Broadcast Mix',
-    description: 'Audio input, webcam/compositor layers, 4-bus mixer, fMP4 recorder, and RTMPS.',
+    description:
+      'Audio input, webcam/compositor layers, 4-bus mixer, fMP4 recorder, RTMPS, Twitch Chat Dock, and global Shift+R Replay Buffer.',
     steps: ['audio', 'camera_media', 'broadcast_rec'],
     targetTime: '~60 s',
     launchpadRoute: 'mix',

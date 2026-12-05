@@ -21,6 +21,7 @@
 import { isTauri } from '@tauri-apps/api/core';
 import { untrack } from 'svelte';
 
+import { devSessionLogStore } from './devSessionLog.svelte';
 import {
   closeOutputWindow,
   getOutputWindowStatus,
@@ -105,7 +106,12 @@ export type StageOutputMachine =
 export type RecorderMachine =
   | { readonly kind: 'idle' }
   | { readonly kind: 'starting'; readonly reqSeq: number }
-  | { readonly kind: 'recording'; readonly reqSeq: number }
+  | {
+      readonly kind: 'recording';
+      readonly reqSeq: number;
+      readonly startedAtMs: number;
+      readonly fragmentsWritten: number;
+    }
   | { readonly kind: 'stopping'; readonly reqSeq: number };
 
 export interface StageOutputSnapshot {
@@ -191,6 +197,14 @@ class StageOutputStatusStore {
     return this.recorderState.kind === 'recording';
   }
 
+  get recordingStartedAtMs(): number | null {
+    return this.recorderState.kind === 'recording' ? this.recorderState.startedAtMs : null;
+  }
+
+  get fragmentsWritten(): number {
+    return this.recorderState.kind === 'recording' ? this.recorderState.fragmentsWritten : 0;
+  }
+
   get isRecordingBusy(): boolean {
     return this.recorderState.kind === 'starting' || this.recorderState.kind === 'stopping';
   }
@@ -265,9 +279,15 @@ class StageOutputStatusStore {
       const status = await getOutputWindowStatus();
       if (reqSeq !== this.#outputReqSeq) return;
       this.#applyOutputStatus(status, true);
-    } catch {
+    } catch (err) {
       if (reqSeq !== this.#outputReqSeq) return;
       this.setNativeOutputLive(false);
+      devSessionLogStore.record(
+        'output',
+        'output.error',
+        { action: 'poll', message: err instanceof Error ? err.message : String(err) },
+        'error',
+      );
     }
   }
 
@@ -292,11 +312,25 @@ class StageOutputStatusStore {
       });
       if (reqSeq !== this.#outputReqSeq) return;
       this.#applyOutputStatus(status, false);
-    } catch {
+      if (status.open) {
+        devSessionLogStore.record('output', 'output.open', {
+          fullscreen: status.fullscreen,
+          native: status.native === true,
+          width: status.width,
+          height: status.height,
+        });
+      }
+    } catch (err) {
       if (reqSeq !== this.#outputReqSeq) return;
       untrack(() => {
         this.stageOutputState = { kind: 'closed' };
       });
+      devSessionLogStore.record(
+        'output',
+        'output.error',
+        { action: 'open', message: err instanceof Error ? err.message : String(err) },
+        'error',
+      );
     }
   }
 
@@ -318,7 +352,10 @@ class StageOutputStatusStore {
       const status = await closeOutputWindow();
       if (reqSeq !== this.#outputReqSeq) return;
       this.#applyOutputStatus(status, false);
-    } catch {
+      if (!status.open) {
+        devSessionLogStore.record('output', 'output.close', { prevNative });
+      }
+    } catch (err) {
       if (reqSeq !== this.#outputReqSeq) return;
       untrack(() => {
         this.stageOutputState = {
@@ -328,6 +365,12 @@ class StageOutputStatusStore {
           armedToCloseUntilMs: null,
         };
       });
+      devSessionLogStore.record(
+        'output',
+        'output.error',
+        { action: 'close', message: err instanceof Error ? err.message : String(err) },
+        'error',
+      );
     }
   }
 
@@ -373,8 +416,17 @@ class StageOutputStatusStore {
       const status = await toggleOutputFullscreen();
       if (reqSeq !== this.#outputReqSeq) return;
       this.#applyOutputStatus(status, true);
-    } catch {
+      devSessionLogStore.record('output', 'output.fullscreen', {
+        fullscreen: status.fullscreen,
+      });
+    } catch (err) {
       // Non-fatal in headless / browser preview mode.
+      devSessionLogStore.record(
+        'output',
+        'output.error',
+        { action: 'fullscreen', message: err instanceof Error ? err.message : String(err) },
+        'error',
+      );
     }
   }
 
@@ -409,7 +461,24 @@ class StageOutputStatusStore {
     const status = await getRecorderStatus();
     if (reqSeq !== this.#recorderReqSeq || !status) return;
     untrack(() => {
-      this.recorderState = status.is_recording ? { kind: 'recording', reqSeq } : { kind: 'idle' };
+      if (status.is_recording) {
+        const startedAtMs =
+          this.recorderState.kind === 'recording' ? this.recorderState.startedAtMs : Date.now();
+        const fragmentsWritten =
+          typeof status.fragments_written === 'number' && Number.isFinite(status.fragments_written)
+            ? status.fragments_written
+            : this.recorderState.kind === 'recording'
+              ? this.recorderState.fragmentsWritten
+              : 0;
+        this.recorderState = {
+          kind: 'recording',
+          reqSeq,
+          startedAtMs,
+          fragmentsWritten,
+        };
+      } else {
+        this.recorderState = { kind: 'idle' };
+      }
       if (durationSeq === this.#replayDurationReqSeq) {
         const reported = status.replay_duration_secs ?? status.replay_max_duration_secs;
         if (typeof reported === 'number' && Number.isFinite(reported) && reported > 0) {
@@ -424,6 +493,10 @@ class StageOutputStatusStore {
     if (this.isRecordingBusy) return;
     const reqSeq = ++this.#recorderReqSeq;
     const wasRecording = this.recorderState.kind === 'recording';
+    const prevStartedAtMs =
+      this.recorderState.kind === 'recording' ? this.recorderState.startedAtMs : Date.now();
+    const prevFragmentsWritten =
+      this.recorderState.kind === 'recording' ? this.recorderState.fragmentsWritten : 0;
     untrack(() => {
       this.recorderState = wasRecording
         ? { kind: 'stopping', reqSeq }
@@ -435,15 +508,52 @@ class StageOutputStatusStore {
         : await startRecording(this.recordingQualityState);
       if (reqSeq !== this.#recorderReqSeq) return;
       untrack(() => {
-        this.recorderState = status?.is_recording
-          ? { kind: 'recording', reqSeq }
-          : { kind: 'idle' };
+        if (status?.is_recording) {
+          const fragmentsWritten =
+            typeof status.fragments_written === 'number' &&
+            Number.isFinite(status.fragments_written)
+              ? status.fragments_written
+              : prevFragmentsWritten;
+          this.recorderState = {
+            kind: 'recording',
+            reqSeq,
+            startedAtMs: wasRecording ? prevStartedAtMs : Date.now(),
+            fragmentsWritten,
+          };
+        } else {
+          this.recorderState = { kind: 'idle' };
+        }
       });
-    } catch {
+      if (!wasRecording && status?.is_recording) {
+        devSessionLogStore.record('recorder', 'recorder.start', {
+          quality: this.recordingQualityState,
+        });
+      } else if (wasRecording && !status?.is_recording) {
+        devSessionLogStore.record('recorder', 'recorder.stop', {
+          fragmentsWritten: status?.fragments_written ?? prevFragmentsWritten,
+        });
+      }
+    } catch (err) {
       if (reqSeq !== this.#recorderReqSeq) return;
       untrack(() => {
-        this.recorderState = wasRecording ? { kind: 'recording', reqSeq } : { kind: 'idle' };
+        this.recorderState = wasRecording
+          ? {
+              kind: 'recording',
+              reqSeq,
+              startedAtMs: prevStartedAtMs,
+              fragmentsWritten: prevFragmentsWritten,
+            }
+          : { kind: 'idle' };
       });
+      devSessionLogStore.record(
+        'recorder',
+        'recorder.error',
+        {
+          action: wasRecording ? 'stop' : 'start',
+          message: err instanceof Error ? err.message : String(err),
+        },
+        'error',
+      );
     }
   }
 
@@ -456,7 +566,15 @@ class StageOutputStatusStore {
   setRecording(active: boolean): void {
     const reqSeq = ++this.#recorderReqSeq;
     untrack(() => {
-      this.recorderState = active ? { kind: 'recording', reqSeq } : { kind: 'idle' };
+      if (active) {
+        const startedAtMs =
+          this.recorderState.kind === 'recording' ? this.recorderState.startedAtMs : Date.now();
+        const fragmentsWritten =
+          this.recorderState.kind === 'recording' ? this.recorderState.fragmentsWritten : 0;
+        this.recorderState = { kind: 'recording', reqSeq, startedAtMs, fragmentsWritten };
+      } else {
+        this.recorderState = { kind: 'idle' };
+      }
     });
   }
 
@@ -494,8 +612,10 @@ class StageOutputStatusStore {
       untrack(() => {
         this.replayDurationSecsState = applied;
       });
+      devSessionLogStore.record('recorder', 'replay.duration', { durationSecs: applied });
       return applied;
     }
+    devSessionLogStore.record('recorder', 'replay.duration', { durationSecs });
     return durationSecs;
   }
 
@@ -510,6 +630,11 @@ class StageOutputStatusStore {
     untrack(() => {
       this.lastReplayPathState = result?.path ?? null;
       this.replayState = result !== null ? 'saved' : 'preview';
+    });
+    devSessionLogStore.record('recorder', 'replay.save', {
+      saved: result !== null,
+      gopCount: result?.gop_count ?? 0,
+      bytesWritten: result?.bytes_written ?? 0,
     });
     this.#replayFeedbackTimer = setTimeout(() => {
       this.#replayFeedbackTimer = null;

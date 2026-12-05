@@ -986,4 +986,48 @@ describe('Mix view', () => {
       expect(getByTestId('mix-replay-status')).toHaveTextContent('Replay Saved');
     });
   });
+
+  it('renders the mix-live-stats strip with elapsed time, frames sent, fragments, and replay window when live or recording', async () => {
+    mockGetStreamStatus.mockResolvedValue({
+      state: 'live',
+      is_live: true,
+      protocol: 'rtmps',
+      ingest_url: 'rtmps://live.twitch.tv/app',
+      bitrate_kbps: 6000,
+      width: 1280,
+      height: 720,
+      fps: 30,
+      frames_pushed: 420,
+      encoder: 'h264_videotoolbox',
+      last_error: null,
+    });
+    mockGetRecorderStatus.mockResolvedValue({
+      state: 'recording',
+      is_recording: true,
+      width: 1280,
+      height: 720,
+      started_ms: Date.now(),
+      fragments_written: 12,
+      bytes_written: 2_048_000,
+      replay_gop_count: 10,
+      replay_packet_count: 300,
+      replay_retained_bytes: 128_000,
+      replay_retained_secs: 15,
+      replay_duration_secs: 30,
+      replay_max_duration_secs: 30,
+    });
+
+    const { getByTestId } = render(Mix);
+
+    await waitFor(() => {
+      const strip = getByTestId('mix-live-stats');
+      expect(strip).toHaveAttribute('aria-live', 'off');
+      expect(strip.textContent).toContain('STREAM');
+      expect(strip.textContent).toContain('420f');
+      expect(strip.textContent).toContain('REC');
+      expect(strip.textContent).toContain('12 frag');
+      expect(strip.textContent).toContain('30s replay');
+      expect(strip.textContent).toMatch(/\d{2}:\d{2}:\d{2}/);
+    });
+  });
 });

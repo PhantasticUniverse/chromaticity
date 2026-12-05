@@ -13,6 +13,7 @@ vi.mock('@tauri-apps/api/core', () => ({
   isTauri: isTauriMock,
 }));
 
+import { devSessionLogStore } from './devSessionLog.svelte';
 import {
   GO_LIVE_ARM_WINDOW_MS,
   RECORDING_QUALITY_STORAGE_KEY,
@@ -29,6 +30,7 @@ describe('stageOutputStatusStore', () => {
 
   afterEach(() => {
     stageOutputStatusStore.reset();
+    devSessionLogStore.reset();
     vi.useRealTimers();
   });
 
@@ -230,5 +232,81 @@ describe('stageOutputStatusStore', () => {
       audioBitrateKbps: 256,
     });
     expect(stageOutputStatusStore.isRecording).toBe(true);
+  });
+
+  it('emits output and recorder lifecycle entries into devSessionLogStore when enabled', async () => {
+    isTauriMock.mockReturnValue(true);
+    devSessionLogStore.enable();
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'open_output_window') {
+        return Promise.resolve({
+          open: true,
+          fullscreen: false,
+          width: 1920,
+          height: 1080,
+          native: true,
+        });
+      }
+      if (cmd === 'toggle_output_fullscreen') {
+        return Promise.resolve({
+          open: true,
+          fullscreen: true,
+          width: 1920,
+          height: 1080,
+          native: true,
+        });
+      }
+      if (cmd === 'close_output_window') {
+        return Promise.resolve({
+          open: false,
+          fullscreen: false,
+          width: 0,
+          height: 0,
+          native: false,
+        });
+      }
+      if (cmd === 'start_recording') {
+        return Promise.resolve({ state: 'recording', is_recording: true, fragments_written: 1 });
+      }
+      if (cmd === 'stop_recording') {
+        return Promise.resolve({ state: 'idle', is_recording: false, fragments_written: 5 });
+      }
+      if (cmd === 'set_replay_buffer_duration') {
+        return Promise.resolve(30);
+      }
+      if (cmd === 'save_replay_buffer') {
+        return Promise.resolve({
+          path: '/tmp/replay.mp4',
+          bytes_written: 1024,
+          gop_count: 4,
+          packet_count: 120,
+          duration_90khz: 900_000,
+        });
+      }
+      return Promise.reject(new Error(`unexpected ${cmd}`));
+    });
+
+    await stageOutputStatusStore.openOutput();
+    await stageOutputStatusStore.toggleFullscreen();
+    await stageOutputStatusStore.closeOutput();
+    await stageOutputStatusStore.toggleRecording();
+    expect(stageOutputStatusStore.recordingStartedAtMs).toBeTypeOf('number');
+    await stageOutputStatusStore.toggleRecording();
+    expect(stageOutputStatusStore.recordingStartedAtMs).toBeNull();
+    await stageOutputStatusStore.setReplayDuration(30);
+    await stageOutputStatusStore.saveReplay();
+
+    const events = devSessionLogStore.entries.map((entry) => `${entry.category}:${entry.event}`);
+    expect(events).toEqual(
+      expect.arrayContaining([
+        'output:output.open',
+        'output:output.fullscreen',
+        'output:output.close',
+        'recorder:recorder.start',
+        'recorder:recorder.stop',
+        'recorder:replay.duration',
+        'recorder:replay.save',
+      ]),
+    );
   });
 });

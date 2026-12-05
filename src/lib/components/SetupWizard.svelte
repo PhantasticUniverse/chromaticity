@@ -1573,6 +1573,13 @@ SPDX-FileCopyrightText: 2026 Chromaticity
                 </p>
               {/if}
 
+              <p class="wizard-hint">
+                Operator tips: select <strong>Program Mix</strong> in Mix's Twitch Audio selector,
+                open the <strong>Twitch Chat Dock</strong> via <strong>CHAT</strong> in Mix or the
+                TopBar, and press global <strong>Shift+R</strong> anytime to save a 15s / 30s / 60s Replay
+                Buffer clip.
+              </p>
+
               <div class="wizard-action-row">
                 <button
                   type="button"
@@ -1654,6 +1661,11 @@ SPDX-FileCopyrightText: 2026 Chromaticity
                   Done
                 </button>
               </div>
+              <p class="wizard-hint">
+                Diagnostics tip: enable <strong>Dev Mode — Session Diagnostics Logger</strong> in
+                <strong>Settings → Diagnostics</strong> to capture runtime events and export a
+                secret-redacted <code>.json</code> session bundle.
+              </p>
             </div>
           </section>
         {/if}

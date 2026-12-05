@@ -24,6 +24,7 @@ import type { MidiDevicePayload, OscHealthSnapshot } from './ipc/bindings';
 import { audioSnapshotStore } from './stores/audioSnapshot.svelte';
 import { bpmControlStore } from './stores/bpmControl.svelte';
 import { clockSyncStore } from './stores/clockSync.svelte';
+import { devSessionLogStore } from './stores/devSessionLog.svelte';
 import { DEFAULT_BROADCAST_STATUS, liveBroadcastStore } from './stores/liveBroadcast.svelte';
 import { midiStore } from './stores/midiStore.svelte';
 import { oscHealthStore } from './stores/oscHealth.svelte';
@@ -106,6 +107,7 @@ describe('TopBar shell component', () => {
     audioSnapshotStore.snapshot = null;
     bpmControlStore.reset();
     clockSyncStore.reset();
+    devSessionLogStore.reset();
     liveBroadcastStore.reset();
     stageDockStore.reset();
     stageOutputStatusStore.reset();
@@ -867,6 +869,65 @@ describe('TopBar shell component', () => {
       expect(chip).not.toBeNull();
       expect(chip).toHaveTextContent('MIDI CLK');
       expect(chip).toHaveAttribute('title', 'MIDI Clock (0xF8) locked at 130.5 BPM');
+    });
+  });
+
+  describe('Live Stream & REC elapsed timers and Dev Mode badge', () => {
+    it('renders live HH:MM:SS elapsed timers on TWITCH and REC while active', async () => {
+      vi.setSystemTime(new Date('2026-12-05T15:00:00.000Z'));
+      routeStore.set('perform');
+      isTauriMock.mockReturnValue(true);
+      invokeMock.mockImplementation((cmd: string) => {
+        if (cmd === 'get_stream_status') {
+          return Promise.resolve({
+            ...DEFAULT_BROADCAST_STATUS,
+            state: 'live',
+            is_live: true,
+          });
+        }
+        return Promise.reject(new Error(`unexpected cmd: ${cmd}`));
+      });
+
+      const { getByTestId, queryByTestId } = render(TopBar);
+      expect(queryByTestId('top-bar-rec-elapsed')).toBeNull();
+
+      await liveBroadcastStore.syncFromBackend();
+      stageOutputStatusStore.setRecording(true);
+      await tick();
+
+      expect(getByTestId('top-bar-twitch-live').textContent).toContain('00:00:00');
+      expect(getByTestId('top-bar-record').textContent).toContain('00:00:00');
+
+      vi.setSystemTime(new Date('2026-12-05T15:01:04.000Z'));
+      vi.advanceTimersByTime(1_000);
+      await tick();
+
+      expect(getByTestId('top-bar-twitch-elapsed').textContent?.trim()).toBe('00:01:05');
+      expect(getByTestId('top-bar-rec-elapsed').textContent?.trim()).toBe('00:01:05');
+
+      stageOutputStatusStore.setRecording(false);
+      await tick();
+      expect(queryByTestId('top-bar-rec-elapsed')).toBeNull();
+    });
+
+    it('renders the DEV LOG pill only when devSessionLogStore is enabled and navigates to settings on click', async () => {
+      routeStore.set('perform');
+      const { queryByTestId } = render(TopBar);
+      expect(queryByTestId('top-bar-dev-log')).toBeNull();
+
+      devSessionLogStore.enable();
+      await tick();
+
+      const devPill = queryByTestId('top-bar-dev-log');
+      expect(devPill).not.toBeNull();
+      expect(devPill?.textContent).toContain('DEV LOG');
+      expect(devPill?.getAttribute('title')).toBe(
+        'Dev Mode session logging active — click to open Diagnostics',
+      );
+
+      await fireEvent.click(devPill!);
+      await tick();
+      expect(routeStore.current).toBe('settings');
     });
   });
 });

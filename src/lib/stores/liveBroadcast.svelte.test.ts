@@ -9,6 +9,7 @@ vi.mock('../ipc/stream', () => ({
   stopTwitchStream: vi.fn(),
 }));
 
+import { devSessionLogStore } from './devSessionLog.svelte';
 import { DEFAULT_BROADCAST_INGEST_URL, liveBroadcastStore } from './liveBroadcast.svelte';
 import {
   getStreamStatus,
@@ -53,6 +54,7 @@ describe('liveBroadcastStore state machine', () => {
 
   afterEach(() => {
     liveBroadcastStore.reset();
+    devSessionLogStore.reset();
   });
 
   it('rejects empty stream keys without calling IPC and stays offline with error', async () => {
@@ -159,5 +161,32 @@ describe('liveBroadcastStore state machine', () => {
     liveBroadcastStore.clearError();
     expect(liveBroadcastStore.state.kind).toBe('offline');
     expect(liveBroadcastStore.error).toBeNull();
+  });
+
+  it('tracks startedAtMs/framesSent and logs stream events to devSessionLogStore without leaking streamKey', async () => {
+    devSessionLogStore.enable();
+    const secretKey = 'live_987654321_never_log_me';
+    mockStartTwitchStreamDetailed.mockResolvedValue({ ok: true, data: LIVE_STATUS });
+
+    await liveBroadcastStore.start({
+      ingestUrl: DEFAULT_BROADCAST_INGEST_URL,
+      streamKey: secretKey,
+      audioDevice: 'program-mix',
+      fps: 30,
+    });
+    expect(liveBroadcastStore.startedAtMs).toBeTypeOf('number');
+    liveBroadcastStore.recordFramePushed(liveBroadcastStore.sessionSeq!, 2);
+    expect(liveBroadcastStore.framesSent).toBe(2);
+
+    await liveBroadcastStore.stop();
+    expect(liveBroadcastStore.startedAtMs).toBeNull();
+
+    const streamEntries = devSessionLogStore.entries.filter((entry) => entry.category === 'stream');
+    expect(streamEntries.map((entry) => entry.event)).toEqual([
+      'stream.start',
+      'stream.live',
+      'stream.stop',
+    ]);
+    expect(JSON.stringify(streamEntries)).not.toContain(secretKey);
   });
 });

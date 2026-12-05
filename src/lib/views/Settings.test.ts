@@ -74,6 +74,7 @@ import {
 import type { AudioDevicePayload } from '../ipc/bindings/AudioDevicePayload';
 import { audioDevicesStore } from '../stores/audioDevices.svelte';
 import { audioSnapshotStore } from '../stores/audioSnapshot.svelte';
+import { devSessionLogStore } from '../stores/devSessionLog.svelte';
 import { DEFAULT_SETTINGS, settingsStore } from '../stores/settings.svelte';
 import { setupWizardStore } from '../stores/setupWizard.svelte';
 import { stageOutputStatusStore } from '../stores/stageOutputStatus.svelte';
@@ -114,6 +115,7 @@ describe('Settings view', () => {
     // case mounts against an empty live list (falls back to the
     // fixture) unless the test explicitly seeds devices.
     audioDevicesStore.reset();
+    devSessionLogStore.reset();
     cleanup();
   });
 
@@ -1084,5 +1086,57 @@ describe('Settings view', () => {
       audioBitrateKbps: 256,
     });
     stageOutputStatusStore.reset();
+  });
+
+  it('Diagnostics Dev Mode card toggles logging, displays live event counts, exports, and clears', async () => {
+    const shellSnapshot = { audio_engine: { state: 'live' } };
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'inspect_state_machines') return Promise.resolve(shellSnapshot);
+      return Promise.resolve(undefined);
+    });
+    const downloadSpy = vi.spyOn(devSessionLogStore, 'downloadReport').mockImplementation(() => {});
+
+    const { container } = render(Settings);
+    const diag = getSection(container, 'Diagnostics');
+    const toggle = within(diag).getByTestId('settings-dev-mode-toggle') as HTMLButtonElement;
+    const status = within(diag).getByTestId('settings-dev-mode-status');
+    const exportBtn = within(diag).getByTestId('settings-dev-mode-export') as HTMLButtonElement;
+    const clearBtn = within(diag).getByTestId('settings-dev-mode-clear') as HTMLButtonElement;
+
+    expect(toggle).toHaveAttribute('aria-label', 'Dev mode session logging');
+    expect(toggle).toHaveAttribute('aria-pressed', 'false');
+    expect(status).toHaveTextContent('Off');
+    expect(clearBtn).toBeDisabled();
+
+    // Enable Dev Mode -> logs session.start -> Active · 1 events
+    await fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-pressed', 'true');
+    expect(status).toHaveTextContent('Active · 1 events');
+    expect(clearBtn).not.toBeDisabled();
+
+    // Record another event -> count increments live
+    devSessionLogStore.record('audio', 'audio.level.check', { rms: 0.4 });
+    await vi.waitFor(() => {
+      expect(status).toHaveTextContent('Active · 2 events');
+    });
+
+    // Export queries backend inspect_state_machines and passes result to downloadReport
+    await fireEvent.click(exportBtn);
+    await vi.waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('inspect_state_machines');
+      expect(downloadSpy).toHaveBeenCalledWith(shellSnapshot);
+    });
+
+    // Clear resets buffered events while keeping Dev Mode active
+    await fireEvent.click(clearBtn);
+    expect(status).toHaveTextContent('Active · 0 events');
+    expect(clearBtn).toBeDisabled();
+
+    // Toggle off -> Off
+    await fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-pressed', 'false');
+    expect(status).toHaveTextContent('Off');
+
+    downloadSpy.mockRestore();
   });
 });

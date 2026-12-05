@@ -7,6 +7,7 @@
 
 import { untrack } from 'svelte';
 
+import { devSessionLogStore } from './devSessionLog.svelte';
 import type { LoadedScenePayload } from '../ipc/bindings';
 import {
   beginRequest,
@@ -86,7 +87,14 @@ class LoadedSceneStore {
         payload,
       );
       this.machine = next;
-      return next.kind === 'ready' && next.requestId === reqId ? payload : null;
+      if (next.kind === 'ready' && next.requestId === reqId) {
+        devSessionLogStore.record('scene', 'scene.loaded', {
+          id: payload.id,
+          title: payload.name,
+        });
+        return payload;
+      }
+      return null;
     } catch (err) {
       this.machine = failRequest(
         untrack(() => this.machine),

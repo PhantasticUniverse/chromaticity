@@ -3,7 +3,7 @@ SPDX-License-Identifier: LicenseRef-Chromaticity-Proprietary
 SPDX-FileCopyrightText: 2026 Chromaticity
 -->
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, untrack } from 'svelte';
 
   import {
     getGpuCostTelemetry,
@@ -42,6 +42,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import { loadedSceneStore } from '../stores/loadedScene.svelte';
   import { mixProgramStore } from '../stores/mixProgram.svelte';
   import { stageOutputStatusStore } from '../stores/stageOutputStatus.svelte';
+  import { twitchChatStore } from '../stores/twitchChat.svelte';
   import {
     BLEND_MODE_OPTIONS,
     DEFAULT_SHADER_SCENE_ID,
@@ -65,6 +66,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     type StylizeFilter,
   } from '../stores/videoMixer.svelte';
   import { youtubeLayerStore } from '../stores/youtubeLayer.svelte';
+  import { formatElapsedHms } from '../utils/formatElapsed';
   import { applyPixelKeyingToImageData, buildLayerCssFilter } from '../utils/liveVideoFx';
   import {
     linearToMeterRatio,
@@ -290,6 +292,41 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   const localRecordingActive = $derived(stageOutputStatusStore.isRecording);
   let recorderPushState: FramePushPipelineState = { kind: 'idle' };
   let lastReplayRingPushAt = 0;
+
+  /** Shared 1 Hz wall-clock tick for the Mix Live Stats Strip (paused when idle). */
+  let liveStatsNowMs = $state(Date.now());
+
+  $effect(() => {
+    if (!liveBroadcastStore.isLive && !localRecordingActive) return;
+    untrack(() => {
+      liveStatsNowMs = Date.now();
+    });
+    const timer = window.setInterval(() => {
+      liveStatsNowMs = Date.now();
+    }, 1000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  });
+
+  const streamElapsedDisplay = $derived.by(() => {
+    const started = liveBroadcastStore.startedAtMs;
+    if (!liveBroadcastStore.isLive || started === null) return '00:00:00';
+    return formatElapsedHms(liveStatsNowMs - started);
+  });
+
+  const recElapsedDisplay = $derived.by(() => {
+    const started = stageOutputStatusStore.recordingStartedAtMs;
+    if (!localRecordingActive || started === null) return '00:00:00';
+    return formatElapsedHms(liveStatsNowMs - started);
+  });
+
+  const streamHasWarning = $derived(
+    liveBroadcastStore.state.kind === 'failed' ||
+      streamError !== null ||
+      streamStatus.last_error !== null ||
+      streamStatus.state === 'reconnecting',
+  );
 
   $effect(() => {
     return stageOutputStatusStore.acquirePolling();
@@ -2280,6 +2317,17 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           >
             {streamStatus.is_live ? 'Twitch Live' : 'Stream to Twitch'}
           </button>
+          <button
+            type="button"
+            class="mix__btn mix__btn--compact"
+            class:mix__btn--active={twitchChatStore.dockOpen}
+            data-testid="mix-twitch-chat-toggle"
+            aria-pressed={twitchChatStore.dockOpen ? 'true' : 'false'}
+            onclick={() => twitchChatStore.toggleDock()}
+          >
+            Twitch Chat{#if twitchChatStore.unreadCount > 0}
+              ({twitchChatStore.unreadCount > 99 ? '99+' : twitchChatStore.unreadCount}){/if}
+          </button>
           {#if streamStatus.is_live}
             <span class="mix__twitch-live-badge" role="status" data-testid="mix-twitch-live-badge">
               <span class="mix__live-dot" aria-hidden="true"></span>
@@ -2288,6 +2336,44 @@ SPDX-FileCopyrightText: 2026 Chromaticity
                 {streamStatus.encoder} · {streamStatus.frames_pushed}f
               </span>
             </span>
+          {/if}
+          {#if liveBroadcastStore.isLive || localRecordingActive}
+            <div
+              class="mix__live-stats"
+              data-testid="mix-live-stats"
+              aria-live="off"
+              aria-label="Live broadcast and recording stats"
+            >
+              {#if liveBroadcastStore.isLive}
+                <span class="mix__live-stat" data-testid="mix-live-stats-stream">
+                  <span class="mix__live-stat-label">STREAM</span>
+                  <span class="mix__live-stat-value">{streamElapsedDisplay}</span>
+                  <span class="mix__live-stat-sep" aria-hidden="true">·</span>
+                  <span class="mix__live-stat-value">{liveBroadcastStore.framesSent}f</span>
+                </span>
+              {/if}
+              {#if streamHasWarning}
+                <span
+                  class="mix__live-stat-warn"
+                  data-testid="mix-live-stats-warning"
+                  title={streamError ?? streamStatus.last_error ?? 'Stream warning'}
+                >
+                  {streamStatus.state === 'reconnecting' ? 'RECONNECTING' : 'WARN'}
+                </span>
+              {/if}
+              {#if localRecordingActive}
+                <span class="mix__live-stat" data-testid="mix-live-stats-rec">
+                  <span class="mix__live-stat-label mix__live-stat-label--rec">REC</span>
+                  <span class="mix__live-stat-value">{recElapsedDisplay}</span>
+                  <span class="mix__live-stat-sep" aria-hidden="true">·</span>
+                  <span class="mix__live-stat-value">
+                    {stageOutputStatusStore.fragmentsWritten} frag
+                  </span>
+                  <span class="mix__live-stat-sep" aria-hidden="true">·</span>
+                  <span class="mix__live-stat-value">{replayDurationSecs}s replay</span>
+                </span>
+              {/if}
+            </div>
           {/if}
           <span class="mix__res-badge" aria-label="Output resolution">
             {DEFAULT_BROADCAST_WIDTH}×{DEFAULT_BROADCAST_HEIGHT} · {DEFAULT_BROADCAST_FPS} FPS
@@ -4850,6 +4936,56 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   .mix__twitch-meta {
     font-weight: 500;
     color: var(--color-text-1);
+  }
+
+  .mix__live-stats {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 3px 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--color-line-2, var(--color-line-1));
+    background: var(--color-bg-2);
+    font-family: var(--font-family-mono);
+    font-size: var(--font-size-mono-sm);
+    font-variant-numeric: tabular-nums;
+    color: var(--color-text-0);
+    white-space: nowrap;
+  }
+
+  .mix__live-stat {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .mix__live-stat-label {
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    color: var(--color-signal-cyan, var(--color-primary));
+  }
+
+  .mix__live-stat-label--rec {
+    color: var(--color-signal-red, var(--color-danger));
+  }
+
+  .mix__live-stat-value {
+    font-weight: 600;
+    color: var(--color-text-0);
+  }
+
+  .mix__live-stat-sep {
+    color: var(--color-text-3);
+  }
+
+  .mix__live-stat-warn {
+    padding: 1px 5px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--color-signal-amber);
+    background: color-mix(in srgb, var(--color-signal-amber) 18%, var(--color-bg-2));
+    color: var(--color-text-0);
+    font-weight: 700;
+    letter-spacing: 0.05em;
   }
 
   .mix__twitch-drawer {

@@ -70,6 +70,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import { audioSnapshotStore } from './stores/audioSnapshot.svelte';
   import { bpmControlStore } from './stores/bpmControl.svelte';
   import { clockSyncStore } from './stores/clockSync.svelte';
+  import { devSessionLogStore } from './stores/devSessionLog.svelte';
   import { liveBroadcastStore } from './stores/liveBroadcast.svelte';
   import { midiStore } from './stores/midiStore.svelte';
   import { oscHealthStore } from './stores/oscHealth.svelte';
@@ -79,6 +80,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import { stageDockStore } from './stores/stageDock.svelte';
   import { stageOutputStatusStore } from './stores/stageOutputStatus.svelte';
   import { transportStore } from './stores/transport.svelte';
+  import { twitchChatStore } from './stores/twitchChat.svelte';
+  import { formatElapsedHms } from './utils/formatElapsed';
   import { AdapterPill, BeatDots, VuStereo, type AdapterPillState } from './widgets';
 
   // Wave 2.1 Lane B.1 — STANDARD / CONSOLE segmented toggle. Only
@@ -429,6 +432,34 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   /** Read-only Twitch broadcast live indicator backed by `liveBroadcastStore`. */
   const isTwitchLive = $derived(liveBroadcastStore.isLive);
 
+  /** Shared 1 Hz wall-clock tick for live Stream & REC elapsed timers (paused when idle). */
+  let hudNowMs = $state(Date.now());
+
+  $effect(() => {
+    if (!isTwitchLive && !isRecording) return;
+    untrack(() => {
+      hudNowMs = Date.now();
+    });
+    const timer = window.setInterval(() => {
+      hudNowMs = Date.now();
+    }, 1000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  });
+
+  const twitchElapsedDisplay = $derived.by(() => {
+    const started = liveBroadcastStore.startedAtMs;
+    if (!isTwitchLive || started === null) return '00:00:00';
+    return formatElapsedHms(hudNowMs - started);
+  });
+
+  const recElapsedDisplay = $derived.by(() => {
+    const started = stageOutputStatusStore.recordingStartedAtMs;
+    if (!isRecording || started === null) return '00:00:00';
+    return formatElapsedHms(hudNowMs - started);
+  });
+
   async function handleRecordToggle(): Promise<void> {
     await stageOutputStatusStore.toggleRecording();
   }
@@ -776,6 +807,18 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       </button>
     {/if}
     {#if !isWelcomeRoute}
+      {#if devSessionLogStore.isEnabled}
+        <button
+          type="button"
+          class="top-bar__dev-log"
+          data-testid="top-bar-dev-log"
+          title="Dev Mode session logging active — click to open Diagnostics"
+          onclick={() => routeStore.set('settings')}
+        >
+          <span class="top-bar__dev-log-dot" aria-hidden="true"></span>
+          <span>DEV LOG</span>
+        </button>
+      {/if}
       {#if isTwitchLive}
         <span
           class="top-bar__twitch"
@@ -786,7 +829,28 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         >
           <span class="top-bar__twitch-dot" aria-hidden="true"></span>
           <span>TWITCH</span>
+          <span class="top-bar__elapsed" data-testid="top-bar-twitch-elapsed">
+            {twitchElapsedDisplay}
+          </span>
         </span>
+      {/if}
+      {#if twitchChatStore.isConnected || twitchChatStore.dockOpen || isTwitchLive}
+        <button
+          type="button"
+          class="top-bar__stage-btn top-bar__chat-btn"
+          class:top-bar__stage-btn--active={twitchChatStore.dockOpen}
+          data-testid="toggle-twitch-chat"
+          aria-pressed={twitchChatStore.dockOpen ? 'true' : 'false'}
+          title={twitchChatStore.dockOpen ? 'Hide Twitch chat dock' : 'Show Twitch chat dock'}
+          onclick={() => twitchChatStore.toggleDock()}
+        >
+          <span>CHAT</span>
+          {#if twitchChatStore.unreadCount > 0}
+            <span class="top-bar__chat-unread" data-testid="top-bar-chat-unread">
+              {twitchChatStore.unreadCount > 99 ? '99+' : twitchChatStore.unreadCount}
+            </span>
+          {/if}
+        </button>
       {/if}
       <button
         type="button"
@@ -801,6 +865,11 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       >
         <span class="top-bar__rec-dot" aria-hidden="true"></span>
         <span>REC</span>
+        {#if isRecording}
+          <span class="top-bar__elapsed" data-testid="top-bar-rec-elapsed">
+            {recElapsedDisplay}
+          </span>
+        {/if}
       </button>
       {#if outputWindowOpen}
         <button
@@ -1510,6 +1579,50 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     flex-shrink: 0;
   }
 
+  .top-bar__elapsed {
+    font-family: var(--font-family-mono);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.04em;
+    font-weight: 600;
+  }
+
+  .top-bar__dev-log {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px var(--space-xs);
+    background: color-mix(in srgb, var(--color-signal-amber) 14%, var(--color-bg-2));
+    border: 1px solid var(--color-signal-amber);
+    border-radius: var(--radius-xs);
+    font-family: var(--font-family-mono);
+    font-size: var(--font-size-body-xs);
+    font-weight: 700;
+    color: var(--color-text-0);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    white-space: nowrap;
+    flex-shrink: 0;
+    cursor: pointer;
+  }
+
+  .top-bar__dev-log:hover {
+    background: color-mix(in srgb, var(--color-signal-amber) 22%, var(--color-bg-2));
+  }
+
+  .top-bar__dev-log:focus-visible {
+    outline: 2px solid var(--color-signal-amber);
+    outline-offset: 2px;
+  }
+
+  .top-bar__dev-log-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--color-signal-amber);
+    box-shadow: 0 0 6px var(--color-signal-amber);
+    flex-shrink: 0;
+  }
+
   .top-bar__metric {
     display: inline-flex;
     align-items: baseline;
@@ -1548,6 +1661,27 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   .top-bar__stage-btn--active {
     border-color: var(--color-primary);
     color: var(--color-primary);
+  }
+
+  .top-bar__chat-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .top-bar__chat-unread {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 16px;
+    height: 14px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: var(--color-primary);
+    color: #0b0c10;
+    font-size: 9px;
+    font-weight: 700;
+    line-height: 1;
   }
 
   .top-bar__stage-full {

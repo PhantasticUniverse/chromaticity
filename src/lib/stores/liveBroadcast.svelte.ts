@@ -22,6 +22,7 @@
 
 import { untrack } from 'svelte';
 
+import { devSessionLogStore } from './devSessionLog.svelte';
 import {
   getStreamStatus,
   startTwitchStreamDetailed,
@@ -67,6 +68,7 @@ export type LiveBroadcastMachine =
       readonly kind: 'live';
       readonly status: StreamStatusDto;
       readonly sessionSeq: number;
+      readonly startedAtMs: number;
     }
   | {
       readonly kind: 'stopping';
@@ -134,6 +136,14 @@ class LiveBroadcastStore {
     return null;
   }
 
+  get startedAtMs(): number | null {
+    return this._machine.kind === 'live' ? this._machine.startedAtMs : null;
+  }
+
+  get framesSent(): number {
+    return this._machine.status.frames_pushed;
+  }
+
   get error(): string | null {
     if (this._machine.kind === 'failed') {
       return this._machine.error;
@@ -156,12 +166,22 @@ class LiveBroadcastStore {
       return this._machine;
     }
     if (status.is_live) {
+      const prev = this._machine;
+      const wasLive = prev.kind === 'live';
+      const startedAtMs = prev.kind === 'live' ? prev.startedAtMs : Date.now();
       this._sessionSeq += 1;
       this._machine = {
         kind: 'live',
         status,
         sessionSeq: this._sessionSeq,
+        startedAtMs,
       };
+      if (!wasLive) {
+        devSessionLogStore.record('stream', 'stream.live', {
+          audioDevice: null,
+          fps: status.fps,
+        });
+      }
     } else if (status.state === 'failed' && status.last_error) {
       this._machine = {
         kind: 'failed',
@@ -200,6 +220,8 @@ class LiveBroadcastStore {
     }
 
     const bitrateKbps = params.bitrateKbps ?? DEFAULT_BROADCAST_BITRATE_KBPS;
+    const audioDevice = params.audioDevice ?? null;
+    const fps = params.fps ?? DEFAULT_BROADCAST_FPS;
     this._transitionSeq += 1;
     const reqSeq = this._transitionSeq;
     const prevStatus = this._machine.status;
@@ -210,6 +232,7 @@ class LiveBroadcastStore {
       ingestUrl,
       bitrateKbps,
     };
+    devSessionLogStore.record('stream', 'stream.start', { audioDevice, fps });
 
     const result = await startTwitchStreamDetailed({
       ...params,
@@ -223,13 +246,14 @@ class LiveBroadcastStore {
     }
 
     if (!result.ok) {
+      const errorMessage =
+        result.error || 'Unable to start Twitch stream (desktop Tauri runtime + ffmpeg required).';
       this._machine = {
         kind: 'failed',
         status: { ...prevStatus, is_live: false, state: 'failed' },
-        error:
-          result.error ||
-          'Unable to start Twitch stream (desktop Tauri runtime + ffmpeg required).',
+        error: errorMessage,
       };
+      devSessionLogStore.record('stream', 'stream.error', { audioDevice, fps }, 'error');
       return this._machine;
     }
 
@@ -240,7 +264,9 @@ class LiveBroadcastStore {
         kind: 'live',
         status: next,
         sessionSeq: this._sessionSeq,
+        startedAtMs: Date.now(),
       };
+      devSessionLogStore.record('stream', 'stream.live', { audioDevice, fps: next.fps });
       return this._machine;
     }
 
@@ -250,6 +276,7 @@ class LiveBroadcastStore {
         status: next,
         error: next.last_error,
       };
+      devSessionLogStore.record('stream', 'stream.error', { audioDevice, fps: next.fps }, 'error');
       return this._machine;
     }
 
@@ -296,6 +323,10 @@ class LiveBroadcastStore {
       status: resolvedStatus,
       lastError: null,
     };
+    devSessionLogStore.record('stream', 'stream.stop', {
+      audioDevice: null,
+      fps: resolvedStatus.fps,
+    });
     return this._machine;
   }
 
@@ -341,6 +372,12 @@ class LiveBroadcastStore {
       status: nextStatus,
       error: latestStatus?.last_error ?? 'Twitch stream disconnected (encoder pipe closed).',
     };
+    devSessionLogStore.record(
+      'stream',
+      'stream.error',
+      { audioDevice: null, fps: nextStatus.fps },
+      'error',
+    );
     return true;
   }
 

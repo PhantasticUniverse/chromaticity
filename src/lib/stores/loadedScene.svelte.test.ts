@@ -165,4 +165,24 @@ describe('loadedSceneStore', () => {
     expect(loadedSceneStore.error).toBeNull();
     expect(loadedSceneStore.loading).toBe(false);
   });
+
+  it('records scene.loaded in devSessionLogStore when Dev Mode is enabled', async () => {
+    invokeMock.mockResolvedValueOnce(SAMPLE_PAYLOAD);
+    const { devSessionLogStore } = await import('./devSessionLog.svelte');
+    const { loadedSceneStore } = await import('./loadedScene.svelte');
+    devSessionLogStore.reset();
+    devSessionLogStore.enable();
+    loadedSceneStore.reset();
+
+    await loadedSceneStore.load('/tmp/demo-kaleido.chroma');
+
+    const sceneEntries = devSessionLogStore.entries.filter((entry) => entry.category === 'scene');
+    expect(sceneEntries).toHaveLength(1);
+    expect(sceneEntries[0]?.event).toBe('scene.loaded');
+    expect(sceneEntries[0]?.detail).toEqual({
+      id: 'demo-kaleido',
+      title: 'Demo Kaleido',
+    });
+    devSessionLogStore.reset();
+  });
 });
