@@ -5,10 +5,11 @@
 # Chromaticity design contract per google-labs-code/design.md spec
 # (alpha 0.1.0, Apache-2.0). Token values mirror the operator-default
 # "Pulse" theme; the alternate "Atelier" and "Console" themes are
-# acknowledged in the Overview prose but not enumerated in the
-# frontmatter — multi-theme spreads live in the planning bundle and
-# land in `src/lib/tokens/tokens.css` (Pulse `:root` plus
-# `[data-theme]` overrides) per `docs/47-ui-port-plan.md` §9.
+# acknowledged in the Overview prose and implemented in
+# `src/lib/tokens/tokens.css` (Pulse `:root` plus `[data-theme]`
+# overrides) per `docs/archive/47-ui-port-plan.md` §9.
+# `DESIGN.md` at the repository root is a symlink to this file so
+# design-contract tooling and docs stay single-source.
 #
 # When this file disagrees with the rendered Svelte 5 + Tauri 2 shell:
 # the shell wins and this file is updated in a follow-up `docs(repo)`
@@ -33,12 +34,15 @@ colors:
   line-3: '#3A4158'
   text-0: '#F4F6FB'
   text-1: '#C9CFDB'
-  text-2: '#838A9A'
-  text-3: '#575E6E'
-  text-4: '#3C4253'
+  text-2: '#939CAD'
+  text-3: '#7E879C'
+  text-4: '#52596B'
   primary: '#C4FF3D'
   on-primary: '#0C0E16'
-  success: '#3DE5FF'
+  control-track: '#1B2030'
+  control-fill: '#8FA3C4'
+  control-fill-active: '#C4FF3D'
+  success: '#34D399'
   warning: '#FFB64D'
   danger: '#FF4D5E'
   info: '#3DE5FF'
@@ -97,7 +101,7 @@ typography:
     lineHeight: 1.2
   caps-sm:
     fontFamily: JetBrains Mono
-    fontSize: 9px
+    fontSize: 10px
     fontWeight: 500
     lineHeight: 1.0
     letterSpacing: '0.16em'
@@ -251,7 +255,7 @@ Chromaticity is a deterministic, audio-reactive live-visuals runtime and authori
 - **Atelier** — warm-paper editorial, zero glow, serif display (Fraunces).
 - **Console** — desaturated hardware aesthetic, chicklet bevels, amber-LED accent.
 
-Each theme swaps the color and elevation spreads but keeps typography, spacing, and component anatomy identical; the contract above stays valid for all three with re-themed values. The full multi-theme spread lives in the planning bundle until promoted into `src/lib/tokens/tokens.css` (Pulse `:root` plus `[data-theme]` overrides) per `docs/47-ui-port-plan.md` §9. A fourth theme is welcome as a design contribution — themes are aesthetic variety, not a closed contract.
+Each theme swaps the color, `color-scheme`, radii, and elevation spreads while keeping typography, spacing, and component anatomy identical; the contract above stays valid for all three with re-themed values. All three themes are promoted into `src/lib/tokens/tokens.css` (Pulse `:root` with `color-scheme: dark` and studio dark scrollbars, plus `[data-theme="atelier"]` with `color-scheme: light` and `[data-theme="console"]` overrides) per `docs/archive/47-ui-port-plan.md` §9. A fourth theme is welcome as a design contribution — themes are aesthetic variety, not a closed contract.
 
 The non-cosmetic intent behind the design:
 
@@ -268,7 +272,7 @@ The palette splits into seven layers, each with a distinct semantic job. Mixing 
 - **Surfaces** (`bg-0` … `bg-5`). Six elevations from canvas floor to hovered affordance. Elevation, not shadow, is the primary depth signal.
 - **Hairlines** (`line-1` … `line-3`). Three contrast levels for borders and dividers; never use surface colors as borders.
 - **Text** (`text-0` … `text-4`). Five-level hierarchy. `text-4` is disabled-only and never used for resting copy.
-- **Primary** (`primary`, `on-primary`). The single user-switchable accent. Used **only** for the most important action on a screen, the active tab underline, the live timecode, and the rail indicator.
+- **Primary & controls** (`primary`, `on-primary`, `control-track`, `control-fill`, `control-fill-active`). `primary` is the single user-switchable accent, used **only** for the most important action on a screen, the active tab underline, the live timecode, and the rail indicator. `control-*` tokens govern resting and active fader/knob tracks so controls stay legible without over-using neon accent fills.
 - **Semantic state** (`success`, `warning`, `danger`, `info`). `danger` is reserved for destructive confirmations and the REC button — never decorative.
 - **Signal palette** (`signal-*`). Seven fixed hues for data visualization. Independent of the user-switched accent so charts retain their meaning across theme swaps.
 - **Audio bands** (`band-bass`, `band-mid`, `band-midhi`, `band-high`, `band-full`). Five-band canonical spectrum mapping. Pin/wire/mod-source coloring uses these.
@@ -284,11 +288,11 @@ Three families:
 - **JetBrains Mono** (monospace, OFL-1.1) — live numerics (always with `font-feature-settings: "tnum"`), capitalised labels, metadata.
 - **Fraunces** (display serif, OFL-1.1) — Atelier theme only. Brand wordmark and section titles. Optional at V1.
 
-Fonts ship bundled under `fonts/<family>/` with the OFL-1.1 sidecar at promote-time per `docs/51-ux-bundle-legal-check.md` §2; the dev mock falls back to system stacks until then.
+Fonts ship bundled under `fonts/<family>/` with the OFL-1.1 sidecar at promote-time per `docs/governance/51-ux-bundle-legal-check.md` §2; the dev mock falls back to system stacks until then.
 
 The scale (eleven steps in the frontmatter) is intentionally compact — no `display-xl`, no `body-lg`. The operator looks at sustained chrome from a stage-distance viewing position; oversized type wastes density without improving legibility.
 
-Live numerics use `mono-md` or `timecode` and apply `--glow` per theme. The 9px floor on `caps-sm` is the smallest readable mono-tabular text in the stage-distance test; do not go smaller.
+Live numerics use `mono-md` or `timecode` and apply `--glow` per theme. The 10px floor on `caps-sm` is the smallest readable mono-tabular text in the stage-distance test; do not go smaller.
 
 ## Layout
 
@@ -301,7 +305,13 @@ The shell grid is fixed:
 [           | 28px status bar  ]
 ```
 
-The rail is the persistent left navigation. The topbar carries product identity (left), live HUD on Perform/Scene/Audio views (center: timecode / beat dots / BPM / VU stereo), and adapter pills + stats + action cluster (right: Screenshot / Record / GO LIVE, always in that order). Only the main view scrolls.
+The rail is the persistent left navigation (`Perform`, `Mix`, `Library`, `Author`, `Playlist`, `Sources`, `Patch`, `MIDI`, `OSC`, `Audio`, `Import`, `Settings`, `Help`). The topbar carries product identity (left), live HUD on Perform/Scene/Audio views (center: timecode / beat dots / BPM / VU stereo), and a zero-collision telemetry + output cluster (right):
+
+- **Telemetry pills:** `AUDIO`, `MIDI`, `OSC` (plus read-only `● TWITCH` status chip only while a broadcast stream is live, and `MIDI CLK` when external MIDI clock sync is active).
+- **Output & capture controls:** `MONITOR` (toggles the in-app preview dock; hidden on `Perform`, `Mix`, `Welcome`, and `Settings` where a live canvas or non-stage context is already present), `REC` (local crash-safe fMP4 recording), and `OUTPUT` (1-click opens the external borderless GPU window → `OUTPUT · ON` → 2-click 3 s safety confirmation `CLOSE OUTPUT?`, synced with `Settings → Stage Output Window`).
+- **Scene transport vs. broadcast:** Auto-advance (`CYCLE` — `8B / 16B / 32B`) lives inside Perform's scene transport rather than the TopBar. Broadcast Studio Mode (Program/Preview dual deck, GPU A/B dissolve T-bar, RTMP stream control, Replay Buffer, audio gate/comp/pan) lives in the dedicated `Mix` view.
+
+Only the main view scrolls.
 
 **Density tokens** govern responsive scaling between `compact` and `comfortable`:
 
@@ -370,7 +380,7 @@ Beyond the frontmatter contract, the operator-facing surface includes these prim
 - Don't pile elevation. Two surface levels of contrast is enough for any panel-in-panel composition.
 - Don't leak Pulse `--glow` into Atelier. The zero-glow rule on Atelier is what gives it its scenes-as-paper feel.
 - Don't mix `band-*` and `signal-*` in the same chart. The audio→visual mapping breaks.
-- Don't recreate competitor UI. The clean-room policy at `docs/29-cleanroom-legal-policy-baseline.md` is non-negotiable.
+- Don't recreate competitor UI. The clean-room policy at `docs/governance/29-cleanroom-legal-policy-baseline.md` is non-negotiable.
 
 ## Bundle alignment (2026-05-18)
 
@@ -382,15 +392,15 @@ These divergences are explicit improvements and must not regress in future passe
 
 - **Semantic spacing scale.** Shell emits a 9-step `--space-*` ladder (`xs / sm / md / lg / xl / 2xl / 3xl / 4xl` per the frontmatter); bundle ships density tokens (`--pad / --gap / --knob / --track-h / --row-h / --fs`) plus raw pixel values. The `--space-*` ladder is the load-bearing primitive; density tokens compose from it.
 - **Semantic typography tokens.** Shell emits role-keyed vars (`--font-size-display-lg`, `--font-size-timecode`, `--letter-spacing-caps-sm`, etc.) that the bundle ships as utility classes + inline sizes. The vars survive theme swaps without per-call-site editing.
-- **TopBar adapter pills live-wired.** Shell's `OUT / AUDIO / MIDI / OSC` pills reflect `loadedSceneStore` + `audioSnapshotStore` + `midiStore` + `oscHealthStore` real cross-seam state; bundle ships a static `STATUS_PILLS` fixture.
+- **TopBar adapter pills live-wired.** Shell's `AUDIO / MIDI / OSC` pills (plus conditional `● TWITCH` and `MIDI CLK` indicators) reflect `audioSnapshotStore` + `midiStore` + `oscHealthStore` + `clockSyncStore` + `stageOutputStatusStore` real cross-seam state; bundle ships a static `STATUS_PILLS` fixture.
 - **AppShell explicit `grid-template-rows`** (`52px 1fr 28px`) + named grid areas (`topbar topbar / rail main / status status`); bundle uses implicit-row flex. The explicit grid is the more rigorous responsive contract.
 - **SnapBar per-slot rename + localStorage labels** (Wave 2.4 PERF.F) — operator affordance the bundle has no equivalent of.
 - **Perform variant switcher** (`STANDARD / CONSOLE`) ported with `localStorage`-persistent store; bundle's variant is a prop with no UI toggle.
 - **Reduced-motion compliance.** Per-widget `matchMedia` gates plus positively-asserted frozen-frame test contracts (`BeatDots.test.ts` "pins the downbeat" / `BpmRing.test.ts` "pins beat 1" / `AudioReactivity.test.ts` "still renders 48 FFT bars under reduce"); bundle has CSS `animation: none` but no test parity.
-- **Focus-trap discipline.** Five modal components implement first-and-last tab-cycle (`HotkeyOverlay.svelte`, `NewSceneModal`, `ConsoleDrawer`, `Settings` panels, `CommandPalette`); bundle's modal pattern is Esc-only.
+- **Focus-trap discipline.** Six modal components implement first-and-last tab-cycle (`HotkeyOverlay.svelte`, `NewSceneModal`, `ConsoleDrawer`, `Settings` panels, `CommandPalette`, `SetupWizard.svelte`); bundle's modal pattern is Esc-only.
 - **`aria-live` taxonomy.** Nine `aria-live` call sites across console / import / inputs / author / banners; bundle's `v02_supplement.jsx` ships two. Verbose ARIA breadth in src/lib (~364 references) vs the bundle (~45 references).
 - **rAF cancellation discipline.** Twelve components call `cancelAnimationFrame` in `$effect` teardown (Round 2 Lane C reactivity teardown fix); bundle JSX scaffold does not show explicit cancellation patterns.
-- **WCAG-AA evidence.** `EV-ACCESSIBILITY-AA` axe-core T2 corpus runs against all 14 routed views; bundle ships hand-audit contrast table only.
+- **WCAG-AA evidence.** `EV-ACCESSIBILITY-AA` axe-core T2 corpus runs against 15 routed views plus the `SetupWizard` modal overlay (`src/lib/__tests__/accessibility/wcag-aa-corpus.test.ts`, zero violations); bundle ships hand-audit contrast table only.
 - **Document-level paint guarantee.** `tokens.css` sets `html, body { background, color }` unconditionally; bundle's equivalent is conditional on density-fallback.
 - **SPDX headers on tokens** (REUSE 3.2 compliance) — shell-side improvement.
 - **Per-tick clean-room layered architecture** — typed `Command → Event` envelope + replay determinism + V2 forward migration + 7-class crash-resume restoration — none of which the bundle could express.
@@ -407,7 +417,7 @@ These divergences are explicit improvements and must not regress in future passe
 
 Tracked as scope decisions for future waves; not pre-alpha-blocking. The AO decides scheduling:
 
-- **Atelier display-font (Fraunces) not bound.** Bundle swaps `--font-display` to Fraunces under `[data-theme="atelier"]`; `tokens.css` defines `--font-family-display` as Pulse-only. §Typography promises Fraunces; sidecar OFL-1.1 binding deferred per `docs/51-ux-bundle-legal-check.md` §2. Defers on legal handling (OFL-1.1 sidecar packaging + REUSE 3.2 SPDX coverage) — AO-decision.
+- **Atelier display-font (Fraunces) not bound.** Bundle swaps `--font-display` to Fraunces under `[data-theme="atelier"]`; `tokens.css` defines `--font-family-display` as Pulse-only. §Typography promises Fraunces; sidecar OFL-1.1 binding deferred per `docs/governance/51-ux-bundle-legal-check.md` §2. Defers on legal handling (OFL-1.1 sidecar packaging + REUSE 3.2 SPDX coverage) — AO-decision.
 - **TopBar cell-divider chrome.** Bundle uses `.tb-section` with 1px right hairlines between brand / pills / metrics for the dense-instrument cadence; our TopBar is a flat 3-col grid with no internal dividers. DESIGN.md §Colors "hairlines over surface colour" spirit supports adding them. Defers on design call about brand placement.
 - **SidebarRail `railtop` brand-mark cell.** Bundle's rail opens with a 40px railtop brand-mark; our rail goes straight into nav (brand-mark rides only in TopBar). Adding it would introduce visual brand-mark redundancy (rail + TopBar both carry the mark). Defers on design call.
 

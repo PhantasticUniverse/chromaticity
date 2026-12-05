@@ -16,6 +16,10 @@ third_party/
 # Normative docs & user corpus: preserve hand-authored prose rhythm.
 docs/
 
+# Root symlinks to canonical docs (Prettier rejects explicit symlink args).
+CLAUDE.md
+DESIGN.md
+
 # Built MkDocs help corpus (generated HTML/JS/CSS).
 resources/help/
 

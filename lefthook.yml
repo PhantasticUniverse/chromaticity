@@ -82,6 +82,9 @@ pre-commit:
 
     prettier:
       glob: '*.{md,ts,tsx,js,jsx,mjs,cjs,svelte,css,yml,yaml,json}'
+      exclude:
+        - 'CLAUDE.md'
+        - 'DESIGN.md'
       run: |
         if command -v npx >/dev/null 2>&1 && npx --no-install prettier --version >/dev/null 2>&1; then
           npx --no-install prettier --check {staged_files}
