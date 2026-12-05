@@ -91,16 +91,16 @@ layout(set = 1, binding = 2, std140) uniform _ChromaMediaInfo {
     vec4 _chroma_media_info;
     vec4 _chroma_media_target;
 };
+layout(set = 1, binding = 3) uniform texture2D _chroma_spectrum_tex;
+layout(set = 1, binding = 4) uniform sampler _chroma_spectrum_samp;
 #define syn_MediaActive (_chroma_media_info.x)
 
 vec4 _chroma_sample_spectrum(vec2 uv) {
-    int idx = clamp(int(uv.x * 8.0), 0, 7);
-    float v = chroma_AudioFFT[idx];
-    return vec4(v, v, v, v);
+    return texture(sampler2D(_chroma_spectrum_tex, _chroma_spectrum_samp), uv);
 }
 
 vec4 _chroma_sample_spectrum(vec2 uv, float lod) {
-    return _chroma_sample_spectrum(uv) + 0.0 * vec4(lod);
+    return textureLod(sampler2D(_chroma_spectrum_tex, _chroma_spectrum_samp), uv, lod);
 }
 
 vec4 _chroma_sample_media(vec2 uv) {
@@ -298,14 +298,17 @@ pub(crate) fn adapt_syn_imported_shader(source: &str, pass_index: u32) -> String
     }
 
     // Route media lookups to the live group-1 media input and spectrum
-    // lookups to the std140 FFT fallback.
+    // lookups to the live 64x1 group-1 spectrum texture.
     out = rewrite_syn_sampler_calls(&out, "syn_Spectrum", "_chroma_sample_spectrum");
     out = rewrite_syn_sampler_calls(&out, "syn_UserImage", "_chroma_sample_media");
     out = out.replace(
         "textureSize(syn_UserImage, 0)",
         "ivec2(max(_chroma_media_info.zw, vec2(1.0)))",
     );
-    out = out.replace("textureSize(syn_Spectrum, 0)", "ivec2(8, 1)");
+    out = out.replace(
+        "textureSize(syn_Spectrum, 0)",
+        "textureSize(sampler2D(_chroma_spectrum_tex, _chroma_spectrum_samp), 0)",
+    );
 
     out
 }

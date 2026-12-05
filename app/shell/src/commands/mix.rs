@@ -1656,8 +1656,26 @@ fn dto_to_program_layer_input(
     }
 }
 
+/// Serializable Mix program specification supporting optional Studio Mode
+/// GPU A/B crossfade dissolve (backward-compatible with legacy JSON).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct MixProgramSpec {
+    /// Active (or incoming Preview) layer stack in top-to-bottom order.
+    pub layers: Vec<MixProgramLayerDto>,
+    /// Optional outgoing Program layer stack (top-to-bottom) during Studio Mode dissolve.
+    #[serde(default)]
+    pub dissolve_outgoing_layers: Vec<MixProgramLayerDto>,
+    /// Crossfade progress in `0.0..=1.0` (`0.0` = outgoing A, `1.0` = incoming B).
+    #[serde(default)]
+    pub dissolve_progress: f32,
+}
+
 /// Synchronize the active Mix program layer stack (top-to-bottom order as stored
 /// in `videoMixerStore`) to the shell GPU program thread (milestone 4c-2).
+///
+/// When `dissolve_outgoing_layers` is non-empty and `0.0 < dissolve_progress < 1.0`,
+/// drives a true GPU A/B render-target crossfade between outgoing Program A and
+/// incoming Preview B without mangling layer IDs or halving the 16-layer cap.
 ///
 /// Returns the IDs of layers that resolved to native `.chroma` scenes (up to
 /// [`crate::program_thread::MAX_SCENE_LAYERS`]) so the frontend can skip
@@ -1670,6 +1688,8 @@ fn dto_to_program_layer_input(
 pub fn set_mix_program_spec(
     app: tauri::AppHandle,
     layers: Vec<MixProgramLayerDto>,
+    dissolve_outgoing_layers: Option<Vec<MixProgramLayerDto>>,
+    dissolve_progress: Option<f32>,
 ) -> Result<Vec<String>, String> {
     use tauri::Manager;
 
@@ -1681,11 +1701,21 @@ pub fn set_mix_program_spec(
         .rev()
         .map(dto_to_program_layer_input)
         .collect();
+    let outgoing_inputs: Vec<crate::program_thread::ProgramLayerInput> = dissolve_outgoing_layers
+        .unwrap_or_default()
+        .iter()
+        .rev()
+        .map(dto_to_program_layer_input)
+        .collect();
+    let progress = dissolve_progress.map_or(0.0, |v| clamp_finite(v, 0.0, 1.0, 0.0));
 
     let ffmpeg_available = crate::commands::stream::resolve_ffmpeg_binary().is_some();
     let mut native_layer_ids = Vec::new();
     let mut scene_count = 0usize;
-    for input in &inputs {
+    for input in inputs.iter().chain(outgoing_inputs.iter()) {
+        if native_layer_ids.iter().any(|id| id == &input.id) {
+            continue;
+        }
         if scene_count < crate::program_thread::MAX_SCENE_LAYERS {
             if let Some(scene_id) = input.scene_id.as_deref() {
                 if crate::commands::osc::resolve_scene_dir(&state, scene_id).is_some() {
@@ -1714,7 +1744,7 @@ pub fn set_mix_program_spec(
         }
     }
 
-    crate::program_thread::set_spec(&app, inputs)?;
+    crate::program_thread::set_spec_with_dissolve(&app, inputs, outgoing_inputs, progress)?;
     Ok(native_layer_ids)
 }
 
@@ -2326,5 +2356,29 @@ mod mix_ipc_tests {
         );
         assert!(r204.starts_with("HTTP/1.1 204 No Content"));
         assert!(r204.contains("Access-Control-Allow-Origin: http://localhost:1420"));
+    }
+
+    #[test]
+    fn mix_program_spec_deserializes_legacy_and_ab_dissolve_json() {
+        let legacy_json = r#"{"layers":[{"id":"layer-shader-1","kind":"shader","opacity":1.0,"blend_mode":"normal"}]}"#;
+        let legacy: MixProgramSpec =
+            serde_json::from_str(legacy_json).expect("legacy MixProgramSpec JSON");
+        assert_eq!(legacy.layers.len(), 1);
+        assert_eq!(legacy.layers[0].id, "layer-shader-1");
+        assert!(legacy.dissolve_outgoing_layers.is_empty());
+        assert!((legacy.dissolve_progress - 0.0).abs() < 1e-6);
+
+        let dissolve_json = r#"{
+            "layers":[{"id":"layer-in","kind":"shader","opacity":1.0,"blend_mode":"normal"}],
+            "dissolve_outgoing_layers":[{"id":"layer-out","kind":"webcam","opacity":0.8,"blend_mode":"normal"}],
+            "dissolve_progress":0.5
+        }"#;
+        let dissolve: MixProgramSpec =
+            serde_json::from_str(dissolve_json).expect("dissolve MixProgramSpec JSON");
+        assert_eq!(dissolve.layers.len(), 1);
+        assert_eq!(dissolve.layers[0].id, "layer-in");
+        assert_eq!(dissolve.dissolve_outgoing_layers.len(), 1);
+        assert_eq!(dissolve.dissolve_outgoing_layers[0].id, "layer-out");
+        assert!((dissolve.dissolve_progress - 0.5).abs() < 1e-6);
     }
 }

@@ -17,6 +17,7 @@ use chromaticity_render::{
 };
 use chromaticity_scene::loader::parse_scene_json;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -233,16 +234,220 @@ fn inject_ssf_helpers_if_needed(source: &str) -> String {
     format!("{SSF_GLSL_HELPER_PRELUDE}\n{source}")
 }
 
+/// Native 64-band `chroma_Spectrum` declarations (bind group 1, bindings 3..4),
+/// injected when a native shader references `chroma_Spectrum` without binding
+/// `_chroma_spectrum_tex` itself.
+const SPECTRUM_GLSL_PRELUDE: &str = r#"
+// --- Chromaticity 64-band spectrum prelude (chroma_Spectrum, bind group 1) ---
+layout(set = 1, binding = 3) uniform texture2D _chroma_spectrum_tex;
+layout(set = 1, binding = 4) uniform sampler _chroma_spectrum_samp;
+#define chroma_Spectrum sampler2D(_chroma_spectrum_tex, _chroma_spectrum_samp)
+"#;
+
+/// Custom `script.js` uniform block declaration (`chroma_ScriptUniform0..3`,
+/// bind group 1, binding 5).
+const SCRIPT_UNIFORMS_GLSL_BLOCK: &str = r#"
+// --- Chromaticity custom script.js uniforms (bind group 1, binding 5) ---
+layout(set = 1, binding = 5, std140) uniform _ChromaScriptUniforms {
+    vec4 chroma_ScriptUniform0;
+    vec4 chroma_ScriptUniform1;
+    vec4 chroma_ScriptUniform2;
+    vec4 chroma_ScriptUniform3;
+};
+"#;
+
+/// Number of custom scalar `script.js` uniform slots exposed across
+/// `chroma_ScriptUniform0..3` (4 `vec4` uniforms = 16 independent float channels).
+pub const MAX_SCRIPT_UNIFORMS: usize = 16;
+
+/// Fixed-size array of custom `script.js` scalar uniform values.
+pub type ScriptUniformValues = [f32; MAX_SCRIPT_UNIFORMS];
+
+/// Deterministic mapping of up to [`MAX_SCRIPT_UNIFORMS`] custom `script.js`
+/// `setUniform('name', value)` keys to `chroma_ScriptUniform0..3` std140 slots.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ScriptUniformTable {
+    /// Lexicographically sorted, deduplicated GLSL-valid uniform names assigned
+    /// to slots `0..names.len()`.
+    pub names: Vec<String>,
+    /// Current per-frame float values for each slot (`0.0` for unused slots).
+    pub values: ScriptUniformValues,
+}
+
+fn is_valid_glsl_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    if name.starts_with("gl_") || name.starts_with("__") {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_indexed_ctrl_key(name: &str) -> bool {
+    name.strip_prefix("ctrl_")
+        .and_then(|rest| rest.parse::<usize>().ok())
+        .is_some_and(|idx| idx < MAX_SHADER_CONTROLS)
+}
+
+/// Deterministically pack arbitrary non-`ctrl_*` `script.js` emitted scalar
+/// uniforms into the 16-slot [`ScriptUniformTable`].
+#[must_use]
+pub fn pack_script_uniforms(emitted: &HashMap<String, f32>) -> ScriptUniformTable {
+    let mut keys: Vec<&String> = emitted
+        .keys()
+        .filter(|k| is_valid_glsl_ident(k) && !is_indexed_ctrl_key(k))
+        .collect();
+    keys.sort();
+    keys.truncate(MAX_SCRIPT_UNIFORMS);
+
+    let mut names = Vec::with_capacity(keys.len());
+    let mut values = [0.0_f32; MAX_SCRIPT_UNIFORMS];
+    for (slot, key) in keys.into_iter().enumerate() {
+        names.push(key.clone());
+        let raw = emitted.get(key).copied().unwrap_or(0.0);
+        values[slot] = if raw.is_finite() { raw } else { 0.0 };
+    }
+    ScriptUniformTable { names, values }
+}
+
+/// Expand 8 log-spaced FFT bands into a smooth 64-bin spectrum array for the
+/// `64 × 1` `chroma_Spectrum` GPU texture when no explicit 64-band array is set.
+#[must_use]
+pub fn expand_fft8_to_spectrum64(bands: &[f32; 8]) -> [f32; 64] {
+    let mut out = [0.0_f32; 64];
+    for (i, dst) in out.iter_mut().enumerate() {
+        let t = (i as f32 / 63.0) * 7.0;
+        let lo = (t.floor() as usize).min(7);
+        let hi = (lo + 1).min(7);
+        let frac = t - lo as f32;
+        let a = if bands[lo].is_finite() {
+            bands[lo].clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let b = if bands[hi].is_finite() {
+            bands[hi].clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        *dst = a + (b - a) * frac;
+    }
+    out
+}
+
+fn script_uniform_channel_expr(slot: usize) -> Option<&'static str> {
+    const SLOTS: [&str; MAX_SCRIPT_UNIFORMS] = [
+        "chroma_ScriptUniform0.x",
+        "chroma_ScriptUniform0.y",
+        "chroma_ScriptUniform0.z",
+        "chroma_ScriptUniform0.w",
+        "chroma_ScriptUniform1.x",
+        "chroma_ScriptUniform1.y",
+        "chroma_ScriptUniform1.z",
+        "chroma_ScriptUniform1.w",
+        "chroma_ScriptUniform2.x",
+        "chroma_ScriptUniform2.y",
+        "chroma_ScriptUniform2.z",
+        "chroma_ScriptUniform2.w",
+        "chroma_ScriptUniform3.x",
+        "chroma_ScriptUniform3.y",
+        "chroma_ScriptUniform3.z",
+        "chroma_ScriptUniform3.w",
+    ];
+    SLOTS.get(slot).copied()
+}
+
+fn inject_after_version(source: &str, prelude: &str) -> String {
+    if let Some(ver_pos) = source.find("#version") {
+        if let Some(nl_rel) = source[ver_pos..].find('\n') {
+            let split = ver_pos + nl_rel + 1;
+            let mut out = String::with_capacity(source.len() + prelude.len());
+            out.push_str(&source[..split]);
+            out.push_str(prelude);
+            out.push_str(&source[split..]);
+            return out;
+        }
+    }
+    format!("{prelude}\n{source}")
+}
+
+/// Inject [`SPECTRUM_GLSL_PRELUDE`] after `#version ...` when a native shader
+/// references `chroma_Spectrum` and does not already bind `_chroma_spectrum_tex`.
+fn inject_spectrum_prelude_if_needed(source: &str) -> String {
+    if source.contains("_chroma_spectrum_tex") || !source.contains("chroma_Spectrum") {
+        return source.to_string();
+    }
+    inject_after_version(source, SPECTRUM_GLSL_PRELUDE)
+}
+
+/// Strip standalone `uniform float <name>;` declarations that would collide
+/// with `#define <name> (chroma_ScriptUniform<k>.<comp>)`.
+fn strip_standalone_uniform_float_decl(source: &str, name: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    for line in source.split_inclusive('\n') {
+        let trimmed = line.trim();
+        let is_decl = trimmed
+            .strip_prefix("uniform")
+            .and_then(|rest| rest.trim_start().strip_prefix("float"))
+            .and_then(|rest| rest.trim_start().strip_prefix(name))
+            .is_some_and(|rest| rest.trim_start() == ";");
+        if is_decl {
+            out.push_str("// bound via chroma_ScriptUniform\n");
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// Inject `_ChromaScriptUniforms` (set 1, binding 5) and `#define <name>`
+/// aliases for custom `script.js` `setUniform` bindings.
+fn inject_script_uniforms_prelude_if_needed(source: &str, names: &[String]) -> String {
+    let references_block = source.contains("chroma_ScriptUniform");
+    if names.is_empty() && !references_block {
+        return source.to_string();
+    }
+    let mut working = source.to_string();
+    let mut prelude = String::new();
+    if !working.contains("_ChromaScriptUniforms") {
+        prelude.push_str(SCRIPT_UNIFORMS_GLSL_BLOCK);
+    }
+    for (slot, name) in names.iter().take(MAX_SCRIPT_UNIFORMS).enumerate() {
+        if working.contains(&format!("#define {name} "))
+            || working.contains(&format!("#define {name}("))
+        {
+            continue;
+        }
+        if let Some(expr) = script_uniform_channel_expr(slot) {
+            working = strip_standalone_uniform_float_decl(&working, name);
+            prelude.push_str(&format!("#define {name} ({expr})\n"));
+        }
+    }
+    if prelude.is_empty() {
+        return working;
+    }
+    inject_after_version(&working, &prelude)
+}
+
 /// Resolve `#include "lygia/..."` and `#include "hg_sdf/..."` directives
 /// and inject SSF helper functions when referenced.
 fn preprocess_shader_with_helpers(
     source: &str,
     resource_dir: Option<&Path>,
     pass_index: u32,
+    script_uniform_names: &[String],
 ) -> Result<String, String> {
     let adapted = crate::syn_compat::adapt_syn_imported_shader(source, pass_index);
     let with_media = inject_media_prelude_if_needed(&adapted);
-    let with_helpers = inject_ssf_helpers_if_needed(&with_media);
+    let with_spectrum = inject_spectrum_prelude_if_needed(&with_media);
+    let with_script_uniforms =
+        inject_script_uniforms_prelude_if_needed(&with_spectrum, script_uniform_names);
+    let with_helpers = inject_ssf_helpers_if_needed(&with_script_uniforms);
     if !with_helpers.contains("#include") {
         return Ok(with_helpers);
     }
@@ -675,6 +880,9 @@ pub(crate) struct SceneSlot {
     /// Controls of the last frame this slot rendered (frozen into the
     /// outgoing scene when a crossfade starts).
     last_controls: ShaderControls,
+    /// Sorted custom `script.js` uniform names baked into the currently
+    /// cached shader pipeline(s); a change triggers a clean recompile.
+    compiled_script_uniform_names: Vec<String>,
 }
 
 impl SceneSlot {
@@ -686,6 +894,7 @@ impl SceneSlot {
             cached_multipass: Vec::new(),
             multipass_frame_index: 0,
             last_controls: [0.5; MAX_SHADER_CONTROLS],
+            compiled_script_uniform_names: Vec::new(),
         }
     }
 
@@ -730,6 +939,8 @@ struct Fade {
     /// The outgoing scene keeps the controls it last rendered with: the
     /// global controls and the script host now belong to the new scene.
     frozen_controls: ShaderControls,
+    /// Frozen custom `script.js` uniforms for the outgoing scene.
+    frozen_script_uniforms: ScriptUniformTable,
 }
 
 /// Long-lived GPU preview engine owned by [`crate::state::AppState`].
@@ -743,6 +954,12 @@ pub struct GpuPreviewEngine {
     renderer: Option<MultipassRenderer>,
     /// Scene-media slot sequence last applied to the renderer's media input.
     media_seq_applied: u64,
+    /// Optional explicit 64-band FFT spectrum override uploaded to the
+    /// `64 × 1` `chroma_Spectrum` GPU texture (falls back to smooth 8→64
+    /// expansion of `AudioUniformSnapshot::fft_bands`).
+    spectrum_64_override: Option<[f32; 64]>,
+    /// Current scene's custom `script.js` `setUniform` bindings and values.
+    script_uniforms: ScriptUniformTable,
     envelopes: SynAudioEnvelopeBank,
     last_elapsed_secs: f32,
     transition_orchestrator: TransitionOrchestrator,
@@ -779,6 +996,8 @@ impl GpuPreviewEngine {
             crossfade: None,
             renderer: None,
             media_seq_applied: 0,
+            spectrum_64_override: None,
+            script_uniforms: ScriptUniformTable::default(),
             envelopes: SynAudioEnvelopeBank::new(),
             last_elapsed_secs: 0.0,
             transition_orchestrator: TransitionOrchestrator::new(idle_spec),
@@ -847,6 +1066,24 @@ impl GpuPreviewEngine {
         Ok(())
     }
 
+    /// Install an explicit 64-band FFT spectrum (`[0.0, 1.0]`) to be uploaded
+    /// to the `64 × 1` `chroma_Spectrum` GPU texture on subsequent frames.
+    pub fn set_spectrum_64(&mut self, bins: [f32; 64]) {
+        self.spectrum_64_override = Some(bins);
+    }
+
+    /// Clear any explicit 64-band FFT spectrum override and return to deriving
+    /// the 64-texel texture from `AudioUniformSnapshot::fft_bands`.
+    pub fn clear_spectrum_64(&mut self) {
+        self.spectrum_64_override = None;
+    }
+
+    /// Update the active scene's custom `script.js` `setUniform` bindings and
+    /// values (`chroma_ScriptUniform0..3`).
+    pub fn set_script_uniforms(&mut self, table: ScriptUniformTable) {
+        self.script_uniforms = table;
+    }
+
     /// Current transition-orchestrator phase label for diagnostics.
     #[must_use]
     pub fn transition_phase_name(&self) -> &'static str {
@@ -861,6 +1098,7 @@ impl GpuPreviewEngine {
     /// If no `main.glsl` exists, transitions cleanly to [`GpuRenderState::Idle`].
     pub fn set_scene(&mut self, scene_id: String, scene_dir: &Path) {
         self.fade = None;
+        self.script_uniforms = ScriptUniformTable::default();
         let slot = SceneSlot::load(scene_id.clone(), scene_dir);
         if let GpuRenderState::Active {
             fragment_source, ..
@@ -924,8 +1162,10 @@ impl GpuPreviewEngine {
             .transition_orchestrator
             .cue_next(orchestrator_spec(&scene_id, &fragment_source));
         let outgoing = std::mem::replace(&mut self.current, incoming);
+        let frozen_script_uniforms = std::mem::take(&mut self.script_uniforms);
         self.fade = Some(Fade {
             frozen_controls: outgoing.last_controls,
+            frozen_script_uniforms,
             outgoing,
             duration_secs: fade_secs,
             start_secs: None,
@@ -943,6 +1183,7 @@ impl GpuPreviewEngine {
     /// Author preview and unit tests). Always a hard cut.
     pub fn set_inline_shader(&mut self, scene_id: String, fragment_source: String) {
         self.fade = None;
+        self.script_uniforms = ScriptUniformTable::default();
         self.current = SceneSlot::with_state(GpuRenderState::Active {
             scene_id,
             shader_path: PathBuf::from("<inline>"),
@@ -956,6 +1197,7 @@ impl GpuPreviewEngine {
     /// Disarm the GPU preview engine back to [`GpuRenderState::Idle`].
     pub fn clear_scene(&mut self) {
         self.fade = None;
+        self.script_uniforms = ScriptUniformTable::default();
         self.current = SceneSlot::with_state(GpuRenderState::Idle);
     }
 
@@ -1263,6 +1505,8 @@ impl GpuPreviewEngine {
             fade,
             crossfade,
             renderer,
+            spectrum_64_override,
+            script_uniforms,
             resource_dir,
             meta_pass,
             transition_orchestrator,
@@ -1272,6 +1516,11 @@ impl GpuPreviewEngine {
             return Err("wgpu renderer unavailable".into());
         };
         let resource_dir = resource_dir.as_deref();
+
+        let spectrum_bins =
+            spectrum_64_override.unwrap_or_else(|| expand_fft8_to_spectrum64(&audio.fft_bands));
+        renderer.upload_spectrum(&spectrum_bins);
+        renderer.upload_script_uniforms(&script_uniforms.values);
 
         let Some(active_fade) = fade.as_mut() else {
             return render_slot(
@@ -1284,6 +1533,7 @@ impl GpuPreviewEngine {
                 frame,
                 audio,
                 controls,
+                &script_uniforms.names,
                 bpm_override,
                 external_clock,
                 &envelopes,
@@ -1298,6 +1548,7 @@ impl GpuPreviewEngine {
             ((elapsed_secs - start) / active_fade.duration_secs).clamp(0.0, 1.0)
         });
         let frozen = active_fade.frozen_controls;
+        let frozen_script_uniforms = &active_fade.frozen_script_uniforms;
         let outgoing = &mut active_fade.outgoing;
         let blend = crossfade.get_or_insert_with(|| CrossfadePass::new(renderer.device()));
         let mut finish_cell = Some(finish);
@@ -1312,6 +1563,7 @@ impl GpuPreviewEngine {
             frame,
             audio,
             controls,
+            &script_uniforms.names,
             bpm_override,
             external_clock,
             &envelopes,
@@ -1319,6 +1571,7 @@ impl GpuPreviewEngine {
             |incoming_target, r, meta| {
                 let incoming_tex = incoming_target.texture(r)?;
                 let mut no_meta = None;
+                r.upload_script_uniforms(&frozen_script_uniforms.values);
                 let mixed = render_slot(
                     outgoing,
                     r,
@@ -1329,6 +1582,7 @@ impl GpuPreviewEngine {
                     frame,
                     audio,
                     frozen,
+                    &frozen_script_uniforms.names,
                     bpm_override,
                     external_clock,
                     &envelopes,
@@ -1395,6 +1649,8 @@ impl GpuPreviewEngine {
                 let _ = transition_orchestrator.abort();
                 if let Some(f) = fade.take() {
                     *current = f.outgoing;
+                    *script_uniforms = f.frozen_script_uniforms;
+                    renderer.upload_script_uniforms(&script_uniforms.values);
                 }
                 match finish_cell.take() {
                     Some(finish) => render_slot(
@@ -1407,6 +1663,7 @@ impl GpuPreviewEngine {
                         frame,
                         audio,
                         controls,
+                        &script_uniforms.names,
                         bpm_override,
                         external_clock,
                         &envelopes,
@@ -1439,6 +1696,7 @@ pub(crate) fn render_slot_visit<R>(
     visit: impl FnOnce(&chromaticity_render::wgpu::Texture) -> R,
 ) -> Result<R, String> {
     let mut no_meta = None;
+    renderer.upload_spectrum(&expand_fft8_to_spectrum64(&audio.fft_bands));
     render_slot(
         slot,
         renderer,
@@ -1449,6 +1707,7 @@ pub(crate) fn render_slot_visit<R>(
         frame,
         audio,
         controls,
+        &[],
         bpm_override,
         external_clock,
         envelopes,
@@ -1478,6 +1737,7 @@ fn render_slot<R>(
     frame: u64,
     audio: &AudioUniformSnapshot,
     controls: ShaderControls,
+    script_uniform_names: &[String],
     bpm_override: &BpmOverrideState,
     external_clock: Option<ExternalClockSample>,
     envelopes: &SynAudioEnvelopes,
@@ -1488,6 +1748,13 @@ fn render_slot<R>(
         &mut Option<MetaPostPass>,
     ) -> Result<R, chromaticity_render::RenderError>,
 ) -> Result<R, String> {
+    if slot.compiled_script_uniform_names.as_slice() != script_uniform_names {
+        slot.cached_pass = None;
+        slot.cached_multipass_sources = None;
+        slot.cached_multipass.clear();
+        slot.compiled_script_uniform_names = script_uniform_names.to_vec();
+    }
+
     let (scene_id, fragment_source, extra_passes) = match &slot.state {
         GpuRenderState::Idle => return Err("gpu renderer is idle (no active main.glsl)".into()),
         GpuRenderState::Error { message, .. } => return Err(message.clone()),
@@ -1533,6 +1800,7 @@ fn render_slot<R>(
                     &p.fragment_glsl,
                     resource_dir,
                     idx as u32,
+                    script_uniform_names,
                 ) {
                     Ok(src) => src,
                     Err(msg) => {
@@ -1554,6 +1822,7 @@ fn render_slot<R>(
                 &fragment_source,
                 resource_dir,
                 extra_passes.len() as u32,
+                script_uniform_names,
             ) {
                 Ok(src) => src,
                 Err(msg) => {
@@ -1656,17 +1925,21 @@ fn render_slot<R>(
     }
 
     if slot.cached_pass.is_none() {
-        let resolved_source =
-            match preprocess_shader_with_helpers(&fragment_source, resource_dir, 0) {
-                Ok(src) => src,
-                Err(msg) => {
-                    slot.state = GpuRenderState::Error {
-                        scene_id,
-                        message: msg.clone(),
-                    };
-                    return Err(msg);
-                }
-            };
+        let resolved_source = match preprocess_shader_with_helpers(
+            &fragment_source,
+            resource_dir,
+            0,
+            script_uniform_names,
+        ) {
+            Ok(src) => src,
+            Err(msg) => {
+                slot.state = GpuRenderState::Error {
+                    scene_id,
+                    message: msg.clone(),
+                };
+                return Err(msg);
+            }
+        };
         match renderer.compile_cached_single_pass(&scene_id, &resolved_source, &uniforms, (w, h)) {
             Ok(pass) => slot.cached_pass = Some(pass),
             Err(err) => {
@@ -3495,5 +3768,140 @@ void main() {{ {body} }}
             "vec4 my_loadMedia() {}",
             "_loadMedia"
         ));
+    }
+
+    #[test]
+    fn chroma_spectrum_64_band_texture_reports_size_64_and_separates_bins() {
+        let shader = r#"
+#version 450
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 fragColor;
+
+layout(set = 0, binding = 0) uniform Uniforms {
+    vec4 chroma_Time;
+    vec4 chroma_Resolution;
+    vec4 chroma_BPM;
+    vec4 chroma_AudioRMS;
+    vec4 chroma_AudioPeak;
+    float chroma_AudioFFT[8];
+    vec4 chroma_Ctrl0;
+    vec4 chroma_Ctrl1;
+    vec4 chroma_Ctrl2;
+    vec4 chroma_Ctrl3;
+    vec4 chroma_Ctrl4;
+    vec4 chroma_Ctrl5;
+    vec4 chroma_Ctrl6;
+    vec4 chroma_Ctrl7;
+};
+
+void main() {
+    ivec2 sz = textureSize(chroma_Spectrum, 0);
+    float size_ok = (sz.x == 64 && sz.y == 1) ? 1.0 : 0.0;
+    float bin48 = texture(chroma_Spectrum, vec2((48.0 + 0.5) / 64.0, 0.5)).r;
+    float bin4 = texture(chroma_Spectrum, vec2((4.0 + 0.5) / 64.0, 0.5)).r;
+    fragColor = vec4(size_ok, bin48, bin4, 1.0) + 0.0 * chroma_Time;
+}
+"#;
+        let mut engine = GpuPreviewEngine::new();
+        engine.set_inline_shader("spectrum-64-test".into(), shader.to_string());
+        let mut bins = [0.0_f32; 64];
+        bins[48] = 1.0;
+        bins[4] = 0.0;
+        engine.set_spectrum_64(bins);
+
+        let bytes = engine
+            .render_frame(
+                16,
+                16,
+                0.5,
+                1,
+                &AudioUniformSnapshot::default(),
+                [0.5; MAX_SHADER_CONTROLS],
+            )
+            .expect("64-band chroma_Spectrum shader must compile and render on Metal");
+        assert_eq!(bytes.len(), 16 * 16 * 4);
+        assert_eq!(
+            bytes[0], 255,
+            "textureSize(chroma_Spectrum, 0) must equal ivec2(64, 1)"
+        );
+        assert!(
+            bytes[1] >= 250,
+            "bin 48 must sample bright (~255), got {}",
+            bytes[1]
+        );
+        assert!(
+            bytes[2] <= 5,
+            "bin 4 must sample dark (~0), got {}",
+            bytes[2]
+        );
+    }
+
+    #[test]
+    fn custom_script_set_uniform_drives_shader_brightness_on_gpu() {
+        let mut host = crate::script_host::ScriptHost::new();
+        host.set_inline_script(
+            "custom-uniform-gpu".into(),
+            r#"
+            function update(dt) {
+                setUniform('ctrl_0', 0.25);
+                setUniform('custom_glow', 0.8);
+            }
+            "#
+            .into(),
+        );
+        assert_eq!(
+            host.state_name(),
+            "active",
+            "script host status: {:?}",
+            host.status()
+        );
+        let audio = AudioUniformSnapshot::default();
+        let _ = host.tick(0.016, 0.016, 1, &audio);
+        let table = pack_script_uniforms(host.last_emitted());
+        assert_eq!(table.names, vec!["custom_glow".to_string()]);
+        assert!((table.values[0] - 0.8).abs() < 1e-4);
+
+        let shader = r#"
+#version 450
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 fragColor;
+
+layout(set = 0, binding = 0) uniform Uniforms {
+    vec4 chroma_Time;
+    vec4 chroma_Resolution;
+    vec4 chroma_BPM;
+    vec4 chroma_AudioRMS;
+    vec4 chroma_AudioPeak;
+    float chroma_AudioFFT[8];
+    vec4 chroma_Ctrl0;
+    vec4 chroma_Ctrl1;
+    vec4 chroma_Ctrl2;
+    vec4 chroma_Ctrl3;
+};
+
+uniform float custom_glow;
+
+void main() {
+    fragColor = vec4(custom_glow, custom_glow * 0.5, 0.0, 1.0) + 0.0 * chroma_Time;
+}
+"#;
+        let mut engine = GpuPreviewEngine::new();
+        engine.set_inline_shader("custom-uniform-gpu".into(), shader.to_string());
+        engine.set_script_uniforms(table);
+
+        let bytes = engine
+            .render_frame(16, 16, 0.016, 1, &audio, [0.5; MAX_SHADER_CONTROLS])
+            .expect("custom script uniform shader must compile and render on Metal");
+        assert_eq!(bytes.len(), 16 * 16 * 4);
+        assert!(
+            (200..=208).contains(&bytes[0]),
+            "custom_glow=0.8 must render ~204 red channel (not 0), got {}",
+            bytes[0]
+        );
+        assert!(
+            (98..=106).contains(&bytes[1]),
+            "custom_glow*0.5=0.4 must render ~102 green channel, got {}",
+            bytes[1]
+        );
     }
 }

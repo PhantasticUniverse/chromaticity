@@ -74,6 +74,7 @@ pub fn render_gpu_frame(
             Err(p) => p.into_inner(),
         };
         gpu.sync_media(media_seq, media_frame.as_deref())?;
+        gpu.set_script_uniforms(inputs.script_uniforms);
         // Meta Controls run on the GPU before the single readback.
         let bytes = gpu.render_frame_with_meta_and_clock(
             width,
@@ -112,6 +113,7 @@ pub(crate) struct FrameInputs {
     pub frame: u64,
     pub audio: AudioUniformSnapshot,
     pub controls: crate::render::ShaderControls,
+    pub script_uniforms: crate::render::ScriptUniformTable,
     pub meta: MetaColorConfig,
     pub bpm_override: crate::render::BpmOverrideState,
     pub external_clock: Option<ExternalClockSample>,
@@ -215,14 +217,18 @@ pub(crate) fn gather_frame_inputs(app_state: &AppState) -> FrameInputs {
     script_audio.bpm = resolved_bpm.bpm;
 
     // Tick the QuickJS `script.js` host if active, apply any `randomizeControl`
-    // / `defaultControl` requests back to canonical state, and fold emitted
-    // `ctrl_0..ctrl_15` reactive overrides into this frame's uniform controls.
-    let emitted = {
+    // / `defaultControl` requests back to canonical state, fold emitted
+    // `ctrl_0..ctrl_31` reactive overrides into this frame's uniform controls,
+    // and pack arbitrary named `setUniform('name', value)` floats into the
+    // 16-slot `chroma_ScriptUniform0..3` table.
+    let (emitted, script_uniforms) = {
         let mut script_guard = match app_state.script_host.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        script_guard.tick_at(elapsed_secs, frame, &script_audio)
+        let emitted = script_guard.tick_at(elapsed_secs, frame, &script_audio);
+        let script_uniforms = crate::render::pack_script_uniforms(script_guard.last_emitted());
+        (emitted, script_uniforms)
     };
     for (i, slot) in controls.iter_mut().enumerate() {
         let key = format!("ctrl_{i}");
@@ -294,6 +300,7 @@ pub(crate) fn gather_frame_inputs(app_state: &AppState) -> FrameInputs {
         frame,
         audio,
         controls,
+        script_uniforms,
         meta: meta_cfg,
         bpm_override,
         external_clock,

@@ -118,6 +118,9 @@ const BUS_MIC: u8 = 1;
 pub struct BroadcastAudio {
     /// Captured PCM at 48 kHz stereo, filled by the audio runtime.
     pub tap: PcmTap,
+    /// Optional secondary microphone PCM tap mixed simultaneously alongside
+    /// the primary `MasterAudio` tap.
+    mic_tap: Mutex<Option<PcmTap>>,
     sinks: Mutex<Vec<(u64, PcmTap)>>,
     replay: Mutex<std::collections::VecDeque<ReplayBlock>>,
     drift: Mutex<DriftController>,
@@ -141,6 +144,7 @@ impl BroadcastAudio {
     pub fn new() -> Self {
         Self {
             tap: PcmTap::new_steerable(TAP_FRAMES),
+            mic_tap: Mutex::new(None),
             sinks: Mutex::new(Vec::new()),
             replay: Mutex::new(std::collections::VecDeque::new()),
             drift: Mutex::new(DriftController::default()),
@@ -237,6 +241,36 @@ impl BroadcastAudio {
         }
     }
 
+    /// Attach a secondary microphone [`PcmTap`] so [`Self::step`] mixes both
+    /// `BusId::MasterAudio` (primary tap) and `BusId::Microphone` (secondary
+    /// tap) simultaneously into the program output.
+    pub fn set_secondary_mic_tap(&self, tap: PcmTap) {
+        let mut guard = match self.mic_tap.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *guard = Some(tap);
+    }
+
+    /// Detach any active secondary microphone [`PcmTap`].
+    pub fn clear_secondary_mic_tap(&self) {
+        let mut guard = match self.mic_tap.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *guard = None;
+    }
+
+    /// Return a cloned handle to the active secondary microphone tap, if any.
+    #[must_use]
+    pub fn secondary_mic_tap(&self) -> Option<PcmTap> {
+        let guard = match self.mic_tap.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.clone()
+    }
+
     /// Turn clock-drift steering on or off (on by default).
     pub fn set_drift_steering(&self, on: bool) {
         self.steering.store(on, Ordering::Relaxed);
@@ -298,12 +332,40 @@ impl BroadcastAudio {
             self.ratio_ppm
                 .store(((ratio - 1.0) * 1e6).round() as i64, Ordering::Relaxed);
         }
+        let primary_bus = self.source_bus();
+        let mut mic_buf = [0.0_f32; BLOCK_FRAMES * 2];
+        let mic_active = if primary_bus == BusId::MasterAudio {
+            if let Some(mic_tap) = self.secondary_mic_tap() {
+                let mic_trimmed = mic_tap.trim(TRIM_ABOVE, TRIM_KEEP);
+                if mic_trimmed > 0 {
+                    self.trimmed_frames
+                        .fetch_add(mic_trimmed as u64, Ordering::Relaxed);
+                }
+                let mic_len = input.len().min(mic_buf.len());
+                mic_tap.pop_into(&mut mic_buf[..mic_len]);
+                Some(mic_len)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         {
             let mut mixer = match mixer.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            mixer.mix_stereo_block(&[(self.source_bus(), &*input)], output);
+            if let Some(mic_len) = mic_active {
+                mixer.mix_stereo_block(
+                    &[
+                        (BusId::MasterAudio, &*input),
+                        (BusId::Microphone, &mic_buf[..mic_len]),
+                    ],
+                    output,
+                );
+            } else {
+                mixer.mix_stereo_block(&[(primary_bus, &*input)], output);
+            }
         }
         {
             let mut sinks = self.lock_sinks();
@@ -784,5 +846,96 @@ mod tests {
         let post = ticks.load(Ordering::Relaxed);
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(post, ticks.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn simultaneous_master_and_secondary_mic_taps_mix_with_independent_bus_controls() {
+        let audio = BroadcastAudio::unsteered();
+        audio.set_source_for_preference(Some(SYSTEM_AUDIO_PREFERENCE));
+        assert_eq!(audio.source_bus(), BusId::MasterAudio);
+
+        let mic_tap = PcmTap::new(TAP_FRAMES);
+        audio.set_secondary_mic_tap(mic_tap.clone());
+        assert!(audio.secondary_mic_tap().is_some());
+
+        let mixer = Mutex::new(BroadcastMixer::new(48_000));
+        let master_samples = vec![0.20_f32; BLOCK_FRAMES * 2];
+        let mic_samples = vec![0.10_f32; BLOCK_FRAMES * 2];
+
+        // 1. Both buses unmuted at unity gain: program output sums master + mic (0.30).
+        audio.tap.push(48_000, 2, &master_samples);
+        mic_tap.push(48_000, 2, &mic_samples);
+        let summed = run_block(&audio, &mixer);
+        for &sample in &summed {
+            assert!(
+                (sample - 0.30).abs() < 1e-4,
+                "expected master (0.20) + mic (0.10) = 0.30, got {sample}"
+            );
+        }
+        {
+            let m = mixer.lock().unwrap();
+            let master_meter = m.bus_meter(BusId::MasterAudio).unwrap();
+            let mic_meter = m.bus_meter(BusId::Microphone).unwrap();
+            assert!((master_meter.left_peak - 0.20).abs() < 1e-4);
+            assert!((mic_meter.left_peak - 0.10).abs() < 1e-4);
+        }
+
+        // 2. Muting Microphone silences only the secondary mic tap; MasterAudio still passes.
+        mixer.lock().unwrap().configure_bus(
+            BusId::Microphone,
+            BusConfig {
+                muted: true,
+                ..BusConfig::default()
+            },
+        );
+        audio.tap.push(48_000, 2, &master_samples);
+        mic_tap.push(48_000, 2, &mic_samples);
+        let master_only = run_block(&audio, &mixer);
+        for &sample in &master_only {
+            assert!(
+                (sample - 0.20).abs() < 1e-4,
+                "expected master-only 0.20 when mic muted, got {sample}"
+            );
+        }
+
+        // 3. Unmuting Microphone while attenuating MasterAudio by -6.0206 dB (~0.5x)
+        //    yields 0.10 (master) + 0.10 (mic) = 0.20.
+        {
+            let mut m = mixer.lock().unwrap();
+            m.configure_bus(BusId::Microphone, BusConfig::default());
+            m.configure_bus(
+                BusId::MasterAudio,
+                BusConfig {
+                    gain_db: -6.020_6,
+                    ..BusConfig::default()
+                },
+            );
+        }
+        audio.tap.push(48_000, 2, &master_samples);
+        mic_tap.push(48_000, 2, &mic_samples);
+        let scaled_sum = run_block(&audio, &mixer);
+        for &sample in &scaled_sum {
+            assert!(
+                (sample - 0.20).abs() < 1e-3,
+                "expected 0.10 (attenuated master) + 0.10 (unity mic) = 0.20, got {sample}"
+            );
+        }
+
+        // 4. Clearing the secondary mic tap removes its contribution cleanly.
+        audio.clear_secondary_mic_tap();
+        assert!(audio.secondary_mic_tap().is_none());
+        mixer
+            .lock()
+            .unwrap()
+            .configure_bus(BusId::MasterAudio, BusConfig::default());
+        audio.tap.push(48_000, 2, &master_samples);
+        mic_tap.push(48_000, 2, &mic_samples);
+        let after_clear = run_block(&audio, &mixer);
+        for &sample in &after_clear {
+            assert!(
+                (sample - 0.20).abs() < 1e-4,
+                "expected master-only 0.20 after clear_secondary_mic_tap, got {sample}"
+            );
+        }
     }
 }

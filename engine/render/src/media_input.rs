@@ -57,13 +57,23 @@ impl MediaKind {
 /// Largest accepted media frame edge (pixels).
 pub const MAX_MEDIA_DIM: u32 = 4096;
 
-/// GPU-side scene media binding (bind group 1). Owned by
-/// [`crate::MultipassRenderer`].
+/// Width in texels of the 64-band `chroma_Spectrum` GPU texture (`64 × 1` RGBA8).
+pub const SPECTRUM_TEX_WIDTH: u32 = 64;
+
+/// Number of custom scalar `script.js` uniform slots bound at set 1, binding 5
+/// (`chroma_ScriptUniform0..3`, 4 × `vec4` = 16 floats).
+pub const SCRIPT_UNIFORM_SLOTS: usize = 16;
+
+/// GPU-side scene media, 64-band spectrum, and custom script uniform binding
+/// (bind group 1). Owned by [`crate::MultipassRenderer`].
 pub struct MediaInput {
     layout: wgpu::BindGroupLayout,
     texture: wgpu::Texture,
     sampler: wgpu::Sampler,
     info_buffer: wgpu::Buffer,
+    spectrum_texture: wgpu::Texture,
+    spectrum_sampler: wgpu::Sampler,
+    script_uniforms_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     size: (u32, u32),
     /// `[active, type, w, h, target_w, target_h, 0, 0]`.
@@ -101,6 +111,32 @@ impl MediaInput {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -119,19 +155,50 @@ impl MediaInput {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let spectrum_texture = create_spectrum_texture(device);
+        let spectrum_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("chromaticity-render spectrum sampler (linear/clamp)"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let script_uniforms_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("chromaticity-render custom script uniforms"),
+            size: (SCRIPT_UNIFORM_SLOTS * std::mem::size_of::<f32>()) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let texture = create_media_texture(device, (1, 1));
-        let bind_group = create_bind_group(device, &layout, &texture, &sampler, &info_buffer);
+        let bind_group = create_bind_group(
+            device,
+            &layout,
+            &texture,
+            &sampler,
+            &info_buffer,
+            &spectrum_texture,
+            &spectrum_sampler,
+            &script_uniforms_buffer,
+        );
         let media = Self {
             layout,
             texture,
             sampler,
             info_buffer,
+            spectrum_texture,
+            spectrum_sampler,
+            script_uniforms_buffer,
             bind_group,
             size: (1, 1),
             info: [0.0; 8],
         };
         media.write_black(queue);
         media.write_info(queue);
+        media.upload_spectrum(queue, &[0.0; SPECTRUM_TEX_WIDTH as usize]);
+        media.upload_script_uniforms(queue, &[0.0; SCRIPT_UNIFORM_SLOTS]);
         media
     }
 
@@ -180,6 +247,9 @@ impl MediaInput {
                 &self.texture,
                 &self.sampler,
                 &self.info_buffer,
+                &self.spectrum_texture,
+                &self.spectrum_sampler,
+                &self.script_uniforms_buffer,
             );
             self.size = (width, height);
         }
@@ -202,12 +272,59 @@ impl MediaInput {
                 &self.texture,
                 &self.sampler,
                 &self.info_buffer,
+                &self.spectrum_texture,
+                &self.spectrum_sampler,
+                &self.script_uniforms_buffer,
             );
             self.size = (1, 1);
         }
         self.write_black(queue);
         self.info[0..4].copy_from_slice(&[0.0; 4]);
         self.write_info(queue);
+    }
+
+    /// Upload 64 normalized FFT spectrum bins (`[0.0, 1.0]`) into the shared
+    /// `64 × 1` `Rgba8Unorm` GPU texture bound at set 1, bindings 3..4.
+    pub fn upload_spectrum(&self, queue: &wgpu::Queue, bins: &[f32; SPECTRUM_TEX_WIDTH as usize]) {
+        let mut rgba = [0u8; SPECTRUM_TEX_WIDTH as usize * 4];
+        for (i, &val) in bins.iter().enumerate() {
+            let norm = if val.is_finite() {
+                val.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let byte = (norm * 255.0).round() as u8;
+            let base = i * 4;
+            rgba[base] = byte;
+            rgba[base + 1] = byte;
+            rgba[base + 2] = byte;
+            rgba[base + 3] = 255;
+        }
+        write_texture(
+            queue,
+            &self.spectrum_texture,
+            (SPECTRUM_TEX_WIDTH, 1),
+            &rgba,
+        );
+    }
+
+    /// Upload 16 custom `script.js` scalar uniform floats into the shared
+    /// std140 uniform buffer (`chroma_ScriptUniform0..3`) bound at set 1,
+    /// binding 5.
+    pub fn upload_script_uniforms(
+        &self,
+        queue: &wgpu::Queue,
+        values: &[f32; SCRIPT_UNIFORM_SLOTS],
+    ) {
+        let mut sanitized = [0.0_f32; SCRIPT_UNIFORM_SLOTS];
+        for (dst, &src) in sanitized.iter_mut().zip(values.iter()) {
+            *dst = if src.is_finite() { src } else { 0.0 };
+        }
+        queue.write_buffer(
+            &self.script_uniforms_buffer,
+            0,
+            bytemuck::cast_slice(&sanitized),
+        );
     }
 
     pub(crate) fn layout(&self) -> &wgpu::BindGroupLayout {
@@ -259,14 +376,36 @@ fn create_media_texture(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Textur
     })
 }
 
+fn create_spectrum_texture(device: &wgpu::Device) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("chromaticity-render 64-band spectrum texture"),
+        size: wgpu::Extent3d {
+            width: SPECTRUM_TEX_WIDTH,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn create_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     texture: &wgpu::Texture,
     sampler: &wgpu::Sampler,
     info_buffer: &wgpu::Buffer,
+    spectrum_texture: &wgpu::Texture,
+    spectrum_sampler: &wgpu::Sampler,
+    script_uniforms_buffer: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let spectrum_view = spectrum_texture.create_view(&wgpu::TextureViewDescriptor::default());
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("chromaticity-render media bind group (set 1)"),
         layout,
@@ -282,6 +421,18 @@ fn create_bind_group(
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: info_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&spectrum_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(spectrum_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: script_uniforms_buffer.as_entire_binding(),
             },
         ],
     })

@@ -18,8 +18,8 @@
 
 use crate::state::AppState;
 use chromaticity_runtime::broadcast_stream::{
-    BroadcastStreamer, MIN_ALLOWED_BITRATE_KBPS, StreamEndpointConfig, StreamProtocol,
-    StreamSecretKey,
+    BroadcastStreamer, MIN_ALLOWED_BITRATE_KBPS, ReconnectWatchdog, StreamEndpointConfig,
+    StreamProtocol, StreamSecretKey,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -545,6 +545,14 @@ pub enum StreamLifecycle {
         transport: StreamTransport,
         frames_pushed: u64,
     },
+    /// Broadcast transport failed and is awaiting an exponential-backoff retry.
+    Reconnecting {
+        streamer: BroadcastStreamer,
+        watchdog: ReconnectWatchdog,
+        attempt: u32,
+        next_retry_at_ms: u64,
+        last_error: String,
+    },
     /// Broadcast terminated unexpectedly due to a transport/encoder failure.
     Failed {
         streamer: BroadcastStreamer,
@@ -559,6 +567,7 @@ impl StreamLifecycle {
         match self {
             Self::Offline { .. } => "offline",
             Self::Live { .. } => "live",
+            Self::Reconnecting { .. } => "reconnecting",
             Self::Failed { .. } => "failed",
         }
     }
@@ -575,6 +584,7 @@ impl StreamLifecycle {
         match self {
             Self::Offline { last_error } => last_error.as_deref(),
             Self::Live { .. } => None,
+            Self::Reconnecting { last_error, .. } => Some(last_error.as_str()),
             Self::Failed { error, .. } => Some(error.as_str()),
         }
     }
@@ -584,7 +594,7 @@ impl StreamLifecycle {
     pub fn frames_pushed(&self) -> u64 {
         match self {
             Self::Live { frames_pushed, .. } => *frames_pushed,
-            Self::Offline { .. } | Self::Failed { .. } => 0,
+            Self::Offline { .. } | Self::Reconnecting { .. } | Self::Failed { .. } => 0,
         }
     }
 }
@@ -611,7 +621,9 @@ impl core::fmt::Debug for TwitchStreamProcess {
             StreamLifecycle::Live { transport, .. } => {
                 (transport.is_direct(), transport.is_program_mix())
             }
-            StreamLifecycle::Offline { .. } | StreamLifecycle::Failed { .. } => (false, false),
+            StreamLifecycle::Offline { .. }
+            | StreamLifecycle::Reconnecting { .. }
+            | StreamLifecycle::Failed { .. } => (false, false),
         };
         f.debug_struct("TwitchStreamProcess")
             .field("state", &self.state_name())
@@ -688,7 +700,8 @@ impl TwitchStreamProcess {
                 transport.shutdown();
                 streamer.stop();
             }
-            StreamLifecycle::Failed { mut streamer, .. } => {
+            StreamLifecycle::Reconnecting { mut streamer, .. }
+            | StreamLifecycle::Failed { mut streamer, .. } => {
                 streamer.stop();
             }
             StreamLifecycle::Offline { .. } => {}
@@ -758,6 +771,7 @@ impl TwitchStreamProcess {
                 ..
             }
             | StreamLifecycle::Offline { .. }
+            | StreamLifecycle::Reconnecting { .. }
             | StreamLifecycle::Failed { .. } => None,
         };
 
@@ -766,28 +780,44 @@ impl TwitchStreamProcess {
         }
     }
 
-    /// Transitions a [`StreamLifecycle::Live`] session into
-    /// [`StreamLifecycle::Failed`], redacting secrets and cleanly shutting down
-    /// the active transport. Returns the redacted error message.
+    /// Transitions a [`StreamLifecycle::Live`] or [`StreamLifecycle::Reconnecting`]
+    /// session through [`ReconnectWatchdog`], redacting secrets and cleanly shutting
+    /// down any active transport. Enters [`StreamLifecycle::Reconnecting`] while retry
+    /// budget remains, or [`StreamLifecycle::Failed`] once retries are exhausted.
     fn fail_live(&mut self, raw_msg: &str) -> String {
+        self.handle_transport_failure_at(current_unix_ms(), raw_msg)
+    }
+
+    /// Deterministic timestamp-injected transport failure transition used by
+    /// [`Self::fail_live`] and unit tests.
+    fn handle_transport_failure_at(&mut self, now_ms: u64, raw_msg: &str) -> String {
         let prev = std::mem::replace(
             &mut self.lifecycle,
             StreamLifecycle::Offline { last_error: None },
         );
         match prev {
             StreamLifecycle::Live {
-                mut streamer,
+                streamer,
                 transport,
                 ..
             } => {
-                let redacted = streamer.config().stream_key.redact_in_text(raw_msg);
                 transport.shutdown();
-                let _ = streamer.on_transport_error(current_unix_ms(), &redacted);
-                self.lifecycle = StreamLifecycle::Failed {
-                    streamer,
-                    error: redacted.clone(),
-                };
-                redacted
+                let watchdog = ReconnectWatchdog::new(streamer.config().max_reconnect_attempts);
+                let (next_lifecycle, msg) =
+                    transition_after_transport_error(streamer, watchdog, now_ms, raw_msg);
+                self.lifecycle = next_lifecycle;
+                msg
+            }
+            StreamLifecycle::Reconnecting {
+                mut streamer,
+                watchdog,
+                ..
+            } => {
+                let _ = streamer.poll_reconnect(now_ms);
+                let (next_lifecycle, msg) =
+                    transition_after_transport_error(streamer, watchdog, now_ms, raw_msg);
+                self.lifecycle = next_lifecycle;
+                msg
             }
             other => {
                 self.lifecycle = other;
@@ -812,6 +842,50 @@ impl TwitchStreamProcess {
             encoder: self.encoder.clone(),
             last_error: self.lifecycle.last_error().map(str::to_owned),
         }
+    }
+}
+
+fn transition_after_transport_error(
+    mut streamer: BroadcastStreamer,
+    mut watchdog: ReconnectWatchdog,
+    now_ms: u64,
+    raw_msg: &str,
+) -> (StreamLifecycle, String) {
+    let redacted = streamer.config().stream_key.redact_in_text(raw_msg);
+    let _ = streamer.on_transport_error(now_ms, &redacted);
+    if let Some(plan) = watchdog.schedule_retry(now_ms) {
+        let retry_secs = (plan.delay_ms / 1_000).max(1);
+        let actionable = format!(
+            "{redacted} (reconnecting attempt {}/{}, retry in {retry_secs}s)",
+            plan.attempt,
+            watchdog.max_attempts()
+        );
+        (
+            StreamLifecycle::Reconnecting {
+                streamer,
+                watchdog,
+                attempt: plan.attempt,
+                next_retry_at_ms: plan.next_retry_ms,
+                last_error: actionable.clone(),
+            },
+            actionable,
+        )
+    } else {
+        let exhausted = if watchdog.max_attempts() > 0 {
+            format!(
+                "exhausted {} reconnect attempts: {redacted}",
+                watchdog.max_attempts()
+            )
+        } else {
+            redacted
+        };
+        (
+            StreamLifecycle::Failed {
+                streamer,
+                error: exhausted.clone(),
+            },
+            exhausted,
+        )
     }
 }
 
@@ -1189,7 +1263,7 @@ fn push_program_mix_frame(
         StreamLifecycle::Offline { last_error: None },
     );
     let StreamLifecycle::Live {
-        mut streamer,
+        streamer,
         transport: StreamTransport::ProgramMixPending(pending),
         frames_pushed,
     } = prev
@@ -1217,13 +1291,11 @@ fn push_program_mix_frame(
         }
         Err(err) => {
             let raw_msg = format!("program-mix stream stopped: {err}");
-            let redacted = streamer.config().stream_key.redact_in_text(&raw_msg);
-            let _ = streamer.on_transport_error(current_unix_ms(), &redacted);
-            proc_guard.lifecycle = StreamLifecycle::Failed {
-                streamer,
-                error: redacted.clone(),
-            };
-            Err(redacted)
+            let watchdog = ReconnectWatchdog::new(streamer.config().max_reconnect_attempts);
+            let (next_lifecycle, msg) =
+                transition_after_transport_error(streamer, watchdog, current_unix_ms(), &raw_msg);
+            proc_guard.lifecycle = next_lifecycle;
+            Err(msg)
         }
     }
 }
@@ -1320,7 +1392,9 @@ pub fn push_stream_frame_impl(app: &AppState, frame_bytes: &[u8]) -> Result<u64,
                 Err(redacted)
             }
         },
-        StreamLifecycle::Offline { .. } | StreamLifecycle::Failed { .. } => {
+        StreamLifecycle::Offline { .. }
+        | StreamLifecycle::Reconnecting { .. }
+        | StreamLifecycle::Failed { .. } => {
             Err("cannot push stream frame while stream is not live".to_owned())
         }
     }
@@ -1388,6 +1462,9 @@ mod tests {
     //! Evidence: EV-NET-HARDENING (T1) — validates Twitch RTMPS endpoint
     //! validation, ffmpeg VideoToolbox/FLV argument construction, stream-key
     //! redaction on error outputs, and safe idle status/stop behavior.
+    //! Evidence: EV-INTEGRATION-MATRIX (T1) — validates StreamLifecycle
+    //! ReconnectWatchdog backoff transitions (Live -> Reconnecting -> Failed)
+    //! and explicit Reconnecting -> Offline stop handling.
 
     use super::*;
     use chromaticity_runtime::broadcast_stream::REDACTED_SECRET_PLACEHOLDER;
@@ -1680,17 +1757,34 @@ mod tests {
         assert_eq!(live.frames_pushed, 7);
         assert!(live.last_error.is_none());
 
-        // Transport error transitions Live -> Failed with secret redaction
+        // First transport error transitions Live -> Reconnecting with secret redaction
         let redacted = proc.fail_live(&format!("rtmps://live.twitch.tv/app/{secret_raw}: broken"));
         assert!(!redacted.contains(secret_raw));
         assert!(redacted.contains(REDACTED_SECRET_PLACEHOLDER));
+        let reconnecting = proc.status_dto();
+        assert_eq!(proc.state_name(), "reconnecting");
+        assert_eq!(reconnecting.state, "reconnecting");
+        assert!(!reconnecting.is_live);
+        assert!(!proc.is_accepting_frames());
+        assert_eq!(reconnecting.frames_pushed, 0);
+        assert_eq!(reconnecting.last_error.as_deref(), Some(redacted.as_str()));
+
+        // Exhausting remaining watchdog retries transitions Reconnecting -> Failed
+        for _ in 0..config.max_reconnect_attempts {
+            let _ = proc.fail_live(&format!("rtmps://live.twitch.tv/app/{secret_raw}: broken"));
+        }
         let failed = proc.status_dto();
         assert_eq!(proc.state_name(), "failed");
         assert_eq!(failed.state, "failed");
         assert!(!failed.is_live);
         assert!(!proc.is_accepting_frames());
         assert_eq!(failed.frames_pushed, 0);
-        assert_eq!(failed.last_error.as_deref(), Some(redacted.as_str()));
+        assert!(
+            failed
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("exhausted") && !e.contains(secret_raw))
+        );
 
         // Stop transitions Failed -> Offline cleanly
         proc.stop();
@@ -1699,5 +1793,109 @@ mod tests {
         assert_eq!(after_stop.state, "offline");
         assert!(!after_stop.is_live);
         assert!(after_stop.last_error.is_none());
+    }
+
+    #[test]
+    fn stream_lifecycle_watchdog_transitions_live_to_reconnecting_to_failed_and_stop_to_offline() {
+        let secret_raw = "live_watchdog_secret_abc";
+        let config = build_validated_endpoint_config(
+            "rtmps://live.twitch.tv/app",
+            StreamSecretKey::new(secret_raw),
+            6_000,
+        )
+        .unwrap();
+        assert_eq!(config.max_reconnect_attempts, 3);
+
+        let make_live = || {
+            let mut streamer = BroadcastStreamer::new(config.clone()).unwrap();
+            streamer.start().unwrap();
+            streamer.on_connected(1_000).unwrap();
+            let mut proc = TwitchStreamProcess::new();
+            proc.lifecycle = StreamLifecycle::Live {
+                streamer,
+                transport: StreamTransport::ProgramMixPending(PendingProgramMix {
+                    ffmpeg: PathBuf::from("/nonexistent/ffmpeg"),
+                    output_args: vec![],
+                    fps: 30,
+                }),
+                frames_pushed: 12,
+            };
+            proc
+        };
+
+        // Path A: Live -> Reconnecting (attempts 1, 2, 3 with exponential backoff) -> Failed.
+        let mut proc = make_live();
+        let err1 = proc.handle_transport_failure_at(
+            10_000,
+            &format!("rtmps://live.twitch.tv/app/{secret_raw}: reset by peer"),
+        );
+        assert!(!err1.contains(secret_raw));
+        assert!(err1.contains(REDACTED_SECRET_PLACEHOLDER));
+        assert!(err1.contains("attempt 1/3"));
+        assert_eq!(proc.state_name(), "reconnecting");
+        assert!(!proc.status_dto().is_live);
+        assert_eq!(proc.status_dto().last_error.as_deref(), Some(err1.as_str()));
+        match &proc.lifecycle {
+            StreamLifecycle::Reconnecting {
+                attempt,
+                next_retry_at_ms,
+                ..
+            } => {
+                assert_eq!(*attempt, 1);
+                assert_eq!(*next_retry_at_ms, 11_000);
+            }
+            _ => panic!("expected Reconnecting after first failure"),
+        }
+
+        let err2 = proc.handle_transport_failure_at(11_000, "ingest timeout");
+        assert!(err2.contains("attempt 2/3"));
+        assert_eq!(proc.state_name(), "reconnecting");
+        match &proc.lifecycle {
+            StreamLifecycle::Reconnecting {
+                attempt,
+                next_retry_at_ms,
+                ..
+            } => {
+                assert_eq!(*attempt, 2);
+                assert_eq!(*next_retry_at_ms, 13_000);
+            }
+            _ => panic!("expected Reconnecting after second failure"),
+        }
+
+        let err3 = proc.handle_transport_failure_at(13_000, "ingest timeout");
+        assert!(err3.contains("attempt 3/3"));
+        assert_eq!(proc.state_name(), "reconnecting");
+        match &proc.lifecycle {
+            StreamLifecycle::Reconnecting {
+                attempt,
+                next_retry_at_ms,
+                ..
+            } => {
+                assert_eq!(*attempt, 3);
+                assert_eq!(*next_retry_at_ms, 17_000);
+            }
+            _ => panic!("expected Reconnecting after third failure"),
+        }
+
+        // Fourth failure exhausts watchdog (max_reconnect_attempts = 3) -> Failed.
+        let err4 = proc.handle_transport_failure_at(17_000, "ingest unreachable");
+        assert!(err4.contains("exhausted 3 reconnect attempts"));
+        assert_eq!(proc.state_name(), "failed");
+        let failed_dto = proc.status_dto();
+        assert_eq!(failed_dto.state, "failed");
+        assert!(!failed_dto.is_live);
+        assert_eq!(failed_dto.last_error.as_deref(), Some(err4.as_str()));
+
+        // Path B: Explicit stop() during Reconnecting transitions cleanly to Offline.
+        let mut proc_b = make_live();
+        let _ = proc_b.handle_transport_failure_at(20_000, "network drop");
+        assert_eq!(proc_b.state_name(), "reconnecting");
+        assert!(!proc_b.status_dto().is_live);
+        proc_b.stop();
+        let stopped_dto = proc_b.status_dto();
+        assert_eq!(proc_b.state_name(), "offline");
+        assert_eq!(stopped_dto.state, "offline");
+        assert!(!stopped_dto.is_live);
+        assert!(stopped_dto.last_error.is_none());
     }
 }

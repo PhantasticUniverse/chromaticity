@@ -359,7 +359,7 @@ pub enum MixMirror {
     Horizontal,
     /// Flip top-bottom.
     Vertical,
-    /// Four-way mirror (not yet drawn by the native compositor).
+    /// Four-way symmetrical quadrant mirror.
     Quad,
 }
 
@@ -581,6 +581,10 @@ pub struct ProgramCompositor {
     layout: wgpu::BindGroupLayout,
     uniforms: wgpu::Buffer,
     targets: Option<[wgpu::Texture; 2]>,
+    dissolve_pipeline: wgpu::RenderPipeline,
+    dissolve_layout: wgpu::BindGroupLayout,
+    dissolve_uniform: wgpu::Buffer,
+    dissolve_targets: Option<[wgpu::Texture; 2]>,
 }
 
 impl ProgramCompositor {
@@ -655,30 +659,79 @@ impl ProgramCompositor {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+
+        let dissolve_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("chromaticity-render program dissolve wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(DISSOLVE_WGSL)),
+        });
+        let dissolve_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("chromaticity-render program dissolve bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(DISSOLVE_UNIFORM_BYTES as u64),
+                    },
+                    count: None,
+                },
+                texture_entry(1),
+                texture_entry(2),
+            ],
+        });
+        let dissolve_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("chromaticity-render program dissolve pipeline layout"),
+                bind_group_layouts: &[&dissolve_layout],
+                push_constant_ranges: &[],
+            });
+        let dissolve_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("chromaticity-render program dissolve pipeline"),
+            layout: Some(&dissolve_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &dissolve_shader,
+                entry_point: Some("vs_dissolve"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &dissolve_shader,
+                entry_point: Some("fs_dissolve"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let dissolve_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("chromaticity-render program dissolve uniform"),
+            size: DISSOLVE_UNIFORM_BYTES as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         Self {
             pipeline,
             layout,
             uniforms,
             targets: None,
+            dissolve_pipeline,
+            dissolve_layout,
+            dissolve_uniform,
+            dissolve_targets: None,
         }
     }
 
-    /// Composite `layers` (bottom first) over the program background into
-    /// a `size` frame and return it: an `Rgba8Unorm` texture with
-    /// `TEXTURE_BINDING | COPY_SRC`, owned by the compositor and valid
-    /// until the next call.
-    ///
-    /// # Errors
-    ///
-    /// [`RenderError::TargetSizeInvalid`] for a zero size;
-    /// [`RenderError::Compositor`] for more than [`MAX_PROGRAM_LAYERS`]
-    /// layers.
-    pub fn composite(
-        &mut self,
-        renderer: &MultipassRenderer,
-        size: (u32, u32),
-        layers: &[ProgramLayer<'_>],
-    ) -> Result<&wgpu::Texture, RenderError> {
+    fn validate_layers(size: (u32, u32), layers: &[ProgramLayer<'_>]) -> Result<(), RenderError> {
         if size.0 == 0 || size.1 == 0 {
             return Err(RenderError::TargetSizeInvalid(size));
         }
@@ -696,8 +749,10 @@ impl ProgramCompositor {
                 )));
             }
         }
-        let device = renderer.device();
-        let queue = renderer.queue();
+        Ok(())
+    }
+
+    fn ensure_targets(&mut self, device: &wgpu::Device, size: (u32, u32)) {
         let resized = self.targets.as_ref().is_none_or(|t| {
             let s = t[0].size();
             (s.width, s.height) != size
@@ -726,9 +781,52 @@ impl ProgramCompositor {
                 make("chromaticity-render program target b"),
             ]);
         }
+    }
+
+    fn ensure_dissolve_targets(&mut self, device: &wgpu::Device, size: (u32, u32)) {
+        let resized = self.dissolve_targets.as_ref().is_none_or(|t| {
+            let s = t[0].size();
+            (s.width, s.height) != size
+        });
+        if resized {
+            let make = |label| {
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: size.0,
+                        height: size.1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+            };
+            self.dissolve_targets = Some([
+                make("chromaticity-render program dissolve outgoing a"),
+                make("chromaticity-render program dissolve incoming b"),
+            ]);
+        }
+    }
+
+    /// Composite one layer stack into `self.targets`, optionally copying the
+    /// final target into `copy_to` within the same command encoder. Returns
+    /// the index (`0` or `1`) in `self.targets` holding the result.
+    fn render_stack(
+        &self,
+        renderer: &MultipassRenderer,
+        size: (u32, u32),
+        layers: &[ProgramLayer<'_>],
+        copy_to: Option<&wgpu::Texture>,
+    ) -> Result<usize, RenderError> {
         let Some(targets) = self.targets.as_ref() else {
             return Err(RenderError::TargetSizeInvalid(size));
         };
+        let device = renderer.device();
+        let queue = renderer.queue();
 
         let mut bytes = vec![0_u8; UNIFORM_STRIDE as usize * layers.len().max(1)];
         for (i, layer) in layers.iter().enumerate() {
@@ -816,10 +914,149 @@ impl ProgramCompositor {
             drop(pass);
             current = next;
         }
+        if let Some(dst) = copy_to {
+            encoder.copy_texture_to_texture(
+                targets[current].as_image_copy(),
+                dst.as_image_copy(),
+                wgpu::Extent3d {
+                    width: size.0,
+                    height: size.1,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         queue.submit(Some(encoder.finish()));
+        Ok(current)
+    }
+
+    /// Composite `layers` (bottom first) over the program background into
+    /// a `size` frame and return it: an `Rgba8Unorm` texture with
+    /// `TEXTURE_BINDING | COPY_SRC`, owned by the compositor and valid
+    /// until the next call.
+    ///
+    /// # Errors
+    ///
+    /// [`RenderError::TargetSizeInvalid`] for a zero size;
+    /// [`RenderError::Compositor`] for more than [`MAX_PROGRAM_LAYERS`]
+    /// layers.
+    pub fn composite(
+        &mut self,
+        renderer: &MultipassRenderer,
+        size: (u32, u32),
+        layers: &[ProgramLayer<'_>],
+    ) -> Result<&wgpu::Texture, RenderError> {
+        Self::validate_layers(size, layers)?;
+        self.ensure_targets(renderer.device(), size);
+        let current = self.render_stack(renderer, size, layers, None)?;
+        let Some(targets) = self.targets.as_ref() else {
+            return Err(RenderError::TargetSizeInvalid(size));
+        };
         Ok(&targets[current])
     }
+
+    /// True GPU A/B crossfade dissolve between `outgoing_layers` (scene A) and
+    /// `incoming_layers` (scene B) at blend factor `mix_t` (`0.0` = A, `1.0` = B).
+    ///
+    /// When `mix_t <= 0.0`, composites `outgoing_layers` directly.
+    /// When `mix_t >= 1.0`, composites `incoming_layers` directly.
+    /// When `0.0 < mix_t < 1.0`, renders `outgoing_layers` into cached offscreen
+    /// texture A and `incoming_layers` into cached offscreen texture B, then
+    /// runs a fullscreen WGSL crossfade pass outputting `mix(texA, texB, mix_t)`
+    /// into the returned `Rgba8Unorm` target texture.
+    ///
+    /// # Errors
+    ///
+    /// [`RenderError::TargetSizeInvalid`] for a zero size;
+    /// [`RenderError::Compositor`] if either stack exceeds
+    /// [`MAX_PROGRAM_LAYERS`] or uses an sRGB-format texture.
+    pub fn composite_dissolve(
+        &mut self,
+        renderer: &MultipassRenderer,
+        size: (u32, u32),
+        outgoing_layers: &[ProgramLayer<'_>],
+        incoming_layers: &[ProgramLayer<'_>],
+        mix_t: f32,
+    ) -> Result<&wgpu::Texture, RenderError> {
+        if !mix_t.is_finite() || mix_t <= 0.0 {
+            return self.composite(renderer, size, outgoing_layers);
+        }
+        if mix_t >= 1.0 {
+            return self.composite(renderer, size, incoming_layers);
+        }
+        Self::validate_layers(size, outgoing_layers)?;
+        Self::validate_layers(size, incoming_layers)?;
+        let device = renderer.device();
+        let queue = renderer.queue();
+        self.ensure_targets(device, size);
+        self.ensure_dissolve_targets(device, size);
+
+        let Some(dissolve_targets) = self.dissolve_targets.as_ref() else {
+            return Err(RenderError::TargetSizeInvalid(size));
+        };
+        self.render_stack(renderer, size, outgoing_layers, Some(&dissolve_targets[0]))?;
+        self.render_stack(renderer, size, incoming_layers, Some(&dissolve_targets[1]))?;
+
+        let Some(targets) = self.targets.as_ref() else {
+            return Err(RenderError::TargetSizeInvalid(size));
+        };
+        let uniform_data = [mix_t, 0.0_f32, 0.0, 0.0];
+        queue.write_buffer(
+            &self.dissolve_uniform,
+            0,
+            bytemuck::cast_slice(&uniform_data),
+        );
+
+        let view_a = dissolve_targets[0].create_view(&wgpu::TextureViewDescriptor::default());
+        let view_b = dissolve_targets[1].create_view(&wgpu::TextureViewDescriptor::default());
+        let out_view = targets[0].create_view(&wgpu::TextureViewDescriptor::default());
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("chromaticity-render program dissolve bind group"),
+            layout: &self.dissolve_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.dissolve_uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view_a),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&view_b),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("chromaticity-render program dissolve"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("chromaticity-render program dissolve pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &out_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.dissolve_pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit(Some(encoder.finish()));
+        Ok(&targets[0])
+    }
 }
+
+/// Bytes of the A/B dissolve uniform block (`vec4<f32>`).
+const DISSOLVE_UNIFORM_BYTES: usize = 16;
 
 /// Bytes of one layer's uniform block (12 `vec4<f32>`).
 const UNIFORM_BYTES: usize = 12 * 16;
@@ -1223,3 +1460,184 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     return vec4<f32>(out, 1.0);
 }
 ";
+
+const DISSOLVE_WGSL: &str = r"
+struct DissolveParams {
+    mix_t: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
+};
+
+@group(0) @binding(0) var<uniform> d: DissolveParams;
+@group(0) @binding(1) var tex_a: texture_2d<f32>;
+@group(0) @binding(2) var tex_b: texture_2d<f32>;
+
+@vertex
+fn vs_dissolve(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let x = f32(i32(i) / 2) * 4.0 - 1.0;
+    let y = f32(i32(i) % 2) * 4.0 - 1.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+
+@fragment
+fn fs_dissolve(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let pix = vec2<i32>(frag.xy);
+    let ca = textureLoad(tex_a, pix, 0);
+    let cb = textureLoad(tex_b, pix, 0);
+    return vec4<f32>(mix(ca.rgb, cb.rgb, d.mix_t), 1.0);
+}
+";
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    //! Evidence: EV-RENDER-CONFORMANCE (T1) — true GPU A/B crossfade dissolve
+    //! eliminates the 25% dark-background dip at t = 0.5 and blends RGB linearly.
+
+    use super::{ProgramCompositor, ProgramLayer, ProgramLayerParams};
+    use crate::multipass::MultipassRenderer;
+    use crate::read_texture_rgba8;
+
+    fn solid_texture(
+        renderer: &MultipassRenderer,
+        size: (u32, u32),
+        rgba: [u8; 4],
+    ) -> wgpu::Texture {
+        let tex = renderer.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("program-compositor-dissolve-test-src"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let mut bytes = Vec::with_capacity((size.0 * size.1 * 4) as usize);
+        for _ in 0..(size.0 * size.1) {
+            bytes.extend_from_slice(&rgba);
+        }
+        renderer.queue().write_texture(
+            tex.as_image_copy(),
+            &bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size.0 * 4),
+                rows_per_image: Some(size.1),
+            },
+            wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+        );
+        tex
+    }
+
+    #[test]
+    fn composite_dissolve_mid_blend_preserves_white_brightness_and_mixes_red_blue_to_purple() {
+        let Ok(renderer) = MultipassRenderer::new() else {
+            return; // headless host without GPU
+        };
+        let size = (16, 16);
+        let mut compositor = ProgramCompositor::new(&renderer);
+
+        let white_a = solid_texture(&renderer, size, [255, 255, 255, 255]);
+        let white_b = solid_texture(&renderer, size, [255, 255, 255, 255]);
+        let out_white = compositor
+            .composite_dissolve(
+                &renderer,
+                size,
+                &[ProgramLayer {
+                    source: &white_a,
+                    params: ProgramLayerParams::default(),
+                }],
+                &[ProgramLayer {
+                    source: &white_b,
+                    params: ProgramLayerParams::default(),
+                }],
+                0.5,
+            )
+            .expect("white-to-white dissolve");
+        let white_rgba = read_texture_rgba8(&renderer, out_white).expect("readback white dissolve");
+        let center = ((size.1 / 2) * size.0 + (size.0 / 2)) as usize * 4;
+        assert!(
+            white_rgba[center] >= 250
+                && white_rgba[center + 1] >= 250
+                && white_rgba[center + 2] >= 250
+                && white_rgba[center + 3] == 255,
+            "white-to-white at t=0.5 must stay bright white (>= 250), got {:?}",
+            &white_rgba[center..center + 4]
+        );
+
+        let red = solid_texture(&renderer, size, [255, 0, 0, 255]);
+        let blue = solid_texture(&renderer, size, [0, 0, 255, 255]);
+        let out_purple = compositor
+            .composite_dissolve(
+                &renderer,
+                size,
+                &[ProgramLayer {
+                    source: &red,
+                    params: ProgramLayerParams::default(),
+                }],
+                &[ProgramLayer {
+                    source: &blue,
+                    params: ProgramLayerParams::default(),
+                }],
+                0.5,
+            )
+            .expect("red-to-blue dissolve");
+        let purple_rgba =
+            read_texture_rgba8(&renderer, out_purple).expect("readback purple dissolve");
+        let px = &purple_rgba[center..center + 4];
+        assert!(
+            (126..=129).contains(&px[0])
+                && px[1] <= 1
+                && (126..=129).contains(&px[2])
+                && px[3] == 255,
+            "red-to-blue at t=0.5 must be purple (~128, 0, 128), got {px:?}"
+        );
+
+        // Endpoints t <= 0.0 and t >= 1.0 composite outgoing / incoming directly.
+        let out_zero = compositor
+            .composite_dissolve(
+                &renderer,
+                size,
+                &[ProgramLayer {
+                    source: &red,
+                    params: ProgramLayerParams::default(),
+                }],
+                &[ProgramLayer {
+                    source: &blue,
+                    params: ProgramLayerParams::default(),
+                }],
+                0.0,
+            )
+            .expect("t=0 dissolve");
+        let zero_rgba = read_texture_rgba8(&renderer, out_zero).expect("readback t=0");
+        assert_eq!(&zero_rgba[center..center + 4], &[255, 0, 0, 255]);
+
+        let out_one = compositor
+            .composite_dissolve(
+                &renderer,
+                size,
+                &[ProgramLayer {
+                    source: &red,
+                    params: ProgramLayerParams::default(),
+                }],
+                &[ProgramLayer {
+                    source: &blue,
+                    params: ProgramLayerParams::default(),
+                }],
+                1.0,
+            )
+            .expect("t=1 dissolve");
+        let one_rgba = read_texture_rgba8(&renderer, out_one).expect("readback t=1");
+        assert_eq!(&one_rgba[center..center + 4], &[0, 0, 255, 255]);
+    }
+}

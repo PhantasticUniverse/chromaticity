@@ -579,6 +579,18 @@ impl MultipassRenderer {
         self.media.clear(&self.device, &self.queue);
     }
 
+    /// Upload 64 normalized FFT spectrum bins (`[0.0, 1.0]`) into the shared
+    /// `64 × 1` `chroma_Spectrum` GPU texture (bind group 1, bindings 3..4).
+    pub fn upload_spectrum(&self, bins: &[f32; crate::media_input::SPECTRUM_TEX_WIDTH as usize]) {
+        self.media.upload_spectrum(&self.queue, bins);
+    }
+
+    /// Upload 16 custom `script.js` scalar uniform floats into the shared
+    /// `chroma_ScriptUniform0..3` std140 UBO (bind group 1, binding 5).
+    pub fn upload_script_uniforms(&self, values: &[f32; crate::media_input::SCRIPT_UNIFORM_SLOTS]) {
+        self.media.upload_script_uniforms(&self.queue, values);
+    }
+
     /// Long-lived `wgpu::Instance` owned by this renderer (used to create
     /// native `wgpu::Surface` targets for zero-copy stage output windows).
     pub fn instance(&self) -> &wgpu::Instance {

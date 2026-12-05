@@ -34,7 +34,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -525,6 +525,30 @@ impl ProgramJpegOutput {
 /// Process-wide monotonic generation allocator for Mix program thread sessions.
 static NEXT_PROGRAM_GENERATION: AtomicU64 = AtomicU64::new(1);
 
+/// Optional Studio Mode A/B dissolve state paired with the active program spec.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProgramDissolveSpec {
+    /// Outgoing Program A layer stack (bottom-to-top) during an active dissolve.
+    pub outgoing_layers: Vec<ProgramLayerInput>,
+    /// Crossfade progress in `0.0..=1.0` (`0.0` = outgoing A, `1.0` = incoming B).
+    pub progress: f32,
+}
+
+impl ProgramDissolveSpec {
+    /// Return `true` when an A/B crossfade is actively mid-transition.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        !self.outgoing_layers.is_empty()
+            && self.progress.is_finite()
+            && self.progress > 0.0
+            && self.progress < 1.0
+    }
+}
+
+/// Active Studio Mode A/B dissolve spec read by the shell program thread.
+static PROGRAM_DISSOLVE: LazyLock<Mutex<ProgramDissolveSpec>> =
+    LazyLock::new(|| Mutex::new(ProgramDissolveSpec::default()));
+
 /// Explicit lifecycle state machine for the Mix program compositor thread.
 ///
 /// Tracks a monotonic `generation` paired with [`ProgramTextureOutput`] and
@@ -608,19 +632,59 @@ impl Drop for ProgramThreadState {
 /// Returns an error if the shared GPU renderer cannot be initialized when
 /// starting the program thread.
 pub fn set_spec(app: &AppHandle, layers: Vec<ProgramLayerInput>) -> Result<(), String> {
+    set_spec_with_dissolve(app, layers, Vec::new(), 0.0)
+}
+
+/// Update the active Mix program layer stack (bottom-to-top) together with an
+/// optional Studio Mode A/B dissolve outgoing stack and progress (`0.0..=1.0`).
+///
+/// # Errors
+///
+/// Returns an error if the shared GPU renderer cannot be initialized when
+/// starting the program thread.
+pub fn set_spec_with_dissolve(
+    app: &AppHandle,
+    layers: Vec<ProgramLayerInput>,
+    dissolve_outgoing_layers: Vec<ProgramLayerInput>,
+    dissolve_progress: f32,
+) -> Result<(), String> {
     let state = app.state::<AppState>();
     let clamped: Vec<ProgramLayerInput> = layers.into_iter().take(MAX_PROGRAM_LAYERS).collect();
-    if clamped.is_empty() {
+    let clamped_outgoing: Vec<ProgramLayerInput> = dissolve_outgoing_layers
+        .into_iter()
+        .take(MAX_PROGRAM_LAYERS)
+        .collect();
+    let progress = if dissolve_progress.is_finite() {
+        dissolve_progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if clamped.is_empty() && clamped_outgoing.is_empty() {
         clear(state.inner());
         return Ok(());
     }
-    let active_ids: Vec<String> = clamped.iter().map(|l| l.id.clone()).collect();
+    let mut active_ids: Vec<String> = clamped.iter().map(|l| l.id.clone()).collect();
+    for out_layer in &clamped_outgoing {
+        if !active_ids.iter().any(|id| id == &out_layer.id) {
+            active_ids.push(out_layer.id.clone());
+        }
+    }
     {
         let mut spec = match state.program_spec.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
         *spec = clamped;
+    }
+    {
+        let mut dissolve = match PROGRAM_DISSOLVE.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *dissolve = ProgramDissolveSpec {
+            outgoing_layers: clamped_outgoing,
+            progress,
+        };
     }
     state.program_mailboxes.retain_ids(&active_ids);
     start_if_needed(app)
@@ -642,6 +706,13 @@ pub fn clear(state: &AppState) {
             Err(p) => p.into_inner(),
         };
         spec.clear();
+    }
+    {
+        let mut dissolve = match PROGRAM_DISSOLVE.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *dissolve = ProgramDissolveSpec::default();
     }
     state.program_mailboxes.clear();
     state.program_output.clear();
@@ -713,6 +784,20 @@ struct CachedSceneLayer {
     scene_id: String,
     slot: SceneSlot,
     texture: wgpu::Texture,
+    last_rendered_frame: u64,
+}
+
+fn scene_cache_key(layer_id: &str, scene_id: &str) -> String {
+    format!("{layer_id}\0{scene_id}")
+}
+
+enum ResolvedSource {
+    Scene(String),
+    Text(String),
+    Image(String),
+    Video(String),
+    Webcam(String),
+    Bridge(String),
 }
 
 /// Cached `cosmic-text` overlay texture, re-rasterized only when content or color changes.
@@ -850,10 +935,10 @@ impl ProgramWorker {
         }
     }
 
-    /// Render one tick of `layers` (bottom-to-top) and return the newly
-    /// populated `Arc<wgpu::Texture>` on the shared device.
+    /// Resolve textures for one layer list (bottom-to-top) using real unmangled
+    /// layer IDs, updating per-layer GPU caches as needed.
     #[allow(clippy::too_many_arguments)]
-    fn render_tick(
+    fn resolve_layer_stack(
         &mut self,
         layers: &[ProgramLayerInput],
         mailboxes: &ProgramBridgeMailboxes,
@@ -864,40 +949,10 @@ impl ProgramWorker {
         controls: crate::render::ShaderControls,
         bpm_override: &crate::render::BpmOverrideState,
         external_clock: Option<ExternalClockSample>,
-        mut resolve_scene: impl FnMut(&str) -> Option<PathBuf>,
-    ) -> Result<Arc<wgpu::Texture>, String> {
-        let dt = (elapsed_secs - self.last_elapsed_secs).clamp(0.0, 0.1);
-        self.last_elapsed_secs = elapsed_secs;
-        let resolved_bpm =
-            resolve_bpm_uniforms_with_clock(elapsed_secs, audio.bpm, bpm_override, external_clock);
-        let envelopes = self.envelopes.advance(audio, dt, resolved_bpm.beat_time);
-        self.frame_counter = self.frame_counter.wrapping_add(1);
-
-        // Prune caches for removed layers.
-        self.scene_layers
-            .retain(|id, _| layers.iter().any(|l| l.id == *id));
-        self.text_layers
-            .retain(|id, _| layers.iter().any(|l| l.id == *id));
-        self.image_layers
-            .retain(|id, _| layers.iter().any(|l| l.id == *id));
-        self.video_layers
-            .retain(|id, _| layers.iter().any(|l| l.id == *id));
-        self.webcam_layers
-            .retain(|id, _| layers.iter().any(|l| l.id == *id));
-        self.bridge_textures
-            .retain(|id, _| layers.iter().any(|l| l.id == *id));
-
-        // 1. Render up to MAX_SCENE_LAYERS native `.chroma` scene layers,
-        //    native text/image/ffmpeg-video/nokhwa-webcam layers, and bridge textures.
-        enum ResolvedSource {
-            Scene(String),
-            Text(String),
-            Image(String),
-            Video(String),
-            Webcam(String),
-            Bridge(String),
-        }
-        let mut active_scene_count = 0usize;
+        envelopes: &chromaticity_audio::SynAudioEnvelopes,
+        active_scene_count: &mut usize,
+        resolve_scene: &mut impl FnMut(&str) -> Option<PathBuf>,
+    ) -> Vec<(ResolvedSource, ProgramLayerParams)> {
         let mut resolved: Vec<(ResolvedSource, ProgramLayerParams)> =
             Vec::with_capacity(layers.len());
 
@@ -909,11 +964,20 @@ impl ProgramWorker {
             }
 
             let mut rendered_native = false;
-            if active_scene_count < MAX_SCENE_LAYERS {
-                if let Some(scene_id) = layer.scene_id.as_deref() {
+            if let Some(scene_id) = layer.scene_id.as_deref() {
+                let cache_key = scene_cache_key(&layer.id, scene_id);
+                let already_rendered = self
+                    .scene_layers
+                    .get(&cache_key)
+                    .is_some_and(|c| c.last_rendered_frame == self.frame_counter);
+                if already_rendered {
+                    params.opaque = true;
+                    resolved.push((ResolvedSource::Scene(cache_key), params));
+                    rendered_native = true;
+                } else if *active_scene_count < MAX_SCENE_LAYERS {
                     let needs_load = self
                         .scene_layers
-                        .get(&layer.id)
+                        .get(&cache_key)
                         .is_none_or(|cached| cached.scene_id != scene_id);
                     if needs_load {
                         if let Some(dir) = resolve_scene(scene_id) {
@@ -925,22 +989,23 @@ impl ProgramWorker {
                                     "chromaticity-shell mix scene layer",
                                 );
                                 self.scene_layers.insert(
-                                    layer.id.clone(),
+                                    cache_key.clone(),
                                     CachedSceneLayer {
                                         scene_id: scene_id.to_string(),
                                         slot,
                                         texture: tex,
+                                        last_rendered_frame: 0,
                                     },
                                 );
                             } else {
-                                self.scene_layers.remove(&layer.id);
+                                self.scene_layers.remove(&cache_key);
                             }
                         } else {
-                            self.scene_layers.remove(&layer.id);
+                            self.scene_layers.remove(&cache_key);
                         }
                     }
 
-                    if let Some(cached) = self.scene_layers.get_mut(&layer.id) {
+                    if let Some(cached) = self.scene_layers.get_mut(&cache_key) {
                         let copy_res = render_slot_visit(
                             &mut cached.slot,
                             &self.renderer,
@@ -952,7 +1017,7 @@ impl ProgramWorker {
                             controls,
                             bpm_override,
                             external_clock,
-                            &envelopes,
+                            envelopes,
                             |src_tex| {
                                 // Ensure our destination texture matches the slot's rendered format
                                 // (scenes may output Rgba8Unorm, Rgba16Float, or Rgba32Float).
@@ -976,9 +1041,10 @@ impl ProgramWorker {
                             },
                         );
                         if copy_res.is_ok() {
-                            active_scene_count += 1;
+                            cached.last_rendered_frame = self.frame_counter;
+                            *active_scene_count += 1;
                             params.opaque = true;
-                            resolved.push((ResolvedSource::Scene(layer.id.clone()), params));
+                            resolved.push((ResolvedSource::Scene(cache_key), params));
                             rendered_native = true;
                         }
                     }
@@ -1239,32 +1305,129 @@ impl ProgramWorker {
             }
         }
 
-        // 2. Borrow all resolved layer textures and run ProgramCompositor.
-        let mut comp_layers: Vec<ProgramLayer<'_>> = Vec::with_capacity(resolved.len());
-        for (src, params) in &resolved {
-            let tex = match src {
-                ResolvedSource::Scene(id) => self.scene_layers.get(id).map(|c| &c.texture),
-                ResolvedSource::Text(id) => self.text_layers.get(id).map(|c| &c.texture),
-                ResolvedSource::Image(id) => self.image_layers.get(id).map(|c| &c.texture),
-                ResolvedSource::Video(id) => self.video_layers.get(id).map(|c| &c.texture),
-                ResolvedSource::Webcam(id) => self
-                    .webcam_layers
-                    .get(id)
-                    .and_then(WebcamLayerState::texture),
-                ResolvedSource::Bridge(id) => self.bridge_textures.get(id).map(|c| &c.texture),
-            };
-            if let Some(source) = tex {
-                comp_layers.push(ProgramLayer {
-                    source,
-                    params: *params,
-                });
-            }
-        }
+        resolved
+    }
 
-        let finished = self
-            .compositor
-            .composite(&self.renderer, PROGRAM_SIZE, &comp_layers)
-            .map_err(|err| format!("program compositor failed: {err}"))?;
+    /// Render one tick of `layers` (bottom-to-top) — or a true GPU A/B
+    /// crossfade dissolve when `dissolve` is active — and return the newly
+    /// populated `Arc<wgpu::Texture>` on the shared device.
+    #[allow(clippy::too_many_arguments)]
+    fn render_tick(
+        &mut self,
+        layers: &[ProgramLayerInput],
+        dissolve: Option<&ProgramDissolveSpec>,
+        mailboxes: &ProgramBridgeMailboxes,
+        hold_stale_bridge: bool,
+        now: Instant,
+        elapsed_secs: f32,
+        audio: &AudioUniformSnapshot,
+        controls: crate::render::ShaderControls,
+        bpm_override: &crate::render::BpmOverrideState,
+        external_clock: Option<ExternalClockSample>,
+        mut resolve_scene: impl FnMut(&str) -> Option<PathBuf>,
+    ) -> Result<Arc<wgpu::Texture>, String> {
+        let dt = (elapsed_secs - self.last_elapsed_secs).clamp(0.0, 0.1);
+        self.last_elapsed_secs = elapsed_secs;
+        let resolved_bpm =
+            resolve_bpm_uniforms_with_clock(elapsed_secs, audio.bpm, bpm_override, external_clock);
+        let envelopes = self.envelopes.advance(audio, dt, resolved_bpm.beat_time);
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+
+        let outgoing_slice: &[ProgramLayerInput] = dissolve
+            .filter(|d| d.is_active())
+            .map_or(&[], |d| d.outgoing_layers.as_slice());
+
+        let has_layer_id = |id: &str| {
+            layers.iter().any(|l| l.id == id) || outgoing_slice.iter().any(|l| l.id == id)
+        };
+        let has_scene_key = |key: &str| {
+            layers.iter().chain(outgoing_slice.iter()).any(|l| {
+                l.scene_id
+                    .as_deref()
+                    .is_some_and(|sid| scene_cache_key(&l.id, sid) == key)
+            })
+        };
+
+        // Prune caches for removed layers across both incoming and active outgoing stacks.
+        self.scene_layers.retain(|key, _| has_scene_key(key));
+        self.text_layers.retain(|id, _| has_layer_id(id));
+        self.image_layers.retain(|id, _| has_layer_id(id));
+        self.video_layers.retain(|id, _| has_layer_id(id));
+        self.webcam_layers.retain(|id, _| has_layer_id(id));
+        self.bridge_textures.retain(|id, _| has_layer_id(id));
+
+        let mut active_scene_count = 0usize;
+        let resolved_incoming = self.resolve_layer_stack(
+            layers,
+            mailboxes,
+            hold_stale_bridge,
+            now,
+            elapsed_secs,
+            audio,
+            controls,
+            bpm_override,
+            external_clock,
+            &envelopes,
+            &mut active_scene_count,
+            &mut resolve_scene,
+        );
+
+        let finished = if let Some(active_dissolve) = dissolve.filter(|d| d.is_active()) {
+            let resolved_outgoing = self.resolve_layer_stack(
+                &active_dissolve.outgoing_layers,
+                mailboxes,
+                hold_stale_bridge,
+                now,
+                elapsed_secs,
+                audio,
+                controls,
+                bpm_override,
+                external_clock,
+                &envelopes,
+                &mut active_scene_count,
+                &mut resolve_scene,
+            );
+            let outgoing_comp = bind_resolved_layers(
+                &resolved_outgoing,
+                &self.scene_layers,
+                &self.text_layers,
+                &self.image_layers,
+                &self.video_layers,
+                &self.webcam_layers,
+                &self.bridge_textures,
+            );
+            let incoming_comp = bind_resolved_layers(
+                &resolved_incoming,
+                &self.scene_layers,
+                &self.text_layers,
+                &self.image_layers,
+                &self.video_layers,
+                &self.webcam_layers,
+                &self.bridge_textures,
+            );
+            self.compositor
+                .composite_dissolve(
+                    &self.renderer,
+                    PROGRAM_SIZE,
+                    &outgoing_comp,
+                    &incoming_comp,
+                    active_dissolve.progress,
+                )
+                .map_err(|err| format!("program compositor dissolve failed: {err}"))?
+        } else {
+            let comp_layers = bind_resolved_layers(
+                &resolved_incoming,
+                &self.scene_layers,
+                &self.text_layers,
+                &self.image_layers,
+                &self.video_layers,
+                &self.webcam_layers,
+                &self.bridge_textures,
+            );
+            self.compositor
+                .composite(&self.renderer, PROGRAM_SIZE, &comp_layers)
+                .map_err(|err| format!("program compositor failed: {err}"))?
+        };
 
         let dst = Arc::clone(&self.out_buffers[self.out_index]);
         self.out_index ^= 1;
@@ -1333,6 +1496,35 @@ impl ProgramWorker {
             .map_err(|err| format!("program jpeg encode failed: {err}"))?;
         Ok(jpeg)
     }
+}
+
+fn bind_resolved_layers<'a>(
+    resolved: &[(ResolvedSource, ProgramLayerParams)],
+    scene_layers: &'a HashMap<String, CachedSceneLayer>,
+    text_layers: &'a HashMap<String, CachedTextLayer>,
+    image_layers: &'a HashMap<String, CachedImageLayer>,
+    video_layers: &'a HashMap<String, CachedVideoLayer>,
+    webcam_layers: &'a HashMap<String, WebcamLayerState>,
+    bridge_textures: &'a HashMap<String, CachedBridgeTexture>,
+) -> Vec<ProgramLayer<'a>> {
+    let mut comp_layers: Vec<ProgramLayer<'a>> = Vec::with_capacity(resolved.len());
+    for (src, params) in resolved {
+        let tex = match src {
+            ResolvedSource::Scene(key) => scene_layers.get(key).map(|c| &c.texture),
+            ResolvedSource::Text(id) => text_layers.get(id).map(|c| &c.texture),
+            ResolvedSource::Image(id) => image_layers.get(id).map(|c| &c.texture),
+            ResolvedSource::Video(id) => video_layers.get(id).map(|c| &c.texture),
+            ResolvedSource::Webcam(id) => webcam_layers.get(id).and_then(WebcamLayerState::texture),
+            ResolvedSource::Bridge(id) => bridge_textures.get(id).map(|c| &c.texture),
+        };
+        if let Some(source) = tex {
+            comp_layers.push(ProgramLayer {
+                source,
+                params: *params,
+            });
+        }
+    }
+    comp_layers
 }
 
 fn create_layer_texture(device: &wgpu::Device, size: (u32, u32), label: &str) -> wgpu::Texture {
@@ -1447,7 +1639,14 @@ fn run_loop(
             };
             guard.clone()
         };
-        if layers.is_empty() {
+        let dissolve = {
+            let guard = match PROGRAM_DISSOLVE.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.clone()
+        };
+        if layers.is_empty() && !dissolve.is_active() {
             state.program_output.clear_for_generation(generation);
             state.program_jpeg.clear_for_generation(generation);
             continue;
@@ -1461,6 +1660,7 @@ fn run_loop(
         let tick_start = Instant::now();
         let rendered = worker.render_tick(
             &layers,
+            Some(&dissolve),
             &state.program_mailboxes,
             hold_stale,
             tick_start,
@@ -1576,8 +1776,8 @@ mod tests {
     use super::{
         AudioLinkSource, BRIDGE_FRESH_FOR, BridgeFrame, MAX_SCENE_LAYERS, MONITOR_ACTIVE_WINDOW,
         NativeMediaSource, PROGRAM_JPEG_QUALITY, PROGRAM_SIZE, ProgramBridgeMailboxes,
-        ProgramJpegOutput, ProgramLayerInput, ProgramTextureOutput, ProgramWorker,
-        parse_bridge_payload,
+        ProgramDissolveSpec, ProgramJpegOutput, ProgramLayerInput, ProgramTextureOutput,
+        ProgramWorker, parse_bridge_payload,
     };
     use crate::render::BpmOverrideState;
 
@@ -1701,6 +1901,7 @@ mod tests {
         let tex_fresh = worker
             .render_tick(
                 &layers,
+                None,
                 &mailboxes,
                 false,
                 t0,
@@ -1720,6 +1921,7 @@ mod tests {
         let tex_hold = worker
             .render_tick(
                 &layers,
+                None,
                 &mailboxes,
                 true,
                 t_stale,
@@ -1738,6 +1940,7 @@ mod tests {
         let tex_drop = worker
             .render_tick(
                 &layers,
+                None,
                 &mailboxes,
                 false,
                 t_stale,
@@ -1790,6 +1993,7 @@ mod tests {
         let tex = worker
             .render_tick(
                 &layers,
+                None,
                 &mailboxes,
                 false,
                 Instant::now(),
@@ -1830,6 +2034,7 @@ mod tests {
         let tex = worker
             .render_tick(
                 &layers,
+                None,
                 &mailboxes,
                 false,
                 t0,
@@ -1936,5 +2141,103 @@ mod tests {
         state.stop();
         assert_eq!(state.state_name(), "idle");
         assert!(stop.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn worker_composites_true_ab_dissolve_with_unmangled_bridge_ids() {
+        let Ok(renderer) = MultipassRenderer::new() else {
+            return; // headless host without GPU
+        };
+        let mut worker = ProgramWorker::new(renderer.share_device(), None);
+        let mailboxes = ProgramBridgeMailboxes::default();
+        let t0 = Instant::now();
+        mailboxes.push(
+            "layer-a".into(),
+            parse_bridge_payload(&rgba_payload(4, 4, [255, 255, 255, 255])).unwrap(),
+            t0,
+        );
+        mailboxes.push(
+            "layer-b".into(),
+            parse_bridge_payload(&rgba_payload(4, 4, [255, 255, 255, 255])).unwrap(),
+            t0,
+        );
+
+        let outgoing = vec![ProgramLayerInput {
+            id: "layer-a".into(),
+            scene_id: None,
+            native_media: NativeMediaSource::None,
+            spec: MixLayerSpec::default(),
+            audio_source: None,
+        }];
+        let incoming = vec![ProgramLayerInput {
+            id: "layer-b".into(),
+            scene_id: None,
+            native_media: NativeMediaSource::None,
+            spec: MixLayerSpec::default(),
+            audio_source: None,
+        }];
+        let dissolve = ProgramDissolveSpec {
+            outgoing_layers: outgoing,
+            progress: 0.5,
+        };
+        let audio = AudioUniformSnapshot::default();
+        let bpm = BpmOverrideState::default();
+
+        // White + white at t=0.5 must stay bright white (>= 250), zero dark dip.
+        let tex_white = worker
+            .render_tick(
+                &incoming,
+                Some(&dissolve),
+                &mailboxes,
+                false,
+                t0,
+                0.1,
+                &audio,
+                [0.5; crate::render::MAX_SHADER_CONTROLS],
+                &bpm,
+                None,
+                |_| None,
+            )
+            .unwrap();
+        let px_white = read_center_pixel(&renderer, &tex_white);
+        assert!(
+            px_white[0] >= 250 && px_white[1] >= 250 && px_white[2] >= 250 && px_white[3] == 255,
+            "white+white dissolve must stay bright white, got {px_white:?}"
+        );
+
+        // Red + blue at t=0.5 must blend to purple (~128, 0, 128).
+        mailboxes.push(
+            "layer-a".into(),
+            parse_bridge_payload(&rgba_payload(4, 4, [255, 0, 0, 255])).unwrap(),
+            t0,
+        );
+        mailboxes.push(
+            "layer-b".into(),
+            parse_bridge_payload(&rgba_payload(4, 4, [0, 0, 255, 255])).unwrap(),
+            t0,
+        );
+        let tex_purple = worker
+            .render_tick(
+                &incoming,
+                Some(&dissolve),
+                &mailboxes,
+                false,
+                t0,
+                0.2,
+                &audio,
+                [0.5; crate::render::MAX_SHADER_CONTROLS],
+                &bpm,
+                None,
+                |_| None,
+            )
+            .unwrap();
+        let px_purple = read_center_pixel(&renderer, &tex_purple);
+        assert!(
+            (126..=129).contains(&px_purple[0])
+                && px_purple[1] <= 1
+                && (126..=129).contains(&px_purple[2])
+                && px_purple[3] == 255,
+            "red+blue dissolve must be purple (~128, 0, 128), got {px_purple:?}"
+        );
     }
 }
