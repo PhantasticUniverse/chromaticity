@@ -33,6 +33,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   } from '../ipc/subsystems';
   import { audioSnapshotStore } from '../stores/audioSnapshot.svelte';
   import { devSessionLogStore } from '../stores/devSessionLog.svelte';
+  import { fetchBundledSceneCards } from '../stores/library';
   import {
     DEFAULT_BROADCAST_FPS,
     DEFAULT_BROADCAST_HEIGHT,
@@ -43,6 +44,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import { liveMediaStore } from '../stores/liveMedia.svelte';
   import { loadedSceneStore } from '../stores/loadedScene.svelte';
   import { mixProgramStore } from '../stores/mixProgram.svelte';
+  import { routeStore } from '../stores/route.svelte';
   import { stageOutputStatusStore } from '../stores/stageOutputStatus.svelte';
   import { twitchChatStore } from '../stores/twitchChat.svelte';
   import {
@@ -1073,15 +1075,55 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }
 
   function resolveShaderScene(layer: MixLayer): MixShaderSceneOption {
-    const id = layer.sceneId ?? DEFAULT_SHADER_SCENE_ID;
+    const id = layer.sceneId ?? loadedSceneStore.snapshot?.id ?? DEFAULT_SHADER_SCENE_ID;
     const match = MIX_SHADER_SCENES.find((item) => item.id === id);
     if (match) return match;
     return {
       id,
-      label: id,
+      label: loadedSceneStore.snapshot?.id === id ? loadedSceneStore.snapshot.name : id,
       kind: sceneKindFromMetadata({ id }),
       seed: sceneSeedFromMetadata({ id }),
     };
+  }
+
+  let mixSceneLoadSeq = 0;
+
+  /**
+   * Keep the primary Mix shader layer in lockstep with the main GPU scene
+   * loaded in Perform/Library so Mix preview, Stage Output, and Twitch never
+   * diverge onto different scenes.
+   */
+  $effect(() => {
+    const activeId = loadedSceneStore.snapshot?.id;
+    if (!activeId) return;
+    untrack(() => {
+      const mainShaderLayer = videoMixerStore.layers.find((l) => l.id === 'layer-shader-1');
+      if (mainShaderLayer && mainShaderLayer.sceneId !== activeId) {
+        videoMixerStore.setLayerScene(mainShaderLayer.id, activeId);
+      }
+    });
+  });
+
+  /**
+   * Select a shader scene directly from Mix: updates the Mix layer AND loads
+   * the matching bundled `.chroma` scene into the live Metal GPU runtime so
+   * Mix, Perform, Stage Output, and Twitch stay 1:1 synchronized.
+   */
+  function handleSelectMixShaderScene(layerId: string, sceneId: string): void {
+    videoMixerStore.setLayerScene(layerId, sceneId);
+    if (loadedSceneStore.snapshot?.id === sceneId) return;
+    const seq = ++mixSceneLoadSeq;
+    void fetchBundledSceneCards()
+      .then((cards) => {
+        if (seq !== mixSceneLoadSeq) return;
+        const match = cards.find((c) => c.id === sceneId);
+        if (match) {
+          void loadedSceneStore.load(match.path);
+        }
+      })
+      .catch(() => {
+        // Non-fatal in browser-only preview without Tauri IPC.
+      });
   }
 
   function stopStreamCaptureLoop(): void {
@@ -2012,7 +2054,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
                   <span class="mix__layer-sub">
                     {layer.blendMode} · {formatPercentDisplay(layer.opacity)}
                     {#if layer.kind === 'shader'}
-                      · {loadedSceneStore.snapshot?.name ?? 'Glitch'}
+                      · {resolveShaderScene(layer).label}
                     {/if}
                     {#if fxCount > 0}
                       · {fxCount} FX
@@ -2643,6 +2685,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
                             kind={shaderMeta.kind}
                             seed={shaderMeta.seed}
                             audio
+                            gpuLive
+                            scenePath={loadedSceneStore.snapshot?.path}
                             dpr={1}
                           />
                         </div>
@@ -3085,6 +3129,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
                               kind={shaderMeta.kind}
                               seed={shaderMeta.seed}
                               audio
+                              gpuLive
+                              scenePath={loadedSceneStore.snapshot?.path}
                               dpr={1}
                             />
                           </div>
@@ -3150,14 +3196,14 @@ SPDX-FileCopyrightText: 2026 Chromaticity
               {#if sectionShaderOpen}
                 <div class="mix__section-body">
                   <div class="mix__field">
-                    <label class="mix__label" for="mix-shader-scene-select">Scene</label>
+                    <label class="mix__label" for="mix-shader-scene-select">Main Scene</label>
                     <select
                       id="mix-shader-scene-select"
                       data-testid="mix-shader-scene-select"
                       class="mix__select"
                       value={selectedLayer.sceneId ?? DEFAULT_SHADER_SCENE_ID}
                       onchange={(e) =>
-                        videoMixerStore.setLayerScene(
+                        handleSelectMixShaderScene(
                           selectedLayer.id,
                           (e.currentTarget as HTMLSelectElement).value,
                         )}
@@ -3166,6 +3212,25 @@ SPDX-FileCopyrightText: 2026 Chromaticity
                         <option value={scene.id}>{scene.label}</option>
                       {/each}
                     </select>
+                  </div>
+                  <div class="mix__preset-strip" role="group" aria-label="Main scene controls">
+                    <button
+                      type="button"
+                      class="mix__btn mix__btn--compact"
+                      class:mix__btn--primary={selectedLayer.visible}
+                      aria-pressed={selectedLayer.visible}
+                      onclick={() => videoMixerStore.toggleVisible(selectedLayer.id)}
+                    >
+                      {selectedLayer.visible ? 'Scene Layer: ON' : 'Scene Layer: OFF'}
+                    </button>
+                    <button
+                      type="button"
+                      class="mix__btn mix__btn--compact"
+                      onclick={() => routeStore.set('perform')}
+                      title="Open Perform view to adjust scene sliders and presets"
+                    >
+                      Scene Controls →
+                    </button>
                   </div>
                 </div>
               {/if}

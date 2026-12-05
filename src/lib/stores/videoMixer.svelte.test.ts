@@ -92,7 +92,10 @@ describe('videoMixerStore', () => {
 
     expect(videoMixerStore.isLayerRendered(webcam)).toBe(true);
     expect(videoMixerStore.isLayerRendered(youtube)).toBe(true);
+    expect(videoMixerStore.isLayerRendered(shader)).toBe(false);
 
+    // Enable the shader layer (off by default) before testing solo isolation.
+    videoMixerStore.toggleVisible(shader.id);
     videoMixerStore.toggleVisible(youtube.id);
     const updatedYoutube = videoMixerStore.layers[1];
     expect(updatedYoutube && videoMixerStore.isLayerRendered(updatedYoutube)).toBe(false);

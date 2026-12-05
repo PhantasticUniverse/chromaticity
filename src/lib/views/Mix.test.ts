@@ -579,6 +579,8 @@ describe('Mix view', () => {
 
     const layerStack = getByLabelText('Layer Stack');
     await fireEvent.click(within(layerStack).getByText('Chromaticity Shader'));
+    // Base shader layer starts OFF by default; enable it via inspector control.
+    await fireEvent.click(getByRole('button', { name: 'Scene Layer: OFF' }));
 
     const sceneSelect = getByTestId('mix-shader-scene-select') as HTMLSelectElement;
     expect(sceneSelect.value).toBe('gm-kerr-hologram-orrery');
@@ -611,9 +613,10 @@ describe('Mix view', () => {
   it('applies 1-click FX presets, Stylize VJ FX controls, and new blend modes in the inspector', async () => {
     const { getByLabelText, getByRole, getByTestId } = render(Mix);
 
-    // Select shader layer and verify new blend mode option works.
+    // Select shader layer, enable it (off by default), and verify new blend mode option works.
     const layerStack = getByLabelText('Layer Stack');
     await fireEvent.click(within(layerStack).getByText('Chromaticity Shader'));
+    await fireEvent.click(getByRole('button', { name: 'Scene Layer: OFF' }));
 
     const blendSelect = getByLabelText('Blend Mode') as HTMLSelectElement;
     expect(blendSelect.options).toHaveLength(10);

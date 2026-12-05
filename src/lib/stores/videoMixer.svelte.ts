@@ -41,9 +41,17 @@ export const MIX_SHADER_SCENES: ReadonlyArray<MixShaderSceneOption> = [
   { id: 'gm-quantum-ferro-nebula', label: 'Quantum Ferro Nebula', kind: 'plasma', seed: 31 },
   { id: 'holo-dichroic-monolith', label: 'Dichroic Monolith', kind: 'tunnel', seed: 42 },
   { id: 'psy-alien-ferrofluid-crown', label: 'Alien Ferrofluid Crown', kind: 'fluid', seed: 51 },
+  { id: 'psy-liquid-opal-flow', label: 'Liquid Opal Flow', kind: 'fluid', seed: 54 },
+  { id: 'showdown-biolum-reef', label: 'Bioluminescent Alien Reef', kind: 'fluid', seed: 56 },
   { id: 'showdown-black-hole', label: 'Showdown Black Hole', kind: 'rings', seed: 59 },
+  { id: 'showdown-cyber-torus-knot', label: 'Cyber Torus Knot', kind: 'orbit', seed: 63 },
+  { id: 'showdown-prism-refraction', label: 'Prism Refraction', kind: 'kaleido', seed: 67 },
+  { id: 'wind-carved-dunes', label: 'Wind-Carved Dunes', kind: 'plasma', seed: 71 },
   { id: 'gm-cyber-filament-loom', label: 'Cyber Filament Loom', kind: 'filaments', seed: 19 },
   { id: 'gm-voronoi-crystal-bloom', label: 'Voronoi Crystal Bloom', kind: 'cells', seed: 37 },
+  { id: 'demo-kaleido', label: 'Demo Kaleido', kind: 'kaleido', seed: 3 },
+  { id: 'demo-spectrum', label: 'Demo Spectrum', kind: 'bars', seed: 5 },
+  { id: 'demo-text', label: 'Demo Text', kind: 'rings', seed: 11 },
 ];
 
 export type LayerSourceKind =
@@ -399,7 +407,7 @@ function createSeedLayers(): MixLayer[] {
       name: 'Chromaticity Shader',
       kind: 'shader',
       sceneId: DEFAULT_SHADER_SCENE_ID,
-      visible: true,
+      visible: false,
       locked: false,
       solo: false,
       opacity: 1,
