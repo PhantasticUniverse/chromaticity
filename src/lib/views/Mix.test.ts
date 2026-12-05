@@ -21,7 +21,9 @@ import {
   getBroadcastMixerStatus,
   setBroadcastAudioDelay,
   setBroadcastBusConfig,
+  setBroadcastTalkover,
 } from '../ipc/subsystems';
+import { devSessionLogStore } from '../stores/devSessionLog.svelte';
 import { liveBroadcastStore } from '../stores/liveBroadcast.svelte';
 import { liveMediaStore } from '../stores/liveMedia.svelte';
 import { mixProgramStore } from '../stores/mixProgram.svelte';
@@ -52,10 +54,21 @@ vi.mock('../ipc/subsystems', () => ({
   setBroadcastAudioDelay: vi.fn(() =>
     Promise.resolve({ sample_rate_hz: 48000, buses: [], audio_delay_ms: 0 }),
   ),
+  setBroadcastTalkover: vi.fn((active: boolean, duckDb?: number) =>
+    Promise.resolve({
+      sample_rate_hz: 48000,
+      buses: [],
+      audio_delay_ms: 0,
+      talkover_active: active,
+      talkover_duck_db: duckDb ?? -12,
+    }),
+  ),
 }));
 
 vi.mock('../ipc/recorder', () => ({
   getRecorderStatus: vi.fn().mockResolvedValue(null),
+  pauseRecording: vi.fn().mockResolvedValue(null),
+  resumeRecording: vi.fn().mockResolvedValue(null),
   pushRecorderJpegFrame: vi.fn().mockResolvedValue(null),
   saveReplayBuffer: vi.fn(),
   setReplayBufferDuration: vi.fn().mockResolvedValue(null),
@@ -1028,6 +1041,100 @@ describe('Mix view', () => {
       expect(strip.textContent).toContain('12 frag');
       expect(strip.textContent).toContain('30s replay');
       expect(strip.textContent).toMatch(/\d{2}:\d{2}:\d{2}/);
+    });
+  });
+
+  it('toggles DJ Talk-Over (-12 dB) in Broadcast Audio Mixer, syncs on mount, and logs audio.talkover', async () => {
+    devSessionLogStore.reset();
+    devSessionLogStore.enable();
+    vi.mocked(getBroadcastMixerStatus).mockResolvedValueOnce({
+      sample_rate_hz: 48000,
+      buses: [],
+      audio_delay_ms: 0,
+      talkover_active: true,
+      talkover_duck_db: -12,
+    });
+    vi.mocked(setBroadcastTalkover).mockClear();
+
+    const { getByTestId } = render(Mix);
+    const talkoverBtn = getByTestId('mix-talkover-toggle');
+
+    await waitFor(() => {
+      expect(talkoverBtn).toHaveAttribute('aria-pressed', 'true');
+    });
+
+    await fireEvent.click(talkoverBtn);
+    await waitFor(() => {
+      expect(setBroadcastTalkover).toHaveBeenCalledWith(false, -12);
+      expect(talkoverBtn).toHaveAttribute('aria-pressed', 'false');
+    });
+
+    await fireEvent.click(talkoverBtn);
+    await waitFor(() => {
+      expect(setBroadcastTalkover).toHaveBeenCalledWith(true, -12);
+      expect(talkoverBtn).toHaveAttribute('aria-pressed', 'true');
+    });
+
+    const talkoverEvents = devSessionLogStore.entries.filter(
+      (entry) => entry.category === 'audio' && entry.event === 'audio.talkover',
+    );
+    expect(talkoverEvents.map((e) => e.detail)).toEqual([
+      { active: false, duckDb: -12 },
+      { active: true, duckDb: -12 },
+    ]);
+    devSessionLogStore.reset();
+  });
+
+  it('forwards SRT ingest URL and simulcast targets from the broadcast drawer and displays +N simulcast badge', async () => {
+    mockStartTwitchStream.mockResolvedValue({
+      state: 'live',
+      is_live: true,
+      protocol: 'srt',
+      ingest_url: 'srt://ingest.example.com:9000',
+      bitrate_kbps: 6000,
+      width: 1280,
+      height: 720,
+      fps: 30,
+      frames_pushed: 12,
+      encoder: 'h264_videotoolbox',
+      last_error: null,
+      simulcast_count: 2,
+    });
+
+    const { getByLabelText, getByTestId } = render(Mix);
+    await fireEvent.click(getByTestId('mix-twitch-toggle'));
+
+    const ingestInput = getByLabelText('Ingest URL') as HTMLInputElement;
+    await fireEvent.input(ingestInput, {
+      target: { value: 'srt://ingest.example.com:9000' },
+    });
+
+    const simulcastDetails = getByTestId('mix-simulcast-details');
+    expect(simulcastDetails).toBeInTheDocument();
+
+    const target0 = getByTestId('mix-simulcast-target-0') as HTMLInputElement;
+    const target1 = getByTestId('mix-simulcast-target-1') as HTMLInputElement;
+    expect(target0.type).toBe('password');
+    await fireEvent.input(target0, {
+      target: { value: 'rtmps://a.rtmp.youtube.com/live2/yt_key' },
+    });
+    await fireEvent.input(target1, {
+      target: { value: 'srt://backup.example.com:9001' },
+    });
+
+    await fireEvent.click(getByTestId('mix-twitch-start'));
+
+    await waitFor(() => {
+      expect(mockStartTwitchStream).toHaveBeenCalledWith(
+        expect.objectContaining({
+          ingestUrl: 'srt://ingest.example.com:9000',
+          simulcastTargets: [
+            'rtmps://a.rtmp.youtube.com/live2/yt_key',
+            'srt://backup.example.com:9001',
+          ],
+        }),
+      );
+      expect(getByTestId('mix-live-stats-simulcast')).toHaveTextContent('+2 simulcast');
     });
   });
 });

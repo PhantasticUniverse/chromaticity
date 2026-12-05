@@ -22,6 +22,7 @@ Pre-alpha desktop application and Rust engine workspace under active
 development. Highlights since initial scaffolding:
 
 ### Added
+- **Wave 8 broadcast & MIDI hardware pack:** One-click **DJ Talk-Over (`-12 dB` Music Duck)** (`set_broadcast_talkover` in `BroadcastMixer` + Mix toggle), **Recording Pause / Resume** (`pause_recording` / `resume_recording`, frozen `REC` timer & `PAUSED` TopBar badge) and **Multi-Track Audio Stems** (`separate_audio_tracks` streaming Master/Mic WAV sidecars + Settings toggle), **SRT (`srt://`, `-f mpegts`) & single-encode `-f tee` Simulcast** (up to 3 masked secondary destinations with passphrase/streamid redaction), and **MIDI Out LED Feedback** (`list_midi_output_devices`, `send_midi_feedback` via `midir::MidiOutput`, port selector + `Test LED` in `MIDI.svelte`) (**119** registered IPC commands, **38** frontend state machines, **1,472** Vitest tests).
 - **Wave 7 parity & operator pack:** QuickJS helpers (`setControl`, range-scaled
   deterministic `randomizeControl`, `BPMCounter`, `Timer`, `Vec2`, `Vec3`),
   `chroma_Spectrum` G-channel 64-sample time-domain waveform, Studio Mode GPU

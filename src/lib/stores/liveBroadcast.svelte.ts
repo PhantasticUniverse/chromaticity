@@ -50,6 +50,7 @@ export const DEFAULT_BROADCAST_STATUS: StreamStatusDto = {
   frames_pushed: 0,
   encoder: 'none',
   last_error: null,
+  simulcast_count: 0,
 };
 
 export type LiveBroadcastMachine =
@@ -210,7 +211,13 @@ class LiveBroadcastStore {
 
     const ingestUrl = params.ingestUrl.trim() || DEFAULT_BROADCAST_INGEST_URL;
     const streamKey = params.streamKey.trim();
-    if (streamKey.length === 0) {
+    const lowerUrl = ingestUrl.toLowerCase();
+    const protocol = lowerUrl.startsWith('srt://')
+      ? 'srt'
+      : lowerUrl.startsWith('rtmp://')
+        ? 'rtmp'
+        : 'rtmps';
+    if (protocol !== 'srt' && streamKey.length === 0) {
       this._machine = {
         kind: 'offline',
         status: this._machine.status,
@@ -218,6 +225,12 @@ class LiveBroadcastStore {
       };
       return this._machine;
     }
+
+    const cleanedSimulcastTargets = (params.simulcastTargets ?? [])
+      .map((target) => target.trim())
+      .filter((target) => target.length > 0)
+      .slice(0, 3);
+    const simulcastCount = cleanedSimulcastTargets.length;
 
     const bitrateKbps = params.bitrateKbps ?? DEFAULT_BROADCAST_BITRATE_KBPS;
     const audioDevice = params.audioDevice ?? null;
@@ -232,13 +245,19 @@ class LiveBroadcastStore {
       ingestUrl,
       bitrateKbps,
     };
-    devSessionLogStore.record('stream', 'stream.start', { audioDevice, fps });
+    devSessionLogStore.record('stream', 'stream.start', {
+      audioDevice,
+      fps,
+      protocol,
+      simulcastCount,
+    });
 
     const result = await startTwitchStreamDetailed({
       ...params,
       ingestUrl,
       streamKey,
       bitrateKbps,
+      ...(simulcastCount > 0 ? { simulcastTargets: cleanedSimulcastTargets } : {}),
     });
 
     if (reqSeq !== this._transitionSeq) {
@@ -253,7 +272,12 @@ class LiveBroadcastStore {
         status: { ...prevStatus, is_live: false, state: 'failed' },
         error: errorMessage,
       };
-      devSessionLogStore.record('stream', 'stream.error', { audioDevice, fps }, 'error');
+      devSessionLogStore.record(
+        'stream',
+        'stream.error',
+        { audioDevice, fps, protocol, simulcastCount },
+        'error',
+      );
       return this._machine;
     }
 
@@ -266,7 +290,12 @@ class LiveBroadcastStore {
         sessionSeq: this._sessionSeq,
         startedAtMs: Date.now(),
       };
-      devSessionLogStore.record('stream', 'stream.live', { audioDevice, fps: next.fps });
+      devSessionLogStore.record('stream', 'stream.live', {
+        audioDevice,
+        fps: next.fps,
+        protocol: next.protocol ?? protocol,
+        simulcastCount: next.simulcast_count ?? simulcastCount,
+      });
       return this._machine;
     }
 
@@ -276,7 +305,12 @@ class LiveBroadcastStore {
         status: next,
         error: next.last_error,
       };
-      devSessionLogStore.record('stream', 'stream.error', { audioDevice, fps: next.fps }, 'error');
+      devSessionLogStore.record(
+        'stream',
+        'stream.error',
+        { audioDevice, fps: next.fps, protocol: next.protocol ?? protocol, simulcastCount },
+        'error',
+      );
       return this._machine;
     }
 

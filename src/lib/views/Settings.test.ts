@@ -1085,6 +1085,26 @@ describe('Settings view', () => {
       fps: 30,
       audioBitrateKbps: 256,
     });
+
+    const multitrackToggle = within(graphics).getByTestId(
+      'settings-recording-multitrack',
+    ) as HTMLButtonElement;
+    expect(multitrackToggle).toHaveAttribute('aria-pressed', 'false');
+
+    await fireEvent.click(multitrackToggle);
+    expect(multitrackToggle).toHaveAttribute('aria-pressed', 'true');
+    expect(stageOutputStatusStore.recordingQuality).toEqual({
+      crf: 18,
+      fps: 30,
+      audioBitrateKbps: 256,
+      separate_audio_tracks: true,
+    });
+    expect(JSON.parse(localStorage.getItem(RECORDING_QUALITY_STORAGE_KEY) ?? '{}')).toEqual({
+      crf: 18,
+      fps: 30,
+      audioBitrateKbps: 256,
+      separate_audio_tracks: true,
+    });
     stageOutputStatusStore.reset();
   });
 

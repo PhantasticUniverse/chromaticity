@@ -19,7 +19,7 @@ export type StreamLifecycleState = 'offline' | 'connecting' | 'live' | 'reconnec
 export interface StreamStatusDto {
   readonly state: StreamLifecycleState | string;
   readonly is_live: boolean;
-  readonly protocol: string;
+  readonly protocol?: string;
   readonly ingest_url: string;
   readonly bitrate_kbps: number;
   readonly width: number;
@@ -28,6 +28,7 @@ export interface StreamStatusDto {
   readonly frames_pushed: number;
   readonly encoder: string;
   readonly last_error: string | null;
+  readonly simulcast_count?: number;
 }
 
 /** Parameters accepted by the `start_twitch_stream` Tauri command. */
@@ -39,6 +40,7 @@ export interface StartTwitchStreamParams {
   readonly height?: number;
   readonly fps?: number;
   readonly audioDevice?: string | null;
+  readonly simulcastTargets?: readonly string[];
 }
 
 /** Detailed result preserving backend Rust error strings for live diagnostics. */
@@ -59,6 +61,7 @@ export async function startTwitchStreamDetailed(
       height?: number;
       fps?: number;
       audioDevice: string | null;
+      simulcastTargets?: string[];
     } = {
       ingestUrl: params.ingestUrl,
       streamKey: params.streamKey,
@@ -68,6 +71,9 @@ export async function startTwitchStreamDetailed(
     if (params.width !== undefined) payload.width = params.width;
     if (params.height !== undefined) payload.height = params.height;
     if (params.fps !== undefined) payload.fps = params.fps;
+    if (params.simulcastTargets !== undefined && params.simulcastTargets.length > 0) {
+      payload.simulcastTargets = [...params.simulcastTargets];
+    }
 
     const data = await invoke<StreamStatusDto>('start_twitch_stream', payload);
     return { ok: true, data };

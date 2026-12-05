@@ -31,6 +31,8 @@ import {
 } from '../ipc/output';
 import {
   getRecorderStatus,
+  pauseRecording as pauseRecordingIpc,
+  resumeRecording as resumeRecordingIpc,
   saveReplayBuffer,
   setReplayBufferDuration,
   startRecording,
@@ -55,6 +57,7 @@ function sanitizeRecordingQuality(raw: unknown): RecordingQualityOptions {
     width?: number;
     height?: number;
     fps?: number;
+    separate_audio_tracks?: boolean;
   } = {};
   if (typeof obj.crf === 'number' && Number.isFinite(obj.crf)) next.crf = obj.crf;
   if (typeof obj.videoBitrateKbps === 'number' && Number.isFinite(obj.videoBitrateKbps)) {
@@ -66,6 +69,9 @@ function sanitizeRecordingQuality(raw: unknown): RecordingQualityOptions {
   if (typeof obj.width === 'number' && Number.isFinite(obj.width)) next.width = obj.width;
   if (typeof obj.height === 'number' && Number.isFinite(obj.height)) next.height = obj.height;
   if (typeof obj.fps === 'number' && Number.isFinite(obj.fps)) next.fps = obj.fps;
+  if (typeof obj.separate_audio_tracks === 'boolean') {
+    next.separate_audio_tracks = obj.separate_audio_tracks;
+  }
   return next;
 }
 
@@ -111,6 +117,9 @@ export type RecorderMachine =
       readonly reqSeq: number;
       readonly startedAtMs: number;
       readonly fragmentsWritten: number;
+      readonly paused: boolean;
+      readonly pausedAccumulatedMs: number;
+      readonly pausedAtMs: number | null;
     }
   | { readonly kind: 'stopping'; readonly reqSeq: number };
 
@@ -197,8 +206,20 @@ class StageOutputStatusStore {
     return this.recorderState.kind === 'recording';
   }
 
+  get isRecordingPaused(): boolean {
+    return this.recorderState.kind === 'recording' && this.recorderState.paused;
+  }
+
   get recordingStartedAtMs(): number | null {
     return this.recorderState.kind === 'recording' ? this.recorderState.startedAtMs : null;
+  }
+
+  /** Active recording duration in ms, freezing cleanly while paused without jumping on resume. */
+  recordingElapsedMs(nowMs = Date.now()): number {
+    const rec = this.recorderState;
+    if (rec.kind !== 'recording') return 0;
+    const effectiveNow = rec.paused && rec.pausedAtMs !== null ? rec.pausedAtMs : nowMs;
+    return Math.max(0, effectiveNow - rec.startedAtMs - rec.pausedAccumulatedMs);
   }
 
   get fragmentsWritten(): number {
@@ -462,19 +483,34 @@ class StageOutputStatusStore {
     if (reqSeq !== this.#recorderReqSeq || !status) return;
     untrack(() => {
       if (status.is_recording) {
-        const startedAtMs =
-          this.recorderState.kind === 'recording' ? this.recorderState.startedAtMs : Date.now();
+        const nowMs = Date.now();
+        const prevRec = this.recorderState.kind === 'recording' ? this.recorderState : null;
+        const startedAtMs = prevRec ? prevRec.startedAtMs : nowMs;
         const fragmentsWritten =
           typeof status.fragments_written === 'number' && Number.isFinite(status.fragments_written)
             ? status.fragments_written
-            : this.recorderState.kind === 'recording'
-              ? this.recorderState.fragmentsWritten
+            : prevRec
+              ? prevRec.fragmentsWritten
               : 0;
+        const nextPaused = status.is_paused === true;
+        let pausedAccumulatedMs = prevRec ? prevRec.pausedAccumulatedMs : 0;
+        let pausedAtMs = prevRec ? prevRec.pausedAtMs : null;
+        if (nextPaused && !prevRec?.paused) {
+          pausedAtMs = nowMs;
+        } else if (!nextPaused && prevRec?.paused) {
+          if (prevRec.pausedAtMs !== null) {
+            pausedAccumulatedMs += Math.max(0, nowMs - prevRec.pausedAtMs);
+          }
+          pausedAtMs = null;
+        }
         this.recorderState = {
           kind: 'recording',
           reqSeq,
           startedAtMs,
           fragmentsWritten,
+          paused: nextPaused,
+          pausedAccumulatedMs,
+          pausedAtMs,
         };
       } else {
         this.recorderState = { kind: 'idle' };
@@ -492,11 +528,13 @@ class StageOutputStatusStore {
   async toggleRecording(): Promise<void> {
     if (this.isRecordingBusy) return;
     const reqSeq = ++this.#recorderReqSeq;
-    const wasRecording = this.recorderState.kind === 'recording';
-    const prevStartedAtMs =
-      this.recorderState.kind === 'recording' ? this.recorderState.startedAtMs : Date.now();
-    const prevFragmentsWritten =
-      this.recorderState.kind === 'recording' ? this.recorderState.fragmentsWritten : 0;
+    const prevRec = this.recorderState.kind === 'recording' ? this.recorderState : null;
+    const wasRecording = prevRec !== null;
+    const prevStartedAtMs = prevRec ? prevRec.startedAtMs : Date.now();
+    const prevFragmentsWritten = prevRec ? prevRec.fragmentsWritten : 0;
+    const prevPaused = prevRec ? prevRec.paused : false;
+    const prevPausedAccumulatedMs = prevRec ? prevRec.pausedAccumulatedMs : 0;
+    const prevPausedAtMs = prevRec ? prevRec.pausedAtMs : null;
     untrack(() => {
       this.recorderState = wasRecording
         ? { kind: 'stopping', reqSeq }
@@ -514,11 +552,16 @@ class StageOutputStatusStore {
             Number.isFinite(status.fragments_written)
               ? status.fragments_written
               : prevFragmentsWritten;
+          const nowMs = Date.now();
+          const paused = status.is_paused === true;
           this.recorderState = {
             kind: 'recording',
             reqSeq,
-            startedAtMs: wasRecording ? prevStartedAtMs : Date.now(),
+            startedAtMs: wasRecording ? prevStartedAtMs : nowMs,
             fragmentsWritten,
+            paused,
+            pausedAccumulatedMs: wasRecording ? prevPausedAccumulatedMs : 0,
+            pausedAtMs: paused ? (wasRecording ? (prevPausedAtMs ?? nowMs) : nowMs) : null,
           };
         } else {
           this.recorderState = { kind: 'idle' };
@@ -542,6 +585,9 @@ class StageOutputStatusStore {
               reqSeq,
               startedAtMs: prevStartedAtMs,
               fragmentsWritten: prevFragmentsWritten,
+              paused: prevPaused,
+              pausedAccumulatedMs: prevPausedAccumulatedMs,
+              pausedAtMs: prevPausedAtMs,
             }
           : { kind: 'idle' };
       });
@@ -557,6 +603,84 @@ class StageOutputStatusStore {
     }
   }
 
+  /** Pause the active fMP4 recording without closing the output file. */
+  async pauseRecording(): Promise<void> {
+    const current = this.recorderState;
+    if (current.kind !== 'recording' || current.paused) return;
+    const reqSeq = ++this.#recorderReqSeq;
+    const status = await pauseRecordingIpc();
+    if (reqSeq !== this.#recorderReqSeq) return;
+    const latest = this.recorderState;
+    if (latest.kind !== 'recording') return;
+    if (status !== null && !status.is_recording) {
+      untrack(() => {
+        this.recorderState = { kind: 'idle' };
+      });
+      return;
+    }
+    if (status !== null && status.is_paused === false) {
+      return;
+    }
+    const fragmentsWritten =
+      status &&
+      typeof status.fragments_written === 'number' &&
+      Number.isFinite(status.fragments_written)
+        ? status.fragments_written
+        : latest.fragmentsWritten;
+    untrack(() => {
+      this.recorderState = {
+        kind: 'recording',
+        reqSeq,
+        startedAtMs: latest.startedAtMs,
+        fragmentsWritten,
+        paused: true,
+        pausedAccumulatedMs: latest.pausedAccumulatedMs,
+        pausedAtMs: Date.now(),
+      };
+    });
+    devSessionLogStore.record('recorder', 'recorder.pause', { fragmentsWritten });
+  }
+
+  /** Resume a paused fMP4 recording without jumping the elapsed timer. */
+  async resumeRecording(): Promise<void> {
+    const current = this.recorderState;
+    if (current.kind !== 'recording' || !current.paused) return;
+    const reqSeq = ++this.#recorderReqSeq;
+    const status = await resumeRecordingIpc();
+    if (reqSeq !== this.#recorderReqSeq) return;
+    const latest = this.recorderState;
+    if (latest.kind !== 'recording') return;
+    if (status !== null && !status.is_recording) {
+      untrack(() => {
+        this.recorderState = { kind: 'idle' };
+      });
+      return;
+    }
+    if (status !== null && status.is_paused === true) {
+      return;
+    }
+    const nowMs = Date.now();
+    const addedPauseMs = latest.pausedAtMs !== null ? Math.max(0, nowMs - latest.pausedAtMs) : 0;
+    const fragmentsWritten =
+      status &&
+      typeof status.fragments_written === 'number' &&
+      Number.isFinite(status.fragments_written)
+        ? status.fragments_written
+        : latest.fragmentsWritten;
+    untrack(() => {
+      this.recorderState = {
+        kind: 'recording',
+        reqSeq,
+        startedAtMs: latest.startedAtMs,
+        fragmentsWritten,
+        paused: false,
+        pausedAccumulatedMs: latest.pausedAccumulatedMs + addedPauseMs,
+        pausedAtMs: null,
+      };
+    });
+    devSessionLogStore.record('recorder', 'recorder.resume', { fragmentsWritten });
+  }
+
   setNativeOutputLive(live: boolean): void {
     untrack(() => {
       this.nativeOutputState = live ? 'live' : 'closed';
@@ -567,11 +691,16 @@ class StageOutputStatusStore {
     const reqSeq = ++this.#recorderReqSeq;
     untrack(() => {
       if (active) {
-        const startedAtMs =
-          this.recorderState.kind === 'recording' ? this.recorderState.startedAtMs : Date.now();
-        const fragmentsWritten =
-          this.recorderState.kind === 'recording' ? this.recorderState.fragmentsWritten : 0;
-        this.recorderState = { kind: 'recording', reqSeq, startedAtMs, fragmentsWritten };
+        const prev = this.recorderState.kind === 'recording' ? this.recorderState : null;
+        this.recorderState = {
+          kind: 'recording',
+          reqSeq,
+          startedAtMs: prev ? prev.startedAtMs : Date.now(),
+          fragmentsWritten: prev ? prev.fragmentsWritten : 0,
+          paused: prev ? prev.paused : false,
+          pausedAccumulatedMs: prev ? prev.pausedAccumulatedMs : 0,
+          pausedAtMs: prev ? prev.pausedAtMs : null,
+        };
       } else {
         this.recorderState = { kind: 'idle' };
       }

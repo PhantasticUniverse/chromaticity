@@ -17,6 +17,8 @@ export type RecorderLifecycleState = 'idle' | 'recording' | 'stopping';
 export interface RecorderStatusDto {
   readonly state: RecorderLifecycleState;
   readonly is_recording: boolean;
+  readonly is_paused?: boolean;
+  readonly separate_audio_tracks?: boolean;
   readonly width: number;
   readonly height: number;
   readonly started_ms: number | null;
@@ -47,6 +49,7 @@ export interface RecordingQualityOptions {
   readonly width?: number;
   readonly height?: number;
   readonly fps?: number;
+  readonly separate_audio_tracks?: boolean;
 }
 
 /** Backward-compatible alias for {@link RecordingQualityOptions}. */
@@ -57,17 +60,38 @@ export async function startRecording(
   options?: RecordingQualityOptions,
 ): Promise<RecorderStatusDto | null> {
   try {
-    const args: Record<string, number> = {};
+    const args: Record<string, number | boolean> = {};
     if (options?.width !== undefined) args.width = options.width;
     if (options?.height !== undefined) args.height = options.height;
     if (options?.crf !== undefined) args.crf = options.crf;
     if (options?.videoBitrateKbps !== undefined) args.videoBitrateKbps = options.videoBitrateKbps;
     if (options?.audioBitrateKbps !== undefined) args.audioBitrateKbps = options.audioBitrateKbps;
     if (options?.fps !== undefined) args.fps = options.fps;
+    if (options?.separate_audio_tracks !== undefined) {
+      args.separateAudioTracks = options.separate_audio_tracks;
+    }
     if (Object.keys(args).length > 0) {
       return await invoke<RecorderStatusDto>('start_recording', args);
     }
     return await invoke<RecorderStatusDto>('start_recording');
+  } catch {
+    return null;
+  }
+}
+
+/** Pause the active fMP4 recording session without finalizing the file. Returns `null` outside Tauri. */
+export async function pauseRecording(): Promise<RecorderStatusDto | null> {
+  try {
+    return await invoke<RecorderStatusDto>('pause_recording');
+  } catch {
+    return null;
+  }
+}
+
+/** Resume a paused fMP4 recording session. Returns `null` outside Tauri. */
+export async function resumeRecording(): Promise<RecorderStatusDto | null> {
+  try {
+    return await invoke<RecorderStatusDto>('resume_recording');
   } catch {
     return null;
   }

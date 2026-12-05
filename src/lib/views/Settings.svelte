@@ -431,6 +431,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   const recordingCrfValue = $derived(String(recordingQuality.crf ?? 22));
   const recordingFpsValue = $derived(String(recordingQuality.fps ?? 60));
   const recordingAudioBitrateValue = $derived(String(recordingQuality.audioBitrateKbps ?? 192));
+  const recordingMultitrack = $derived(recordingQuality.separate_audio_tracks === true);
 
   /* ----- Graphics / Output — persisted via settingsStore -----
    * Same pattern as Audio: read through `graphicsSnapshot` (the
@@ -1337,9 +1338,29 @@ SPDX-FileCopyrightText: 2026 Chromaticity
               {/each}
             </select>
           </div>
+          <div class="settings__field">
+            <span class="settings__label">Multi-Track Audio Stems</span>
+            <button
+              type="button"
+              class="settings__pill-toggle"
+              class:on={recordingMultitrack}
+              data-testid="settings-recording-multitrack"
+              aria-pressed={recordingMultitrack}
+              aria-label="Multi-Track Audio Stems"
+              onclick={() => {
+                stageOutputStatusStore.setRecordingQuality({
+                  separate_audio_tracks: !recordingMultitrack,
+                });
+              }}
+            >
+              <span class="settings__pill-thumb"></span>
+            </button>
+          </div>
         </div>
         <p class="settings__hint">
-          Applied to the next local fMP4 recording started from TopBar or Mix.
+          Applied to the next local fMP4 recording started from TopBar or Mix. Multi-Track Audio
+          Stems writes isolated Master + Mic WAV sidecars alongside the .mp4 for post-production
+          mixing.
         </p>
       </div>
 

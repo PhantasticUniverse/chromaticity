@@ -309,4 +309,90 @@ describe('stageOutputStatusStore', () => {
       ]),
     );
   });
+
+  it('pauses and resumes recording without jumping elapsed time and logs recorder.pause/resume', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-05T15:00:00.000Z'));
+    devSessionLogStore.enable();
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'start_recording') {
+        return Promise.resolve({
+          state: 'recording',
+          is_recording: true,
+          is_paused: false,
+          fragments_written: 1,
+        });
+      }
+      if (cmd === 'pause_recording') {
+        return Promise.resolve({
+          state: 'recording',
+          is_recording: true,
+          is_paused: true,
+          fragments_written: 3,
+        });
+      }
+      if (cmd === 'resume_recording') {
+        return Promise.resolve({
+          state: 'recording',
+          is_recording: true,
+          is_paused: false,
+          fragments_written: 3,
+        });
+      }
+      return Promise.reject(new Error(`unexpected ${cmd}`));
+    });
+
+    await stageOutputStatusStore.toggleRecording();
+    expect(stageOutputStatusStore.isRecording).toBe(true);
+    expect(stageOutputStatusStore.isRecordingPaused).toBe(false);
+
+    vi.advanceTimersByTime(5_000);
+    expect(stageOutputStatusStore.recordingElapsedMs(Date.now())).toBe(5_000);
+
+    await stageOutputStatusStore.pauseRecording();
+    expect(invokeMock).toHaveBeenCalledWith('pause_recording');
+    expect(stageOutputStatusStore.isRecordingPaused).toBe(true);
+
+    // Timer remains frozen across 10s while paused.
+    vi.advanceTimersByTime(10_000);
+    expect(stageOutputStatusStore.recordingElapsedMs(Date.now())).toBe(5_000);
+
+    await stageOutputStatusStore.resumeRecording();
+    expect(invokeMock).toHaveBeenCalledWith('resume_recording');
+    expect(stageOutputStatusStore.isRecordingPaused).toBe(false);
+    expect(stageOutputStatusStore.recordingElapsedMs(Date.now())).toBe(5_000);
+
+    // Timer continues cleanly from 5s after resume.
+    vi.advanceTimersByTime(3_000);
+    expect(stageOutputStatusStore.recordingElapsedMs(Date.now())).toBe(8_000);
+
+    const events = devSessionLogStore.entries.map((entry) => `${entry.category}:${entry.event}`);
+    expect(events).toEqual(
+      expect.arrayContaining(['recorder:recorder.pause', 'recorder:recorder.resume']),
+    );
+  });
+
+  it('persists separate_audio_tracks in recordingQuality and forwards separateAudioTracks to start_recording', async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'start_recording') {
+        return Promise.resolve({
+          state: 'recording',
+          is_recording: true,
+          separate_audio_tracks: true,
+        });
+      }
+      return Promise.resolve({ state: 'idle', is_recording: false });
+    });
+
+    stageOutputStatusStore.setRecordingQuality({ separate_audio_tracks: true });
+    expect(stageOutputStatusStore.recordingQuality).toEqual({ separate_audio_tracks: true });
+    expect(JSON.parse(localStorage.getItem(RECORDING_QUALITY_STORAGE_KEY) ?? '{}')).toEqual({
+      separate_audio_tracks: true,
+    });
+
+    await stageOutputStatusStore.toggleRecording();
+    expect(invokeMock).toHaveBeenCalledWith('start_recording', {
+      separateAudioTracks: true,
+    });
+  });
 });

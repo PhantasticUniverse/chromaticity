@@ -102,6 +102,8 @@ describe('MIDI view', () => {
     midiStore.reset();
     midiBindingsStore.reset();
     midiLearnStore.machine = { kind: 'idle', lastCaptured: null, error: null };
+    window.localStorage.removeItem('chromaticity.midiOutPort.v1');
+    window.localStorage.removeItem('chromaticity.midiOutLedEnabled.v1');
   });
 
   afterEach(() => {
@@ -111,6 +113,8 @@ describe('MIDI view', () => {
     midiStore.reset();
     midiBindingsStore.reset();
     midiLearnStore.machine = { kind: 'idle', lastCaptured: null, error: null };
+    window.localStorage.removeItem('chromaticity.midiOutPort.v1');
+    window.localStorage.removeItem('chromaticity.midiOutLedEnabled.v1');
   });
 
   it('renders the section landmark, all 7 tabs, and defaults to the global tab', () => {
@@ -1150,6 +1154,119 @@ describe('MIDI view', () => {
         ...DEFAULT_SETTINGS.tempo,
         bpm_source_priority: [...DEFAULT_SETTINGS.tempo.bpm_source_priority],
       },
+    });
+  });
+
+  // ----------------------------------------------------------------------
+  // Item E — MIDI Out LED Feedback UI & IPC wiring.
+
+  it('Item E — enumerates MIDI output ports on mount and supports Refresh', async () => {
+    isTauriMock.mockReturnValue(true);
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'list_midi_devices') return Promise.resolve([...LIVE_DEVICES_FIXTURE]);
+      if (cmd === 'list_midi_output_devices') {
+        return Promise.resolve(['Launchpad X MIDI Out', 'APC40 mkII Out']);
+      }
+      return Promise.resolve(null);
+    });
+
+    const { getByRole, getByTestId } = render(MIDI);
+    const select = getByTestId('midi-out-port-select') as HTMLSelectElement;
+
+    await waitFor(() => {
+      const values = Array.from(select.querySelectorAll('option')).map((o) => o.value);
+      expect(values).toEqual(['', 'Launchpad X MIDI Out', 'APC40 mkII Out']);
+    });
+    expect(invokeMock).toHaveBeenCalledWith('list_midi_output_devices');
+
+    const beforeRefresh = invokeMock.mock.calls.filter(
+      ([cmd]) => cmd === 'list_midi_output_devices',
+    ).length;
+    await fireEvent.click(getByRole('button', { name: 'Refresh MIDI output ports' }));
+    await waitFor(() => {
+      const afterRefresh = invokeMock.mock.calls.filter(
+        ([cmd]) => cmd === 'list_midi_output_devices',
+      ).length;
+      expect(afterRefresh).toBeGreaterThan(beforeRefresh);
+    });
+  });
+
+  it('Item E — persists selected MIDI output port and LED toggle in localStorage across mounts', async () => {
+    isTauriMock.mockReturnValue(true);
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'list_midi_devices') return Promise.resolve([...LIVE_DEVICES_FIXTURE]);
+      if (cmd === 'list_midi_output_devices') {
+        return Promise.resolve(['Launchpad X MIDI Out', 'APC40 mkII Out']);
+      }
+      return Promise.resolve(null);
+    });
+
+    const first = render(MIDI);
+    const select = first.getByTestId('midi-out-port-select') as HTMLSelectElement;
+    await waitFor(() => {
+      expect(select.querySelectorAll('option').length).toBe(3);
+    });
+
+    await fireEvent.change(select, { target: { value: 'APC40 mkII Out' } });
+    expect(window.localStorage.getItem('chromaticity.midiOutPort.v1')).toBe('APC40 mkII Out');
+
+    const toggle = first.getByTestId('midi-out-led-toggle') as HTMLButtonElement;
+    expect(toggle).toHaveAttribute('aria-pressed', 'true');
+    await fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-pressed', 'false');
+    expect(window.localStorage.getItem('chromaticity.midiOutLedEnabled.v1')).toBe('false');
+    first.unmount();
+
+    const second = render(MIDI);
+    const restoredSelect = second.getByTestId('midi-out-port-select') as HTMLSelectElement;
+    await waitFor(() => {
+      expect(restoredSelect.value).toBe('APC40 mkII Out');
+    });
+    expect(second.getByTestId('midi-out-led-toggle')).toHaveAttribute('aria-pressed', 'false');
+  });
+
+  it('Item E — Test LED calls send_midi_feedback with Note On 0x90/36/127 and renders inline status', async () => {
+    isTauriMock.mockReturnValue(true);
+    let feedbackResult = true;
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'list_midi_devices') return Promise.resolve([...LIVE_DEVICES_FIXTURE]);
+      if (cmd === 'list_midi_output_devices') {
+        return Promise.resolve(['Launchpad X MIDI Out']);
+      }
+      if (cmd === 'send_midi_feedback') {
+        return Promise.resolve(feedbackResult);
+      }
+      return Promise.resolve(null);
+    });
+
+    const { getByTestId } = render(MIDI);
+    const select = getByTestId('midi-out-port-select') as HTMLSelectElement;
+    await waitFor(() => {
+      expect(select.querySelectorAll('option').length).toBe(2);
+    });
+
+    await fireEvent.change(select, { target: { value: 'Launchpad X MIDI Out' } });
+    await fireEvent.click(getByTestId('midi-out-test-led'));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('send_midi_feedback', {
+        portName: 'Launchpad X MIDI Out',
+        status: 0x90,
+        data1: 36,
+        data2: 127,
+      });
+      const status = getByTestId('midi-out-feedback-status');
+      expect(status).toHaveAttribute('data-feedback-status', 'sent');
+      expect(status).toHaveTextContent('Sent to Launchpad X MIDI Out');
+    });
+
+    // When backend reports false (no matching output port), render crisp no-port feedback.
+    feedbackResult = false;
+    await fireEvent.click(getByTestId('midi-out-test-led'));
+    await waitFor(() => {
+      const status = getByTestId('midi-out-feedback-status');
+      expect(status).toHaveAttribute('data-feedback-status', 'no_port');
+      expect(status).toHaveTextContent('No MIDI output port detected');
     });
   });
 });

@@ -429,6 +429,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   });
   /** Live crash-safe fMP4 recording state backed by `stageOutputStatusStore`. */
   const isRecording = $derived(stageOutputStatusStore.isRecording);
+  const isRecordingPaused = $derived(stageOutputStatusStore.isRecordingPaused);
   /** Read-only Twitch broadcast live indicator backed by `liveBroadcastStore`. */
   const isTwitchLive = $derived(liveBroadcastStore.isLive);
 
@@ -436,7 +437,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   let hudNowMs = $state(Date.now());
 
   $effect(() => {
-    if (!isTwitchLive && !isRecording) return;
+    if (!isTwitchLive && (!isRecording || isRecordingPaused)) return;
     untrack(() => {
       hudNowMs = Date.now();
     });
@@ -455,13 +456,21 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   });
 
   const recElapsedDisplay = $derived.by(() => {
-    const started = stageOutputStatusStore.recordingStartedAtMs;
-    if (!isRecording || started === null) return '00:00:00';
-    return formatElapsedHms(hudNowMs - started);
+    if (!isRecording) return '00:00:00';
+    if (isRecordingPaused) return 'PAUSED';
+    return formatElapsedHms(stageOutputStatusStore.recordingElapsedMs(hudNowMs));
   });
 
   async function handleRecordToggle(): Promise<void> {
     await stageOutputStatusStore.toggleRecording();
+  }
+
+  async function handleRecordPauseToggle(): Promise<void> {
+    if (stageOutputStatusStore.isRecordingPaused) {
+      await stageOutputStatusStore.resumeRecording();
+    } else {
+      await stageOutputStatusStore.pauseRecording();
+    }
   }
 
   /** Delivered frames per second (the stage output's while it is live,
@@ -871,6 +880,20 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           </span>
         {/if}
       </button>
+      {#if isRecording}
+        <button
+          type="button"
+          class="top-bar__rec-pause"
+          class:top-bar__rec-pause--paused={isRecordingPaused}
+          data-testid="top-bar-record-pause"
+          aria-pressed={isRecordingPaused ? 'true' : 'false'}
+          aria-label={isRecordingPaused ? 'Resume recording' : 'Pause recording'}
+          title={isRecordingPaused ? 'Resume recording' : 'Pause recording'}
+          onclick={() => void handleRecordPauseToggle()}
+        >
+          <Icon name={isRecordingPaused ? 'play' : 'pause'} size={11} />
+        </button>
+      {/if}
       {#if outputWindowOpen}
         <button
           type="button"
@@ -1550,6 +1573,41 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   .top-bar__rec[data-state='active'] .top-bar__rec-dot {
     background: var(--color-signal-red);
     box-shadow: 0 0 6px var(--color-signal-red);
+  }
+
+  .top-bar__rec-pause {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    background: var(--color-bg-2);
+    border: 1px solid var(--color-line-1);
+    border-radius: var(--radius-xs);
+    color: var(--color-text-1);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition:
+      border-color 120ms ease,
+      background-color 120ms ease,
+      color 120ms ease;
+  }
+
+  .top-bar__rec-pause:hover {
+    color: var(--color-text-0);
+    background: var(--color-bg-3);
+  }
+
+  .top-bar__rec-pause:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 2px;
+  }
+
+  .top-bar__rec-pause--paused {
+    border-color: var(--color-signal-amber);
+    color: var(--color-signal-amber);
+    background: color-mix(in srgb, var(--color-signal-amber) 14%, transparent);
   }
 
   .top-bar__twitch {

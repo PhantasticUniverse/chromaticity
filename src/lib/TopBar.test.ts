@@ -910,6 +910,58 @@ describe('TopBar shell component', () => {
       expect(queryByTestId('top-bar-rec-elapsed')).toBeNull();
     });
 
+    it('renders pause/resume button while recording, freezes elapsed timer as PAUSED, and resumes cleanly', async () => {
+      vi.setSystemTime(new Date('2026-12-05T15:00:00.000Z'));
+      routeStore.set('perform');
+      invokeMock.mockImplementation((cmd: string) => {
+        if (cmd === 'pause_recording') {
+          return Promise.resolve({ state: 'recording', is_recording: true, is_paused: true });
+        }
+        if (cmd === 'resume_recording') {
+          return Promise.resolve({ state: 'recording', is_recording: true, is_paused: false });
+        }
+        return Promise.reject(new Error(`unexpected cmd: ${cmd}`));
+      });
+
+      const { getByTestId, queryByTestId } = render(TopBar);
+      expect(queryByTestId('top-bar-record-pause')).toBeNull();
+
+      stageOutputStatusStore.setRecording(true);
+      await tick();
+
+      const pauseBtn = getByTestId('top-bar-record-pause');
+      expect(pauseBtn).toHaveAttribute('aria-label', 'Pause recording');
+
+      vi.advanceTimersByTime(4_000);
+      await tick();
+      expect(getByTestId('top-bar-rec-elapsed').textContent?.trim()).toBe('00:00:04');
+
+      await fireEvent.click(pauseBtn);
+      await Promise.resolve();
+      await tick();
+
+      expect(invokeMock).toHaveBeenCalledWith('pause_recording');
+      expect(pauseBtn).toHaveAttribute('aria-label', 'Resume recording');
+      expect(getByTestId('top-bar-rec-elapsed').textContent?.trim()).toBe('PAUSED');
+
+      // Advance 10s while paused — must stay PAUSED and not accumulate elapsed time.
+      vi.advanceTimersByTime(10_000);
+      await tick();
+      expect(getByTestId('top-bar-rec-elapsed').textContent?.trim()).toBe('PAUSED');
+
+      await fireEvent.click(pauseBtn);
+      await Promise.resolve();
+      await tick();
+
+      expect(invokeMock).toHaveBeenCalledWith('resume_recording');
+      expect(pauseBtn).toHaveAttribute('aria-label', 'Pause recording');
+      expect(getByTestId('top-bar-rec-elapsed').textContent?.trim()).toBe('00:00:04');
+
+      vi.advanceTimersByTime(2_000);
+      await tick();
+      expect(getByTestId('top-bar-rec-elapsed').textContent?.trim()).toBe('00:00:06');
+    });
+
     it('renders the DEV LOG pill only when devSessionLogStore is enabled and navigates to settings on click', async () => {
       routeStore.set('perform');
       const { queryByTestId } = render(TopBar);

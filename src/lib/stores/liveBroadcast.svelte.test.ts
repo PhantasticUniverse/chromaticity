@@ -189,4 +189,45 @@ describe('liveBroadcastStore state machine', () => {
     ]);
     expect(JSON.stringify(streamEntries)).not.toContain(secretKey);
   });
+
+  it('allows srt:// ingest URLs without a stream key and forwards simulcastTargets without logging URLs', async () => {
+    devSessionLogStore.enable();
+    const srtUrl = 'srt://ingest.example.com:9000?streamid=secret_srt_pass';
+    const ytTarget = 'rtmps://a.rtmp.youtube.com/live2/secret_yt_key_123';
+    const kickTarget = 'rtmps://fa723fc1b171.global-contribute.live-video.net/app/secret_kick_key';
+    mockStartTwitchStreamDetailed.mockResolvedValue({
+      ok: true,
+      data: {
+        ...LIVE_STATUS,
+        protocol: 'srt',
+        ingest_url: 'srt://ingest.example.com:9000',
+        simulcast_count: 2,
+      },
+    });
+
+    const next = await liveBroadcastStore.start({
+      ingestUrl: srtUrl,
+      streamKey: '',
+      simulcastTargets: [ytTarget, '   ', kickTarget],
+    });
+
+    expect(next.kind).toBe('live');
+    expect(mockStartTwitchStreamDetailed).toHaveBeenCalledWith(
+      expect.objectContaining({
+        ingestUrl: srtUrl,
+        streamKey: '',
+        simulcastTargets: [ytTarget, kickTarget],
+      }),
+    );
+
+    const streamEntries = devSessionLogStore.entries.filter((entry) => entry.category === 'stream');
+    expect(streamEntries[0]?.detail).toMatchObject({
+      protocol: 'srt',
+      simulcastCount: 2,
+    });
+    const serializedLogs = JSON.stringify(streamEntries);
+    expect(serializedLogs).not.toContain('secret_yt_key_123');
+    expect(serializedLogs).not.toContain('secret_kick_key');
+    expect(serializedLogs).not.toContain('secret_srt_pass');
+  });
 });

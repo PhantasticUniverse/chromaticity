@@ -95,6 +95,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import Icon from '../Icon.svelte';
   import { setControl } from '../ipc';
   import type { ControlId } from '../ipc/bindings';
+  import { listMidiOutputDevices, sendMidiFeedback } from '../ipc/midi';
   import { clockSyncStore } from '../stores/clockSync.svelte';
   import { loadedSceneStore } from '../stores/loadedScene.svelte';
   import { midiBindingsStore, type MidiControlBinding } from '../stores/midiBindings.svelte';
@@ -391,6 +392,119 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 
   function refreshDevices(): void {
     void midiStore.refresh();
+  }
+
+  // Item E — MIDI Out LED Feedback state, persistence, and probe machine.
+  const MIDI_OUT_PORT_STORAGE_KEY = 'chromaticity.midiOutPort.v1';
+  const MIDI_OUT_LED_ENABLED_STORAGE_KEY = 'chromaticity.midiOutLedEnabled.v1';
+  const TEST_LED_STATUS = 0x90;
+  const TEST_LED_NOTE = 36;
+  const TEST_LED_VELOCITY = 127;
+
+  type MidiFeedbackProbeStatus =
+    | { kind: 'idle' }
+    | { kind: 'sending' }
+    | { kind: 'sent'; port: string }
+    | { kind: 'no_port' }
+    | { kind: 'error'; message: string };
+
+  function readStoredMidiOutPort(): string {
+    try {
+      return window.localStorage.getItem(MIDI_OUT_PORT_STORAGE_KEY) ?? '';
+    } catch {
+      return '';
+    }
+  }
+
+  function writeStoredMidiOutPort(port: string): void {
+    try {
+      if (port.length > 0) {
+        window.localStorage.setItem(MIDI_OUT_PORT_STORAGE_KEY, port);
+      } else {
+        window.localStorage.removeItem(MIDI_OUT_PORT_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage quota or sandbox restrictions.
+    }
+  }
+
+  function readStoredMidiOutLedEnabled(): boolean {
+    try {
+      const raw = window.localStorage.getItem(MIDI_OUT_LED_ENABLED_STORAGE_KEY);
+      return raw === null ? true : raw === 'true';
+    } catch {
+      return true;
+    }
+  }
+
+  function writeStoredMidiOutLedEnabled(enabled: boolean): void {
+    try {
+      window.localStorage.setItem(MIDI_OUT_LED_ENABLED_STORAGE_KEY, enabled ? 'true' : 'false');
+    } catch {
+      // Ignore storage quota or sandbox restrictions.
+    }
+  }
+
+  let midiOutPorts = $state<readonly string[]>([]);
+  let midiOutLoading = $state<boolean>(false);
+  let selectedMidiOutPort = $state<string>(readStoredMidiOutPort());
+  let midiOutLedEnabled = $state<boolean>(readStoredMidiOutLedEnabled());
+  let feedbackProbe = $state<MidiFeedbackProbeStatus>({ kind: 'idle' });
+
+  async function refreshMidiOutputPorts(): Promise<void> {
+    midiOutLoading = true;
+    try {
+      const ports = await listMidiOutputDevices();
+      midiOutPorts = Array.isArray(ports) ? ports : [];
+    } catch (err) {
+      midiOutPorts = [];
+      feedbackProbe = {
+        kind: 'error',
+        message: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      midiOutLoading = false;
+    }
+  }
+
+  $effect(() => {
+    void untrack(() => refreshMidiOutputPorts());
+  });
+
+  function handleMidiOutPortChange(port: string): void {
+    selectedMidiOutPort = port;
+    writeStoredMidiOutPort(port);
+    feedbackProbe = { kind: 'idle' };
+  }
+
+  function toggleMidiOutLedEnabled(): void {
+    midiOutLedEnabled = !midiOutLedEnabled;
+    writeStoredMidiOutLedEnabled(midiOutLedEnabled);
+  }
+
+  async function testMidiLedFeedback(): Promise<void> {
+    if (feedbackProbe.kind === 'sending') return;
+    const targetPort = selectedMidiOutPort.trim().length > 0 ? selectedMidiOutPort : null;
+    feedbackProbe = { kind: 'sending' };
+    try {
+      const sent = await sendMidiFeedback(
+        targetPort,
+        TEST_LED_STATUS,
+        TEST_LED_NOTE,
+        TEST_LED_VELOCITY,
+      );
+      if (sent) {
+        const resolvedPort = targetPort ?? midiOutPorts[0] ?? 'default MIDI output';
+        feedbackProbe = { kind: 'sent', port: resolvedPort };
+      } else {
+        feedbackProbe = { kind: 'no_port' };
+      }
+    } catch (err) {
+      feedbackProbe = {
+        kind: 'error',
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   // M-14 Virtual Pad mirror — W23 PR3 adopts the `CuePad` widget primitive;
@@ -1356,6 +1470,93 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         <p class="midi__mtc-prose mono">
           Planned — quarter-frame MTC decoding is not yet wired to the render runtime.
         </p>
+      </div>
+    </article>
+
+    <!-- MIDI Out LED Feedback -->
+    <article class="midi__panel" aria-label="MIDI Out LED Feedback">
+      <header class="midi__panel-head">
+        <h2 class="midi__panel-title">MIDI Out LED Feedback</h2>
+        <span class="midi__toolbar-spacer" aria-hidden="true"></span>
+        <button
+          type="button"
+          class="midi__btn midi__btn--icon"
+          aria-label="Refresh MIDI output ports"
+          title="Re-enumerate MIDI output ports"
+          disabled={midiOutLoading}
+          onclick={() => void refreshMidiOutputPorts()}
+        >
+          <Icon name="link" size={11} />
+        </button>
+      </header>
+      <div class="midi__panel-body" data-cap={MIDI_CAPABILITY.output}>
+        <div class="midi__out-row">
+          <label class="midi__caps" for="midi-out-port-select">output port</label>
+          <select
+            id="midi-out-port-select"
+            class="midi__select midi__out-select mono"
+            data-testid="midi-out-port-select"
+            aria-label="MIDI output port for LED feedback"
+            value={selectedMidiOutPort}
+            onchange={(e) => handleMidiOutPortChange(e.currentTarget.value)}
+          >
+            <option value="">Auto (first available)</option>
+            {#each midiOutPorts as port (port)}
+              <option value={port}>{port}</option>
+            {/each}
+            {#if selectedMidiOutPort && !midiOutPorts.includes(selectedMidiOutPort)}
+              <option value={selectedMidiOutPort}>{selectedMidiOutPort} (saved)</option>
+            {/if}
+          </select>
+        </div>
+
+        <div class="midi__out-controls">
+          <div class="midi__out-toggle-wrap">
+            <button
+              type="button"
+              class="midi__device-toggle-btn"
+              class:midi__device-toggle-btn--on={midiOutLedEnabled}
+              data-testid="midi-out-led-toggle"
+              aria-pressed={midiOutLedEnabled ? 'true' : 'false'}
+              aria-label="Enable MIDI LED feedback"
+              onclick={toggleMidiOutLedEnabled}
+            >
+              <span class="midi__device-toggle-knob" aria-hidden="true"></span>
+            </button>
+            <span class="midi__out-toggle-label mono">LED feedback</span>
+          </div>
+          <button
+            type="button"
+            class="midi__btn midi__btn--primary"
+            data-testid="midi-out-test-led"
+            disabled={feedbackProbe.kind === 'sending'}
+            onclick={() => void testMidiLedFeedback()}
+          >
+            {feedbackProbe.kind === 'sending' ? 'Sending…' : 'Test LED'}
+          </button>
+        </div>
+
+        <div
+          class="midi__out-status mono"
+          class:midi__out-status--sent={feedbackProbe.kind === 'sent'}
+          class:midi__out-status--warn={feedbackProbe.kind === 'no_port'}
+          class:midi__out-status--error={feedbackProbe.kind === 'error'}
+          data-testid="midi-out-feedback-status"
+          data-feedback-status={feedbackProbe.kind}
+          aria-live="polite"
+        >
+          {#if feedbackProbe.kind === 'sending'}
+            Sending LED pulse…
+          {:else if feedbackProbe.kind === 'sent'}
+            Sent to {feedbackProbe.port}
+          {:else if feedbackProbe.kind === 'no_port'}
+            No MIDI output port detected
+          {:else if feedbackProbe.kind === 'error'}
+            LED feedback error: {feedbackProbe.message}
+          {:else}
+            Pulse: Note On #36 · vel 127
+          {/if}
+        </div>
       </div>
     </article>
 
@@ -2556,6 +2757,45 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }
   .midi__clock-status--locked .midi__clock-bpm {
     color: var(--color-text-0);
+  }
+
+  /* ---------------- MIDI Out LED Feedback ------------------------- */
+  .midi__out-row {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-xs);
+  }
+  .midi__out-select {
+    width: 100%;
+    min-width: 0;
+  }
+  .midi__out-controls {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-sm);
+  }
+  .midi__out-toggle-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-xs);
+  }
+  .midi__out-toggle-label {
+    font-size: var(--font-size-mono-sm);
+    color: var(--color-text-1);
+  }
+  .midi__out-status {
+    font-size: var(--font-size-caps-sm);
+    color: var(--color-text-3);
+  }
+  .midi__out-status--sent {
+    color: var(--color-success);
+  }
+  .midi__out-status--warn {
+    color: var(--color-warning);
+  }
+  .midi__out-status--error {
+    color: var(--color-danger);
   }
 
   /* ---------------- Shared utility -------------------------------- */

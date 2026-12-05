@@ -22,6 +22,10 @@ export interface BroadcastMixerStatusDto {
   readonly buses: readonly BroadcastBusStatusDto[];
   /** Delay on all program audio (ms) to line it up with the picture. */
   readonly audio_delay_ms: number;
+  /** Whether one-click DJ talk-over music ducking is currently active. */
+  readonly talkover_active?: boolean;
+  /** Configured talk-over ducking attenuation in dB (default -12 dB). */
+  readonly talkover_duck_db?: number;
 }
 
 export interface ClockSyncStatusDto {
@@ -57,6 +61,17 @@ export async function getBroadcastMixerStatus(): Promise<BroadcastMixerStatusDto
 export async function setBroadcastAudioDelay(delayMs: number): Promise<BroadcastMixerStatusDto> {
   return invoke<BroadcastMixerStatusDto>('set_broadcast_audio_delay', {
     delayMs: Math.max(0, Math.min(500, Math.round(delayMs))),
+  });
+}
+
+/** Toggle one-click DJ talk-over ducking on MasterAudio (default -12 dB). */
+export async function setBroadcastTalkover(
+  active: boolean,
+  duckDb?: number,
+): Promise<BroadcastMixerStatusDto> {
+  return invoke<BroadcastMixerStatusDto>('set_broadcast_talkover', {
+    active,
+    duckDb: duckDb ?? null,
   });
 }
 

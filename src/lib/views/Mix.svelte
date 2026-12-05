@@ -29,8 +29,10 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     getBroadcastMixerStatus,
     setBroadcastAudioDelay,
     setBroadcastBusConfig,
+    setBroadcastTalkover,
   } from '../ipc/subsystems';
   import { audioSnapshotStore } from '../stores/audioSnapshot.svelte';
+  import { devSessionLogStore } from '../stores/devSessionLog.svelte';
   import {
     DEFAULT_BROADCAST_FPS,
     DEFAULT_BROADCAST_HEIGHT,
@@ -212,6 +214,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   let twitchStreamKey = $state('');
   let twitchBitrateKbps = $state<number>(6000);
   let twitchAudioDevice = $state<string | null>(null);
+  let simulcastTargets = $state<string[]>(['', '', '']);
 
   const streamStatus = $derived(liveBroadcastStore.status);
   const streamPending = $derived(liveBroadcastStore.isPending);
@@ -316,9 +319,9 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   });
 
   const recElapsedDisplay = $derived.by(() => {
-    const started = stageOutputStatusStore.recordingStartedAtMs;
-    if (!localRecordingActive || started === null) return '00:00:00';
-    return formatElapsedHms(liveStatsNowMs - started);
+    if (!localRecordingActive) return '00:00:00';
+    if (stageOutputStatusStore.isRecordingPaused) return 'PAUSED';
+    return formatElapsedHms(stageOutputStatusStore.recordingElapsedMs(liveStatsNowMs));
   });
 
   const streamHasWarning = $derived(
@@ -733,6 +736,26 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   /** Delay on all program audio (ms), lining it up with the picture in
    *  recordings and streams; loaded from the backend mixer on mount. */
   let audioDelayMs = $state(0);
+  /** One-click DJ talk-over music ducking (-12 dB on MasterAudio). */
+  let talkoverActive = $state(false);
+
+  function handleTalkoverToggle(): void {
+    const nextActive = !talkoverActive;
+    talkoverActive = nextActive;
+    devSessionLogStore.record('audio', 'audio.talkover', {
+      active: nextActive,
+      duckDb: -12,
+    });
+    void setBroadcastTalkover(nextActive, -12)
+      .then((status) => {
+        if (typeof status.talkover_active === 'boolean') {
+          talkoverActive = status.talkover_active;
+        }
+      })
+      .catch(() => {
+        // Browser preview without Tauri backend.
+      });
+  }
 
   interface AudioBusDspState {
     readonly pan: number;
@@ -1239,6 +1262,11 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       return;
     }
 
+    const activeSimulcastTargets = simulcastTargets
+      .map((target) => target.trim())
+      .filter((target) => target.length > 0)
+      .slice(0, 3);
+
     const next = await liveBroadcastStore.start({
       ingestUrl: twitchIngestUrl.trim() || DEFAULT_BROADCAST_INGEST_URL,
       streamKey: twitchStreamKey.trim(),
@@ -1247,6 +1275,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       height: DEFAULT_BROADCAST_HEIGHT,
       fps: DEFAULT_BROADCAST_FPS,
       ...(twitchAudioDevice !== null ? { audioDevice: twitchAudioDevice } : {}),
+      ...(activeSimulcastTargets.length > 0 ? { simulcastTargets: activeSimulcastTargets } : {}),
     });
     if (!disposed && next.kind === 'live') {
       startStreamCaptureLoop();
@@ -1266,6 +1295,9 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     void getBroadcastMixerStatus()
       .then((status) => {
         audioDelayMs = status.audio_delay_ms;
+        if (typeof status.talkover_active === 'boolean') {
+          talkoverActive = status.talkover_active;
+        }
         const nextDsp: Record<string, AudioBusDspState> = { ...busDspState };
         for (const bus of status.buses) {
           if (
@@ -2350,6 +2382,12 @@ SPDX-FileCopyrightText: 2026 Chromaticity
                   <span class="mix__live-stat-value">{streamElapsedDisplay}</span>
                   <span class="mix__live-stat-sep" aria-hidden="true">·</span>
                   <span class="mix__live-stat-value">{liveBroadcastStore.framesSent}f</span>
+                  {#if (streamStatus.simulcast_count ?? 0) > 0}
+                    <span class="mix__live-stat-sep" aria-hidden="true">·</span>
+                    <span class="mix__live-stat-simulcast" data-testid="mix-live-stats-simulcast">
+                      +{streamStatus.simulcast_count} simulcast
+                    </span>
+                  {/if}
                 </span>
               {/if}
               {#if streamHasWarning}
@@ -2402,7 +2440,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
                   type="url"
                   class="mix__text-input"
                   bind:value={twitchIngestUrl}
-                  placeholder={DEFAULT_BROADCAST_INGEST_URL}
+                  placeholder="rtmps://live.twitch.tv/app or srt://host:9000"
+                  title="Supports rtmps://, rtmp://, or srt:// ingest URLs"
                   autocomplete="off"
                   spellcheck={false}
                   disabled={streamStatus.is_live || streamPending}
@@ -2479,6 +2518,39 @@ SPDX-FileCopyrightText: 2026 Chromaticity
                 </button>
               </div>
             </div>
+
+            <details class="mix__simulcast" data-testid="mix-simulcast-details">
+              <summary class="mix__simulcast-summary">Simulcast (up to 3 extra targets)</summary>
+              <div class="mix__simulcast-list">
+                {#each simulcastTargets as target, index (index)}
+                  <div class="mix__field mix__simulcast-field">
+                    <label class="mix__mini-label" for={`mix-simulcast-target-${index}`}>
+                      Target {index + 1}
+                    </label>
+                    <input
+                      id={`mix-simulcast-target-${index}`}
+                      type="password"
+                      class="mix__text-input"
+                      data-testid={`mix-simulcast-target-${index}`}
+                      value={target}
+                      placeholder="rtmps://... or srt://host:9000"
+                      autocomplete="off"
+                      spellcheck={false}
+                      disabled={streamStatus.is_live || streamPending}
+                      oninput={(e) => {
+                        const next = [...simulcastTargets];
+                        next[index] = (e.currentTarget as HTMLInputElement).value;
+                        simulcastTargets = next;
+                      }}
+                    />
+                  </div>
+                {/each}
+              </div>
+              <p class="mix__simulcast-hint">
+                Supports rtmps://, rtmp://, or srt:// destinations. Target URLs are never persisted
+                or logged.
+              </p>
+            </details>
 
             {#if streamError !== null}
               <p class="mix__yt-error" role="alert" data-testid="mix-twitch-error">
@@ -4336,6 +4408,17 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         />
         <span class="mix__audio-sub">ms</span>
       </label>
+      <button
+        type="button"
+        class="mix__btn mix__btn--compact mix__talkover-btn"
+        class:mix__talkover-btn--active={talkoverActive}
+        data-testid="mix-talkover-toggle"
+        aria-pressed={talkoverActive}
+        title="Duck Master music by 12 dB while speaking on the microphone"
+        onclick={handleTalkoverToggle}
+      >
+        TALKOVER −12 dB
+      </button>
     </div>
 
     <div class="mix__audio-channels">
@@ -4988,6 +5071,11 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     letter-spacing: 0.05em;
   }
 
+  .mix__live-stat-simulcast {
+    color: var(--color-signal-cyan);
+    font-weight: 700;
+  }
+
   .mix__twitch-drawer {
     padding: var(--space-md) var(--space-lg);
     border-bottom: 1px solid var(--color-line-1);
@@ -5018,6 +5106,35 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     font-family: var(--font-family-mono);
     font-size: var(--font-size-mono-sm);
     color: var(--color-text-1);
+  }
+
+  .mix__simulcast {
+    border: 1px solid var(--color-line-1);
+    border-radius: var(--radius-xs);
+    background: var(--color-bg-1);
+    padding: 6px var(--space-sm);
+  }
+
+  .mix__simulcast-summary {
+    cursor: pointer;
+    font-family: var(--font-family-mono);
+    font-size: var(--font-size-body-xs);
+    color: var(--color-text-1);
+    letter-spacing: 0.04em;
+    user-select: none;
+  }
+
+  .mix__simulcast-list {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: var(--space-sm);
+    margin-top: var(--space-xs);
+  }
+
+  .mix__simulcast-hint {
+    margin: 6px 0 0;
+    font-size: var(--font-size-body-xs);
+    color: var(--color-text-2);
   }
 
   @keyframes mix-live-pulse {
@@ -5878,6 +5995,20 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     border-radius: var(--radius-xs);
     font-family: var(--font-family-mono);
     font-size: 11px;
+  }
+
+  .mix__talkover-btn {
+    margin-top: 6px;
+    font-family: var(--font-family-mono);
+    font-size: 10px;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+  }
+
+  .mix__talkover-btn--active {
+    border-color: var(--color-signal-amber);
+    color: var(--color-signal-amber);
+    background: color-mix(in srgb, var(--color-signal-amber) 16%, transparent);
   }
 
   .mix__audio-channels {
