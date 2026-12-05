@@ -82,8 +82,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     DISPLAY_AUTO,
     displaySettingForMonitor,
     listOutputMonitors,
-    openOutputWindow,
-    toggleOutputFullscreen,
+    monitorIndexForDisplaySetting,
     type MonitorSummary,
   } from '../ipc/output';
   import { pickFolder } from '../ipc/picker';
@@ -103,6 +102,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import { sceneFeedbackStore } from '../stores/sceneFeedback.svelte';
   import { settingsStore } from '../stores/settings.svelte';
   import { setupWizardStore } from '../stores/setupWizard.svelte';
+  import { stageOutputStatusStore } from '../stores/stageOutputStatus.svelte';
   import ThemeSwitcher from '../ThemeSwitcher.svelte';
   import { ControlGroup, Fader, Meter, OutputRoutingTile, TabSegment } from '../widgets';
   import SceneStill from '../widgets/SceneStill.svelte';
@@ -1135,24 +1135,37 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           </select>
         </div>
         <div class="settings__field">
-          <span class="settings__label">Visualizer Window</span>
+          <span class="settings__label">Stage Output Window</span>
           <div class="settings__field-row">
+            {#if stageOutputStatusStore.isOutputOpen}
+              <button
+                type="button"
+                class="settings__btn settings__btn--ghost"
+                onclick={() => {
+                  void stageOutputStatusStore.closeOutput();
+                }}>Close Output Window</button
+              >
+            {:else}
+              <button
+                type="button"
+                class="settings__btn settings__btn--ghost"
+                onclick={() => {
+                  void stageOutputStatusStore.openOutput({
+                    fullscreen: false,
+                    monitorIndex: monitorIndexForDisplaySetting(graphicsSnapshot.display),
+                  });
+                }}>Open Output Window</button
+              >
+            {/if}
             <button
               type="button"
               class="settings__btn settings__btn--ghost"
               onclick={() => {
-                void openOutputWindow({ fullscreen: false }).catch(() => {});
-              }}>Show resizable window</button
-            >
-            <button
-              type="button"
-              class="settings__btn settings__btn--ghost"
-              onclick={() => {
-                void toggleOutputFullscreen().catch(() => {});
+                void stageOutputStatusStore.toggleFullscreen();
               }}>Toggle fullscreen</button
             >
             <span class="settings__hint settings__hint--inline">
-              opens or toggles the dedicated stage output window
+              opens, fullscreens, or closes the external stage output window (synced with TopBar)
             </span>
           </div>
         </div>

@@ -24,12 +24,13 @@ import type { MidiDevicePayload, OscHealthSnapshot } from './ipc/bindings';
 import { audioSnapshotStore } from './stores/audioSnapshot.svelte';
 import { bpmControlStore } from './stores/bpmControl.svelte';
 import { clockSyncStore } from './stores/clockSync.svelte';
-import { djAutopilotStore } from './stores/djAutopilot.svelte';
-import { loadedSceneStore } from './stores/loadedScene.svelte';
+import { DEFAULT_BROADCAST_STATUS, liveBroadcastStore } from './stores/liveBroadcast.svelte';
 import { midiStore } from './stores/midiStore.svelte';
 import { oscHealthStore } from './stores/oscHealth.svelte';
 import { performVariantStore } from './stores/performVariant.svelte';
 import { routeStore } from './stores/route.svelte';
+import { settingsStore } from './stores/settings.svelte';
+import { stageDockStore } from './stores/stageDock.svelte';
 import { stageOutputStatusStore } from './stores/stageOutputStatus.svelte';
 import { transportStore } from './stores/transport.svelte';
 import TopBar from './TopBar.svelte';
@@ -105,13 +106,14 @@ describe('TopBar shell component', () => {
     audioSnapshotStore.snapshot = null;
     bpmControlStore.reset();
     clockSyncStore.reset();
-    djAutopilotStore.reset();
+    liveBroadcastStore.reset();
+    stageDockStore.reset();
     stageOutputStatusStore.reset();
     // Wave 2.4 Lane PERF.D — reset the three pill-driving stores so
     // a snapshot leak from one test doesn't bleed into the next.
-    loadedSceneStore.reset();
     midiStore.reset();
     oscHealthStore.reset();
+    settingsStore.reset();
     routeStore.set('perform');
     performVariantStore.set('classic');
     vi.useRealTimers();
@@ -141,25 +143,22 @@ describe('TopBar shell component', () => {
     );
   });
 
-  it('renders four adapter pills with the OUT / AUDIO / MIDI / OSC kind labels', () => {
+  it('renders three I/O adapter pills with AUDIO / MIDI / OSC kind labels (retiring redundant OUT pill)', () => {
     const { container } = render(TopBar);
     const pills = container.querySelectorAll('.top-bar__pills .adapter-pill');
-    expect(pills.length).toBe(4);
+    expect(pills.length).toBe(3);
     const kinds = Array.from(pills).map((p) =>
       p.querySelector('.adapter-pill__kind')?.textContent?.trim(),
     );
-    expect(kinds).toEqual(['OUT', 'AUDIO', 'MIDI', 'OSC']);
+    expect(kinds).toEqual(['AUDIO', 'MIDI', 'OSC']);
   });
 
-  it('defaults all four adapter pills to off when no live data is present', () => {
-    // Wave 2.4 Lane PERF.D — without a loaded scene, MIDI devices, or
-    // an OSC health snapshot, every pill renders the off baseline.
+  it('defaults all three I/O adapter pills to off when no live data is present', () => {
     const { container } = render(TopBar);
     const pills = container.querySelectorAll('.top-bar__pills .adapter-pill');
     expect(pills[0]?.getAttribute('data-state')).toBe('off');
     expect(pills[1]?.getAttribute('data-state')).toBe('off');
     expect(pills[2]?.getAttribute('data-state')).toBe('off');
-    expect(pills[3]?.getAttribute('data-state')).toBe('off');
   });
 
   it('groups the adapter pills under an Adapter status aria-label', () => {
@@ -169,17 +168,12 @@ describe('TopBar shell component', () => {
     expect(group?.getAttribute('aria-label')).toBe('Adapter status');
   });
 
-  it('renders honest em-dash placeholders for FPS and GPU when telemetry is unavailable', () => {
-    const { container } = render(TopBar);
+  it('renders honest em-dash placeholder for FPS only (retiring duplicate GPU metric)', () => {
+    const { container, queryByTestId } = render(TopBar);
     const values = container.querySelectorAll('.top-bar__metric-value');
-    expect(values.length).toBe(2);
+    expect(values.length).toBe(1);
     expect(values[0]?.textContent?.trim()).toBe('—');
-    expect(values[1]?.textContent?.trim()).toBe('—');
-  });
-
-  it('exposes the GPU placeholder value via the dedicated test id', () => {
-    const { getByTestId } = render(TopBar);
-    expect(getByTestId('top-bar-gpu-value').textContent?.trim()).toBe('—');
+    expect(queryByTestId('top-bar-gpu-value')).toBeNull();
   });
 
   it('renders the REC indicator with the off data-state default', () => {
@@ -190,48 +184,87 @@ describe('TopBar shell component', () => {
     expect(rec?.textContent).toContain('REC');
   });
 
-  it('renders a GO LIVE button with a play-glyph icon', () => {
+  it('renders an OUTPUT button with a display/monitor icon and dynamic display tooltip', () => {
     const { container } = render(TopBar);
     const button = container.querySelector('button.top-bar__go-live');
     expect(button).not.toBeNull();
-    expect(button?.textContent).toContain('GO LIVE');
+    expect(button?.textContent).toContain('OUTPUT');
+    expect(button?.getAttribute('title')).toContain(
+      `Open external Stage Output window (Display: ${settingsStore.snapshot.graphics.display})`,
+    );
     const glyph = button?.querySelector('.top-bar__go-live-glyph svg');
     expect(glyph).not.toBeNull();
     expect(glyph?.getAttribute('width')).toBe('11');
+    // Monitor icon uses <rect> + stand <path> (not <polygon> play triangle).
+    expect(glyph?.querySelector('rect')).not.toBeNull();
+    expect(glyph?.querySelector('polygon')).toBeNull();
   });
 
-  it('shows a stage output fullscreen toggle only while the output is open', async () => {
+  it('opens OUTPUT on 1 click, shows fullscreen toggle, and requires 2 clicks to close (CLOSE OUTPUT?)', async () => {
     const { container } = render(TopBar);
-    const goLive = container.querySelector('button.top-bar__go-live') as HTMLButtonElement;
+    const outputBtn = container.querySelector('button.top-bar__go-live') as HTMLButtonElement;
     expect(container.querySelector('[data-testid="top-bar-output-fullscreen"]')).toBeNull();
-    // GO LIVE is a two-click confirm.
-    await fireEvent.click(goLive);
-    await fireEvent.click(goLive);
+    // 1-click immediate open.
+    await fireEvent.click(outputBtn);
     const full = await vi.waitFor(() => {
       const el = container.querySelector('[data-testid="top-bar-output-fullscreen"]');
       expect(el).not.toBeNull();
       return el as HTMLButtonElement;
     });
+    expect(outputBtn.textContent).toContain('OUTPUT · ON');
+    expect(outputBtn.getAttribute('data-live')).toBe('on');
+    expect(outputBtn.getAttribute('data-armed')).toBe('false');
     expect(full.getAttribute('aria-pressed')).toBe('false');
     await fireEvent.click(full);
     await vi.waitFor(() => expect(full.getAttribute('aria-pressed')).toBe('true'));
     expect(full.getAttribute('aria-label')).toBe('Exit stage output fullscreen');
+
+    // First click while open arms safety close (CLOSE OUTPUT?), second click closes.
+    await fireEvent.click(outputBtn);
+    expect(outputBtn.textContent).toContain('CLOSE OUTPUT?');
+    expect(outputBtn.getAttribute('data-armed')).toBe('true');
+    expect(outputBtn.getAttribute('data-live')).toBe('on');
+
+    await fireEvent.click(outputBtn);
+    await vi.waitFor(() => expect(outputBtn.getAttribute('data-live')).toBe('off'));
+    expect(outputBtn.textContent).toContain('OUTPUT');
   });
 
-  it('keeps LIVE OUT on in browser preview, where there is no window status to poll', async () => {
+  it('keeps OUTPUT · ON active in browser preview, where there is no window status to poll', async () => {
     vi.useFakeTimers();
     try {
       const { container } = render(TopBar);
-      const goLive = container.querySelector('button.top-bar__go-live') as HTMLButtonElement;
-      await fireEvent.click(goLive);
-      await fireEvent.click(goLive);
-      await vi.waitFor(() => expect(goLive.getAttribute('data-live')).toBe('on'));
+      const outputBtn = container.querySelector('button.top-bar__go-live') as HTMLButtonElement;
+      await fireEvent.click(outputBtn);
+      await vi.waitFor(() => expect(outputBtn.getAttribute('data-live')).toBe('on'));
       await vi.advanceTimersByTimeAsync(3500);
-      expect(goLive.getAttribute('data-live')).toBe('on');
+      expect(outputBtn.getAttribute('data-live')).toBe('on');
       expect(container.querySelector('[data-testid="top-bar-output-fullscreen"]')).not.toBeNull();
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('hides the MONITOR dock toggle on Perform and Mix, and renders it on secondary routes', async () => {
+    routeStore.set('perform');
+    const { queryByTestId } = render(TopBar);
+    expect(queryByTestId('toggle-stage-dock')).toBeNull();
+
+    routeStore.set('mix');
+    await tick();
+    expect(queryByTestId('toggle-stage-dock')).toBeNull();
+
+    routeStore.set('library');
+    await tick();
+    const monitorBtn = queryByTestId('toggle-stage-dock');
+    expect(monitorBtn).not.toBeNull();
+    expect(monitorBtn?.textContent?.trim()).toBe('MONITOR');
+    expect(monitorBtn?.getAttribute('title')).toBe('Show in-app monitor dock');
+
+    await fireEvent.click(monitorBtn!);
+    await tick();
+    expect(stageDockStore.open).toBe(true);
+    expect(monitorBtn?.getAttribute('title')).toBe('Hide in-app monitor dock');
   });
 
   it('shows delivered frames per second, the stage output while it is live', async () => {
@@ -252,8 +285,6 @@ describe('TopBar shell component', () => {
     const { container } = render(TopBar);
     const fps = () => container.querySelector('[data-testid="top-bar-fps-value"]')?.textContent;
     await vi.waitFor(() => expect(fps()).toBe('120'));
-    // No GPU-waited frame time (native output only): GPU load is unknown.
-    expect(container.querySelector('[data-testid="top-bar-gpu-value"]')?.textContent).toBe('—');
   });
 
   it('falls back to the preview rate when no stage output is live', async () => {
@@ -274,7 +305,6 @@ describe('TopBar shell component', () => {
     await vi.waitFor(() =>
       expect(container.querySelector('[data-testid="top-bar-fps-value"]')?.textContent).toBe('60'),
     );
-    expect(container.querySelector('[data-testid="top-bar-gpu-value"]')?.textContent).toBe('50%');
   });
 
   it('updates stageOutputStatusStore when a recording starts without the REC button', async () => {
@@ -462,46 +492,22 @@ describe('TopBar shell component', () => {
   // from a different store; tests exercise the healthy / off
   // branches plus the OSC pill's recovering / degraded mappings.
   describe('Adapter pill live bindings (Lane PERF.D)', () => {
-    it('keeps the OUT pill off when no live stage output window is open (even if a scene is loaded)', async () => {
-      loadedSceneStore.snapshot = {
-        id: 'scene-fixture',
-        path: '/fake/scene-fixture.chroma',
-        name: 'Test Scene',
-        credit: '',
-        description: '',
-        controls: [],
-        schema_version: 1,
-      };
-      const { container } = render(TopBar);
-      await Promise.resolve();
-      const pills = container.querySelectorAll('.top-bar__pills .adapter-pill');
-      expect(pills[0]?.getAttribute('data-state')).toBe('off');
-      expect(pills[0]?.getAttribute('title')).toContain('Stage output offline');
-    });
-
-    it('keeps the OUT pill off when no scene is loaded', () => {
-      const { container } = render(TopBar);
-      const pills = container.querySelectorAll('.top-bar__pills .adapter-pill');
-      expect(pills[0]?.getAttribute('data-state')).toBe('off');
-      expect(pills[0]?.getAttribute('title')).toContain('Stage output offline');
-    });
-
     it('flips the MIDI pill to ok when at least one device is enumerated', async () => {
       const devices: MidiDevicePayload[] = [{ id: 'input-0', name: 'Launchpad X', kind: 'Input' }];
       midiStore.devices = devices;
       const { container } = render(TopBar);
       await Promise.resolve();
       const pills = container.querySelectorAll('.top-bar__pills .adapter-pill');
-      expect(pills[2]?.getAttribute('data-state')).toBe('ok');
-      expect(pills[2]?.getAttribute('title')).toContain('1 device');
+      expect(pills[1]?.getAttribute('data-state')).toBe('ok');
+      expect(pills[1]?.getAttribute('title')).toContain('1 device');
     });
 
     it('keeps the MIDI pill off when no devices are enumerated', () => {
       midiStore.devices = [];
       const { container } = render(TopBar);
       const pills = container.querySelectorAll('.top-bar__pills .adapter-pill');
-      expect(pills[2]?.getAttribute('data-state')).toBe('off');
-      expect(pills[2]?.getAttribute('title')).toContain('No MIDI devices');
+      expect(pills[1]?.getAttribute('data-state')).toBe('off');
+      expect(pills[1]?.getAttribute('title')).toContain('No MIDI devices');
     });
 
     it('maps degraded audio snapshots to the red AUDIO pill state', async () => {
@@ -517,9 +523,9 @@ describe('TopBar shell component', () => {
       const { container } = render(TopBar);
       await Promise.resolve();
       const pills = container.querySelectorAll('.top-bar__pills .adapter-pill');
-      expect(pills[1]?.querySelector('.adapter-pill__kind')?.textContent?.trim()).toBe('AUDIO');
-      expect(pills[1]?.getAttribute('data-state')).toBe('disconnected');
-      expect(pills[1]?.getAttribute('title')).toContain('degraded');
+      expect(pills[0]?.querySelector('.adapter-pill__kind')?.textContent?.trim()).toBe('AUDIO');
+      expect(pills[0]?.getAttribute('data-state')).toBe('disconnected');
+      expect(pills[0]?.getAttribute('title')).toContain('degraded');
     });
 
     it('maps OSC Healthy snapshot to the ok pill state', async () => {
@@ -536,8 +542,8 @@ describe('TopBar shell component', () => {
       const { container } = render(TopBar);
       await Promise.resolve();
       const pills = container.querySelectorAll('.top-bar__pills .adapter-pill');
-      expect(pills[3]?.getAttribute('data-state')).toBe('ok');
-      expect(pills[3]?.getAttribute('title')).toContain('127.0.0.1:9000');
+      expect(pills[2]?.getAttribute('data-state')).toBe('ok');
+      expect(pills[2]?.getAttribute('title')).toContain('127.0.0.1:9000');
     });
 
     it('maps OSC Recovering snapshot to the warming pill state', async () => {
@@ -553,7 +559,7 @@ describe('TopBar shell component', () => {
       const { container } = render(TopBar);
       await Promise.resolve();
       const pills = container.querySelectorAll('.top-bar__pills .adapter-pill');
-      expect(pills[3]?.getAttribute('data-state')).toBe('warming');
+      expect(pills[2]?.getAttribute('data-state')).toBe('warming');
     });
 
     it('maps OSC Degraded snapshot to the disconnected pill state', async () => {
@@ -569,14 +575,14 @@ describe('TopBar shell component', () => {
       const { container } = render(TopBar);
       await Promise.resolve();
       const pills = container.querySelectorAll('.top-bar__pills .adapter-pill');
-      expect(pills[3]?.getAttribute('data-state')).toBe('disconnected');
+      expect(pills[2]?.getAttribute('data-state')).toBe('disconnected');
     });
 
     it('renders the OSC pill in the off state when no snapshot has arrived', () => {
       const { container } = render(TopBar);
       const pills = container.querySelectorAll('.top-bar__pills .adapter-pill');
-      expect(pills[3]?.getAttribute('data-state')).toBe('off');
-      expect(pills[3]?.getAttribute('title')).toContain('offline');
+      expect(pills[2]?.getAttribute('data-state')).toBe('off');
+      expect(pills[2]?.getAttribute('title')).toContain('offline');
     });
   });
 
@@ -742,30 +748,37 @@ describe('TopBar shell component', () => {
     });
   });
 
-  describe('1-click DJ Autopilot toggle', () => {
-    it('renders the DJ Autopilot button off by default and toggles djAutopilotStore', async () => {
+  describe('TopBar HUD cleanup & Twitch live status chip', () => {
+    it('omits the retired DJ pill from TopBar (moved to Perform transport)', () => {
       routeStore.set('perform');
-      const { getByTestId } = render(TopBar);
-      const djBtn = getByTestId('top-bar-dj-autopilot');
+      const { queryByTestId } = render(TopBar);
+      expect(queryByTestId('top-bar-dj-autopilot')).toBeNull();
+    });
 
-      expect(djBtn.tagName).toBe('BUTTON');
-      expect(djBtn.getAttribute('aria-pressed')).toBe('false');
-      expect(djBtn).not.toHaveClass('top-bar__dj--active');
-      expect(djAutopilotStore.isActive).toBe(false);
+    it('renders the read-only TWITCH status chip only when liveBroadcastStore.isLive is true', async () => {
+      routeStore.set('perform');
+      const { queryByTestId } = render(TopBar);
+      expect(queryByTestId('top-bar-twitch-live')).toBeNull();
 
-      await fireEvent.click(djBtn);
-      await Promise.resolve();
+      isTauriMock.mockReturnValue(true);
+      invokeMock.mockImplementation((cmd: string) => {
+        if (cmd === 'get_stream_status') {
+          return Promise.resolve({
+            ...DEFAULT_BROADCAST_STATUS,
+            state: 'live',
+            is_live: true,
+          });
+        }
+        return Promise.reject(new Error(`unexpected cmd: ${cmd}`));
+      });
 
-      expect(djAutopilotStore.isActive).toBe(true);
-      expect(djBtn.getAttribute('aria-pressed')).toBe('true');
-      expect(djBtn).toHaveClass('top-bar__dj--active');
+      await liveBroadcastStore.syncFromBackend();
+      await tick();
 
-      await fireEvent.click(djBtn);
-      await Promise.resolve();
-
-      expect(djAutopilotStore.isActive).toBe(false);
-      expect(djBtn.getAttribute('aria-pressed')).toBe('false');
-      expect(djBtn).not.toHaveClass('top-bar__dj--active');
+      const chip = queryByTestId('top-bar-twitch-live');
+      expect(chip).not.toBeNull();
+      expect(chip?.textContent).toContain('TWITCH');
+      expect(chip?.tagName).toBe('SPAN');
     });
   });
 

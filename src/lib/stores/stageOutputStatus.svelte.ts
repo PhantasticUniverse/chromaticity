@@ -3,8 +3,9 @@
 
 /**
  * Single explicit state-machine source of truth for:
- * - `StageOutputMachine`: live stage output window + GO LIVE arm-to-open /
- *   arm-to-close confirmation timer (`closed | opening | open | closing`).
+ * - `StageOutputMachine`: live stage output window with 1-click immediate open
+ *   and 2-click 3 s safety arm-to-close confirmation timer
+ *   (`closed | opening | open | closing`).
  * - `RecorderMachine`: crash-safe fMP4 recorder lifecycle with monotonic
  *   `reqSeq` (`idle | starting | recording | stopping`) so stale 1 s polls
  *   never overwrite fresh operator toggles.
@@ -37,7 +38,7 @@ export type NativeOutputState = 'unknown' | 'live' | 'closed';
 export type ReplaySaveState = 'idle' | 'saving' | 'saved' | 'preview';
 
 export type StageOutputMachine =
-  | { readonly kind: 'closed'; readonly armedToOpenUntilMs: number | null }
+  | { readonly kind: 'closed' }
   | { readonly kind: 'opening' }
   | {
       readonly kind: 'open';
@@ -65,7 +66,6 @@ export interface StageOutputSnapshot {
 class StageOutputStatusStore {
   private stageOutputState = $state<StageOutputMachine>({
     kind: 'closed',
-    armedToOpenUntilMs: null,
   });
   private recorderState = $state<RecorderMachine>({ kind: 'idle' });
   private nativeOutputState = $state<NativeOutputState>('unknown');
@@ -112,9 +112,6 @@ class StageOutputStatusStore {
   }
 
   get isGoLiveArmed(): boolean {
-    if (this.stageOutputState.kind === 'closed') {
-      return this.stageOutputState.armedToOpenUntilMs !== null;
-    }
     if (this.stageOutputState.kind === 'open') {
       return this.stageOutputState.armedToCloseUntilMs !== null;
     }
@@ -201,49 +198,41 @@ class StageOutputStatusStore {
   }
 
   /**
-   * Two-step armed GO LIVE button handler:
-   * - First click arms (`closed` -> armed to open; `open` -> armed to close)
-   *   for `GO_LIVE_ARM_WINDOW_MS`.
-   * - Second click while armed transitions through `opening` / `closing` so
-   *   rapid double-clicks cannot trigger overlapping IPC calls.
+   * Immediately open the external stage output window (1-click, no arming friction).
+   * Transitions `closed -> opening -> open` with monotonic `reqSeq` protection.
    */
-  async handleGoLiveClick(options?: { monitorIndex?: number | undefined }): Promise<void> {
-    const current = this.stageOutputState;
-    if (current.kind === 'opening' || current.kind === 'closing') {
-      return;
-    }
-
-    if (current.kind === 'closed') {
-      if (current.armedToOpenUntilMs === null) {
-        this.#armGoLive();
-        return;
-      }
-      this.disarmGoLive();
-      const reqSeq = ++this.#outputReqSeq;
-      untrack(() => {
-        this.stageOutputState = { kind: 'opening' };
+  async openOutput(options?: {
+    fullscreen?: boolean;
+    monitorIndex?: number | undefined;
+  }): Promise<void> {
+    if (this.stageOutputState.kind !== 'closed') return;
+    this.#clearArmTimer();
+    const reqSeq = ++this.#outputReqSeq;
+    untrack(() => {
+      this.stageOutputState = { kind: 'opening' };
+    });
+    try {
+      const status = await openOutputWindow({
+        fullscreen: options?.fullscreen ?? false,
+        monitorIndex: options?.monitorIndex,
       });
-      try {
-        const status = await openOutputWindow({
-          fullscreen: false,
-          monitorIndex: options?.monitorIndex,
-        });
-        if (reqSeq !== this.#outputReqSeq) return;
-        this.#applyOutputStatus(status, false);
-      } catch {
-        if (reqSeq !== this.#outputReqSeq) return;
-        untrack(() => {
-          this.stageOutputState = { kind: 'closed', armedToOpenUntilMs: null };
-        });
-      }
-      return;
+      if (reqSeq !== this.#outputReqSeq) return;
+      this.#applyOutputStatus(status, false);
+    } catch {
+      if (reqSeq !== this.#outputReqSeq) return;
+      untrack(() => {
+        this.stageOutputState = { kind: 'closed' };
+      });
     }
+  }
 
-    // current.kind === 'open'
-    if (current.armedToCloseUntilMs === null) {
-      this.#armGoLive();
-      return;
-    }
+  /**
+   * Close the external stage output window immediately.
+   * Transitions `open -> closing -> closed` with monotonic `reqSeq` protection.
+   */
+  async closeOutput(): Promise<void> {
+    const current = this.stageOutputState;
+    if (current.kind !== 'open') return;
     this.disarmGoLive();
     const prevFullscreen = current.fullscreen;
     const prevNative = current.native;
@@ -268,8 +257,42 @@ class StageOutputStatusStore {
     }
   }
 
+  /**
+   * TopBar external Stage Output button handler:
+   * - When `closed`: opens output window immediately on 1 click.
+   * - When `open` and not armed: arms `armedToCloseUntilMs` for `GO_LIVE_ARM_WINDOW_MS` (3 s)
+   *   to prevent accidental mid-show blackouts.
+   * - When `open` and armed: closes the output window.
+   */
+  async handleOutputClick(options?: { monitorIndex?: number | undefined }): Promise<void> {
+    const current = this.stageOutputState;
+    if (current.kind === 'opening' || current.kind === 'closing') {
+      return;
+    }
+
+    if (current.kind === 'closed') {
+      await this.openOutput({
+        fullscreen: false,
+        monitorIndex: options?.monitorIndex,
+      });
+      return;
+    }
+
+    // current.kind === 'open'
+    if (current.armedToCloseUntilMs === null) {
+      this.#armGoLive();
+      return;
+    }
+    await this.closeOutput();
+  }
+
+  /** Thin alias for `handleOutputClick()` preserved for callers and tests. */
+  async handleGoLiveClick(options?: { monitorIndex?: number | undefined }): Promise<void> {
+    await this.handleOutputClick(options);
+  }
+
   /** Toggle fullscreen on an open stage output window. */
-  async toggleOutputFullscreen(): Promise<void> {
+  async toggleFullscreen(): Promise<void> {
     if (this.stageOutputState.kind !== 'open') return;
     const reqSeq = ++this.#outputReqSeq;
     try {
@@ -281,16 +304,16 @@ class StageOutputStatusStore {
     }
   }
 
-  /** Clear any active GO LIVE arm timer and disarm the button. */
+  /** Thin alias for `toggleFullscreen()`. */
+  async toggleOutputFullscreen(): Promise<void> {
+    await this.toggleFullscreen();
+  }
+
+  /** Clear any active close-safety arm timer and disarm the button. */
   disarmGoLive(): void {
     this.#clearArmTimer();
     untrack(() => {
       if (
-        this.stageOutputState.kind === 'closed' &&
-        this.stageOutputState.armedToOpenUntilMs !== null
-      ) {
-        this.stageOutputState = { kind: 'closed', armedToOpenUntilMs: null };
-      } else if (
         this.stageOutputState.kind === 'open' &&
         this.stageOutputState.armedToCloseUntilMs !== null
       ) {
@@ -376,7 +399,7 @@ class StageOutputStatusStore {
     }
     this.#pollConsumers = 0;
     untrack(() => {
-      this.stageOutputState = { kind: 'closed', armedToOpenUntilMs: null };
+      this.stageOutputState = { kind: 'closed' };
       this.recorderState = { kind: 'idle' };
       this.nativeOutputState = 'unknown';
       this.replayState = 'idle';
@@ -388,9 +411,7 @@ class StageOutputStatusStore {
     this.#clearArmTimer();
     const untilMs = Date.now() + GO_LIVE_ARM_WINDOW_MS;
     untrack(() => {
-      if (this.stageOutputState.kind === 'closed') {
-        this.stageOutputState = { kind: 'closed', armedToOpenUntilMs: untilMs };
-      } else if (this.stageOutputState.kind === 'open') {
+      if (this.stageOutputState.kind === 'open') {
         this.stageOutputState = {
           kind: 'open',
           fullscreen: this.stageOutputState.fullscreen,
@@ -430,16 +451,9 @@ class StageOutputStatusStore {
           armedToCloseUntilMs,
         };
       } else {
-        const armedToOpenUntilMs =
-          preserveArm && this.stageOutputState.kind === 'closed'
-            ? this.stageOutputState.armedToOpenUntilMs
-            : null;
-        if (armedToOpenUntilMs === null) {
-          this.#clearArmTimer();
-        }
+        this.#clearArmTimer();
         this.stageOutputState = {
           kind: 'closed',
-          armedToOpenUntilMs,
         };
       }
       this.nativeOutputState = isNative ? 'live' : 'closed';

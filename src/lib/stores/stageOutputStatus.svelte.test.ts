@@ -30,7 +30,7 @@ describe('stageOutputStatusStore', () => {
 
   it('starts in deterministic initial state and registers in diagnostics', () => {
     expect(stageOutputStatusStore.snapshot).toEqual({
-      stageOutput: { kind: 'closed', armedToOpenUntilMs: null },
+      stageOutput: { kind: 'closed' },
       recorder: { kind: 'idle' },
       nativeOutput: 'unknown',
       recording: false,
@@ -67,7 +67,7 @@ describe('stageOutputStatusStore', () => {
     expect(stageOutputStatusStore.replay).toBe('saved');
   });
 
-  it('enforces two-step GO LIVE arming, auto-disarm timer, and prevents double-open races', async () => {
+  it('opens immediately on 1 click, prevents double-open races, and enforces 2-click 3s safety close', async () => {
     vi.useFakeTimers();
     isTauriMock.mockReturnValue(true);
 
@@ -101,21 +101,11 @@ describe('stageOutputStatusStore', () => {
       return Promise.reject(new Error(`unexpected ${cmd}`));
     });
 
-    // First click arms to open and auto-disarms after GO_LIVE_ARM_WINDOW_MS.
-    await stageOutputStatusStore.handleGoLiveClick();
-    expect(stageOutputStatusStore.stageOutput.kind).toBe('closed');
-    expect(stageOutputStatusStore.isGoLiveArmed).toBe(true);
-
-    await vi.advanceTimersByTimeAsync(GO_LIVE_ARM_WINDOW_MS + 10);
-    expect(stageOutputStatusStore.isGoLiveArmed).toBe(false);
-
-    // Arm again, then confirm: transitions to `opening`; rapid second click is ignored.
-    await stageOutputStatusStore.handleGoLiveClick();
-    expect(stageOutputStatusStore.isGoLiveArmed).toBe(true);
-
-    const openCall = stageOutputStatusStore.handleGoLiveClick();
+    // 1-click immediate open: transitions directly to `opening`; rapid second click is ignored.
+    const openCall = stageOutputStatusStore.handleOutputClick();
     expect(stageOutputStatusStore.stageOutput).toEqual({ kind: 'opening' });
     expect(stageOutputStatusStore.isOutputBusy).toBe(true);
+    expect(stageOutputStatusStore.isGoLiveArmed).toBe(false);
 
     // Concurrent click while opening must NOT trigger a second IPC call.
     await stageOutputStatusStore.handleGoLiveClick();
@@ -133,13 +123,21 @@ describe('stageOutputStatusStore', () => {
     });
     expect(stageOutputStatusStore.isNativeOutputLive).toBe(true);
 
-    // Two-step close: arm then confirm.
+    // First click while open arms safety close and auto-disarms after GO_LIVE_ARM_WINDOW_MS.
+    await stageOutputStatusStore.handleOutputClick();
+    expect(stageOutputStatusStore.stageOutput.kind).toBe('open');
+    expect(stageOutputStatusStore.isGoLiveArmed).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(GO_LIVE_ARM_WINDOW_MS + 10);
+    expect(stageOutputStatusStore.isGoLiveArmed).toBe(false);
+    expect(stageOutputStatusStore.stageOutput.kind).toBe('open');
+
+    // Two-step close: arm then confirm within 3s.
     await stageOutputStatusStore.handleGoLiveClick();
     expect(stageOutputStatusStore.isGoLiveArmed).toBe(true);
     await stageOutputStatusStore.handleGoLiveClick();
     expect(stageOutputStatusStore.stageOutput).toEqual({
       kind: 'closed',
-      armedToOpenUntilMs: null,
     });
     expect(stageOutputStatusStore.isNativeOutputLive).toBe(false);
   });

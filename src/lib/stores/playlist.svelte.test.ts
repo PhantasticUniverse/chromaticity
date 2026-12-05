@@ -423,6 +423,56 @@ describe('playlistStore', () => {
     expect(localStorage.getItem(PLAYLIST_CUES_STORAGE_KEY)).toContain('Cyber Torus Knot');
     playlistStore.reset();
   });
+
+  it('advanceActiveCue advances activeCueIndex, wraps on loop, updates cursor, and loads scene with fadeMs', async () => {
+    const { BUNDLED_LIBRARY_CATALOG } = await import('../data/bundled-library-catalog');
+    const { loadedSceneStore } = await import('./loadedScene.svelte');
+    const { playlistStore } = await import('./playlist.svelte');
+    playlistStore.reset();
+
+    const loadSpy = vi.spyOn(loadedSceneStore, 'load').mockResolvedValue(null);
+    const commands: Array<[string, unknown]> = [];
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      commands.push([cmd, args]);
+      if (cmd === 'list_bundled_scene_packages') return [...BUNDLED_LIBRARY_CATALOG];
+      if (cmd === 'advance_playlist') return undefined;
+      if (cmd === 'playlist_position') return 1;
+      return undefined;
+    });
+
+    expect(playlistStore.activeCueIndex).toBe(1);
+    await playlistStore.advanceActiveCue(1200);
+
+    expect(playlistStore.activeCueIndex).toBe(2);
+    expect(
+      commands.some(
+        ([cmd, args]) => cmd === 'advance_playlist' && JSON.stringify(args) === '{"step":1}',
+      ),
+    ).toBe(true);
+    expect(loadSpy).toHaveBeenCalledWith(expect.any(String), { fadeMs: 1200 });
+
+    // Wrapping to cue 1 when loop=true at the last cue.
+    const cues = playlistStore.cuesFor(playlistStore.activePlaylistId);
+    const lastIndex = cues[cues.length - 1]!.index;
+    playlistStore.activeCueIndex = lastIndex;
+    playlistStore.setLoop(true);
+    loadSpy.mockClear();
+
+    await playlistStore.advanceActiveCue(800);
+    expect(playlistStore.activeCueIndex).toBe(1);
+    expect(loadSpy).toHaveBeenCalledWith(expect.any(String), { fadeMs: 800 });
+
+    // Does not wrap when loop=false at the last cue.
+    playlistStore.activeCueIndex = lastIndex;
+    playlistStore.setLoop(false);
+    loadSpy.mockClear();
+
+    await playlistStore.advanceActiveCue(800);
+    expect(playlistStore.activeCueIndex).toBe(lastIndex);
+    expect(loadSpy).not.toHaveBeenCalled();
+
+    playlistStore.reset();
+  });
 });
 
 describe('computeBeatQuantizeWaitMs', () => {

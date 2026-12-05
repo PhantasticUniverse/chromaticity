@@ -365,7 +365,11 @@ class PlaylistStore {
   }
 
   /** Load the scene associated with `cue` into the runtime engine and recall its preset slot if numeric. */
-  async loadCueScene(cue: CueFixture): Promise<void> {
+  async loadCueScene(cue: CueFixture, fadeMsOverride?: number): Promise<void> {
+    const resolvedFadeMs =
+      fadeMsOverride !== undefined && Number.isFinite(fadeMsOverride)
+        ? Math.min(MAX_CUE_FADE_MS, Math.max(0, Math.round(fadeMsOverride)))
+        : cueFadeMs(cue);
     try {
       const cards = await fetchBundledSceneCards();
       const normalized = cue.scene.trim().toLowerCase();
@@ -373,13 +377,13 @@ class PlaylistStore {
         (c) => c.id.toLowerCase() === normalized || c.title.toLowerCase() === normalized,
       );
       if (directMatch) {
-        await loadedSceneStore.load(directMatch.path, { fadeMs: cueFadeMs(cue) });
+        await loadedSceneStore.load(directMatch.path, { fadeMs: resolvedFadeMs });
       } else {
         const targetId = resolveSetlistRowToSceneId({ name: cue.scene, kind: '' });
         if (targetId !== null) {
           const card = cards.find((c) => c.id === targetId);
           if (card) {
-            await loadedSceneStore.load(card.path, { fadeMs: cueFadeMs(cue) });
+            await loadedSceneStore.load(card.path, { fadeMs: resolvedFadeMs });
           }
         }
       }
@@ -395,6 +399,31 @@ class PlaylistStore {
         // Outside Tauri or preset unavailable: continue playback safely.
       }
     }
+  }
+
+  /**
+   * Advance `activeCueIndex` within `activePlaylistId` (wrapping to cue 1 when `loop` is true),
+   * advance the engine cursor via `advance(1)`, and load + crossfade the target cue scene.
+   */
+  async advanceActiveCue(fadeMs?: number): Promise<void> {
+    const cues = this.cuesFor(this.activePlaylistId);
+    if (cues.length === 0) return;
+
+    const pos = cues.findIndex((c) => c.index === this.activeCueIndex);
+    const nextPos = pos >= 0 ? pos + 1 : 0;
+    let targetCue: CueFixture | undefined;
+    if (nextPos < cues.length) {
+      targetCue = cues[nextPos];
+    } else if (this.loop) {
+      targetCue = cues[0];
+    } else {
+      return;
+    }
+    if (!targetCue) return;
+
+    this.activeCueIndex = targetCue.index;
+    await this.advance(1);
+    await this.loadCueScene(targetCue, fadeMs);
   }
 
   setAutoAdvance(enabled: boolean): void {

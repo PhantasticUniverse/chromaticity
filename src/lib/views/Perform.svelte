@@ -94,6 +94,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import type { ControlSchemaPayload, SceneCard } from '../ipc/bindings';
   import { dispatchAndRead, dispatchXy } from '../stores/control';
   import { controlLockStore } from '../stores/controlLock.svelte';
+  import { djAutopilotStore, type DjAutopilotPhraseBars } from '../stores/djAutopilot.svelte';
   import { fetchBundledSceneCards } from '../stores/library';
   import { liveFxStore } from '../stores/liveFx.svelte';
   import { liveMediaStore } from '../stores/liveMedia.svelte';
@@ -103,6 +104,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import { presetStore } from '../stores/preset.svelte';
   import { routeStore } from '../stores/route.svelte';
   import { sceneMediaStore, type SceneMediaSource } from '../stores/sceneMedia.svelte';
+  import { stageOutputStatusStore } from '../stores/stageOutputStatus.svelte';
   import { youtubeLayerStore } from '../stores/youtubeLayer.svelte';
   import {
     Bang,
@@ -389,6 +391,28 @@ SPDX-FileCopyrightText: 2026 Chromaticity
    */
   function playlistShuffle(): void {
     void playlistStore.advance(1);
+  }
+
+  const AUTO_PHRASE_INTERVALS: readonly DjAutopilotPhraseBars[] = [8, 16, 32];
+  const autoAdvanceActive = $derived(djAutopilotStore.isActive);
+  const autoPhraseBars = $derived(djAutopilotStore.phraseIntervalBars);
+  const autoCrossfadeSec = $derived((djAutopilotStore.crossfadeMs / 1000).toFixed(1));
+  const isStageOutputOpen = $derived(stageOutputStatusStore.isOutputOpen);
+
+  function cycleAutoPhraseInterval(): void {
+    const idx = AUTO_PHRASE_INTERVALS.indexOf(djAutopilotStore.phraseIntervalBars);
+    const next = AUTO_PHRASE_INTERVALS[(idx + 1) % AUTO_PHRASE_INTERVALS.length] ?? 16;
+    djAutopilotStore.setPhraseInterval(next);
+  }
+
+  function handleManualSceneSelect(scene: SceneCard): void {
+    djAutopilotStore.disable();
+    void loadScene(scene);
+  }
+
+  function selectEditMode(): void {
+    perfMode = 'edit';
+    djAutopilotStore.disable();
   }
 
   // Wave 2.1 Lane A.1: Scene Controls header name binds to the
@@ -1710,9 +1734,14 @@ SPDX-FileCopyrightText: 2026 Chromaticity
            lands with the ADR-011 rendering backend (Wave 2.2+). -->
       <div class="preview__hud-row preview__hud-row--top">
         <div class="preview__hud-left">
-          <span class="preview__live-tag" aria-label="Stage monitor">
+          <span
+            class="preview__live-tag"
+            class:preview__live-tag--on-output={isStageOutputOpen}
+            data-testid="perform-preview-status"
+            aria-label={isStageOutputOpen ? 'On external output' : 'Preview monitor'}
+          >
             <span class="preview__live-dot" aria-hidden="true"></span>
-            {loadedSceneStore.snapshot ? 'LIVE' : 'PREVIEW'}
+            {isStageOutputOpen ? 'ON OUTPUT' : 'PREVIEW'}
           </span>
           <span class="preview__scene-label">{sceneTitleName}</span>
           {#if blackoutActive}
@@ -1722,7 +1751,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           {/if}
         </div>
         <div class="preview__hud-right">
-          <span class="preview__out-label">STAGE MONITOR</span>
+          <span class="preview__out-label">MONITOR</span>
         </div>
       </div>
       {#if unlicensed}
@@ -1828,7 +1857,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         class="btn btn--full btn--outline"
         class:btn--primary={perfMode === 'edit'}
         aria-pressed={perfMode === 'edit' ? 'true' : 'false'}
-        onclick={() => (perfMode = 'edit')}
+        onclick={selectEditMode}
       >
         Edit
       </button>
@@ -1864,7 +1893,31 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       <button type="button" class="btn btn--ghost" title="Shuffle" onclick={playlistShuffle}>
         <Icon name="shuffle" size={12} />
       </button>
-      <span class="mono scene-panel__auto">auto</span>
+      <button
+        type="button"
+        class="btn btn--ghost mono scene-panel__auto"
+        class:scene-panel__auto--active={autoAdvanceActive}
+        data-testid="scene-panel-auto"
+        aria-pressed={autoAdvanceActive ? 'true' : 'false'}
+        title={autoAdvanceActive
+          ? `Auto-advance active (every ${autoPhraseBars} bars, ${autoCrossfadeSec}s crossfade) — click to pause`
+          : `Auto-advance scenes every ${autoPhraseBars} bars on the beat`}
+        onclick={() => djAutopilotStore.toggle()}
+      >
+        {autoAdvanceActive ? `AUTO · ${autoPhraseBars}B` : 'AUTO'}
+      </button>
+      {#if autoAdvanceActive}
+        <button
+          type="button"
+          class="btn btn--ghost mono scene-panel__auto-interval"
+          data-testid="scene-panel-auto-interval"
+          aria-label={`Cycle auto-advance phrase interval (currently ${autoPhraseBars} bars)`}
+          title="Cycle phrase interval (8B / 16B / 32B)"
+          onclick={cycleAutoPhraseInterval}
+        >
+          {autoPhraseBars}B
+        </button>
+      {/if}
     </div>
 
     <!-- Wave 2.1 Lane A.4 — cue position caption reflecting the
@@ -1934,7 +1987,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
               })}
               seed={sceneSeedFromMetadata({ id: scene.id, title: scene.title })}
               active={scene.id === loadedSceneId}
-              onClick={() => void loadScene(scene)}
+              onClick={() => handleManualSceneSelect(scene)}
             />
           </li>
         {/each}
@@ -2935,8 +2988,14 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     width: 6px;
     height: 6px;
     border-radius: 50%;
-    background: var(--color-signal-red, #ff3d5e);
-    box-shadow: 0 0 6px var(--color-signal-red, #ff3d5e);
+    background: var(--color-text-3);
+  }
+  .preview__live-tag--on-output {
+    border: 1px solid color-mix(in srgb, var(--color-signal-cyan) 60%, transparent);
+  }
+  .preview__live-tag--on-output .preview__live-dot {
+    background: var(--color-signal-cyan);
+    box-shadow: 0 0 6px var(--color-signal-cyan);
     animation: previewLivePulse 1.4s ease-in-out infinite;
   }
   @keyframes previewLivePulse {
@@ -3107,10 +3166,29 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     border-bottom: 1px solid var(--color-line-2);
   }
   .scene-panel__auto {
-    color: var(--color-text-3);
+    color: var(--color-text-2);
     font-size: var(--font-size-caps-sm);
     text-transform: uppercase;
     letter-spacing: var(--letter-spacing-caps-sm);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .scene-panel__auto--active {
+    background: var(--color-primary);
+    border-color: var(--color-primary);
+    color: var(--color-on-primary, #0c0e16);
+  }
+  .scene-panel__auto--active:hover {
+    background: var(--color-primary);
+    color: var(--color-on-primary, #0c0e16);
+    filter: brightness(1.08);
+  }
+  .scene-panel__auto-interval {
+    font-size: var(--font-size-caps-sm);
+    letter-spacing: var(--letter-spacing-caps-sm);
+    padding: 3px 6px;
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .scene-panel__list {

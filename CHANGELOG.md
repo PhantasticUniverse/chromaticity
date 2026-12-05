@@ -150,6 +150,20 @@ development. Highlights since initial scaffolding:
   `Import.svelte` `ImportJobState` and sequenced license inspection,
   `SceneCanvas.svelte` generation-guarded GPU fetches, and `syphonStore`
   `SyphonOutputState`.
+- TopBar & Output Information Architecture pass: locked zero-collision taxonomy
+  across **Monitor** (in-app dock, hidden on Perform/Mix), **Output** (1-click
+  open `OUTPUT` -> `OUTPUT · ON` -> 2-click safety `CLOSE OUTPUT?`, synced with
+  `Settings -> Stage Output Window`), **REC** (local fMP4), and **Stream**
+  (read-only `● TWITCH` pill when broadcasting); removed TopBar `DJ`, `OUT`,
+  and duplicate `GPU` pills (−40% Perform chrome); promoted `AUTO` (`8B/16B/32B`)
+  into Perform's scene transport wired to real `playlistStore.advanceActiveCue`
+  crossfading and auto-pausing on manual scene clicks or Edit mode; updated
+  Perform's canvas HUD to `PREVIEW` vs `ON OUTPUT`.
+- Recording quality & webcam hot-plug closures: optional `RecordingQualityOptions`
+  (CRF, video/audio bitrate, scale, FPS) on `start_recording`, explicit
+  `WebcamLayerState::Reconnecting` exponential backoff (1s–8s, 5 attempts),
+  real 31-scene bundled catalog in Perform's scene rail + `META CONTROLS`
+  vertical scroll fix, and Playlist `+ New`, `+ Add Cue`, and `↑`/`↓` reorder.
 - Round 7 P0 & P1 audit closures:
   - In-memory `PresetStoreV2` clear & scene-switch isolation + `list_saved_presets`
     IPC (**110** registered IPC commands) + Perform occupied-slot dots & Alt-click

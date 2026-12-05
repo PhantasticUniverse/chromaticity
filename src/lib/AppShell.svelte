@@ -243,7 +243,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       mixVisited = true;
     }
   });
-  // Real DJ Autopilot phrase timer — advances the playlist every N bars at the effective BPM.
+  // Real DJ Autopilot phrase timer — advances and crossfades the active cue every N bars at the effective BPM.
   $effect(() => {
     if (!djAutopilotStore.isActive) return;
     const liveBpm =
@@ -256,7 +256,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     const bpm = Math.max(40, resolved);
     const intervalMs = Math.round(djAutopilotStore.phraseIntervalBars * 4 * (60_000 / bpm));
     const id = window.setInterval(() => {
-      void playlistStore.next();
+      void playlistStore.advanceActiveCue(djAutopilotStore.crossfadeMs);
     }, intervalMs);
     return () => window.clearInterval(id);
   });
@@ -688,7 +688,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         <aside class="stage-dock" aria-label="Live stage monitor">
           <header class="stage-dock__header">
             <span class="stage-dock__title">
-              STAGE · {loadedSceneStore.snapshot?.name ?? 'Glitch'}
+              MONITOR · {loadedSceneStore.snapshot?.name ?? 'Glitch'}
             </span>
             <button
               type="button"

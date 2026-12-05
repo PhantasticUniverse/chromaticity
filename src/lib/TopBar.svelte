@@ -70,8 +70,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import { audioSnapshotStore } from './stores/audioSnapshot.svelte';
   import { bpmControlStore } from './stores/bpmControl.svelte';
   import { clockSyncStore } from './stores/clockSync.svelte';
-  import { djAutopilotStore } from './stores/djAutopilot.svelte';
-  import { loadedSceneStore } from './stores/loadedScene.svelte';
+  import { liveBroadcastStore } from './stores/liveBroadcast.svelte';
   import { midiStore } from './stores/midiStore.svelte';
   import { oscHealthStore } from './stores/oscHealth.svelte';
   import { performVariantStore, type PerformVariant } from './stores/performVariant.svelte';
@@ -383,9 +382,6 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     await stageOutputStatusStore.toggleOutputFullscreen();
   }
 
-  /** OUT pill state — `ok` only when live stage output window is actually open. */
-  const outState: AdapterPillState = $derived(outputWindowOpen ? 'ok' : 'off');
-
   /** MIDI pill state — `ok` when at least one enumerated MIDI device is present. */
   const midiState: AdapterPillState = $derived(midiStore.devices.length > 0 ? 'ok' : 'off');
 
@@ -401,13 +397,6 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   /** OSC pill state — derived from the polling store snapshot. */
   const oscState: AdapterPillState = $derived(
     mapOscHealthToPillState(oscHealthStore.snapshot?.state ?? null),
-  );
-
-  /** OUT pill tooltip detail — reflects live stage output state. */
-  const outDetail = $derived(
-    outputWindowOpen
-      ? `Stage output live · ${loadedSceneStore.snapshot?.name ?? 'Active Scene'}`
-      : 'Stage output offline — click to configure Graphics',
   );
 
   /** MIDI pill tooltip detail — device count summary. */
@@ -437,20 +426,16 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   });
   /** Live crash-safe fMP4 recording state backed by `stageOutputStatusStore`. */
   const isRecording = $derived(stageOutputStatusStore.isRecording);
-
-  /** Reactive 1-click DJ Autopilot active state. */
-  const djAutopilotActive = $derived(djAutopilotStore.isActive);
+  /** Read-only Twitch broadcast live indicator backed by `liveBroadcastStore`. */
+  const isTwitchLive = $derived(liveBroadcastStore.isLive);
 
   async function handleRecordToggle(): Promise<void> {
     await stageOutputStatusStore.toggleRecording();
   }
 
   /** Delivered frames per second (the stage output's while it is live,
-   *  otherwise the preview's) and GPU frame-budget use, polled from
-   *  `gpu_render_status`. FPS used to be `1000 / render ms`, a theoretical
-   *  ceiling that read 240 (its cap) with native output on. */
+   *  otherwise the preview's), polled from `gpu_render_status`. */
   let liveFps = $state<number | null>(null);
-  let liveGpuPct = $state<number | null>(null);
 
   $effect(() => {
     let active = true;
@@ -460,8 +445,6 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         return;
       }
       liveFps = status.output_fps > 0 ? status.output_fps : status.preview_fps;
-      const ms = status.last_frame_ms;
-      liveGpuPct = ms > 0 ? Math.min(100, Math.max(1, Math.round((ms / 16.6667) * 100))) : null;
     };
     void pollGpu();
     const timer = window.setInterval(() => void pollGpu(), 1000);
@@ -472,12 +455,12 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   });
 
   const fpsDisplay = $derived(liveFps !== null ? liveFps.toFixed(0) : '—');
-  const gpuDisplay = $derived(liveGpuPct !== null ? `${liveGpuPct}%` : '—');
   const isWelcomeRoute = $derived(routeStore.current === 'welcome');
   const canToggleStageDock = $derived(stageDockStore.isEligibleRoute(routeStore.current));
+  const outputDisplayTarget = $derived(settingsStore.snapshot.graphics.display);
 
-  async function handleGoLiveClick(): Promise<void> {
-    await stageOutputStatusStore.handleGoLiveClick({
+  async function handleOutputClick(): Promise<void> {
+    await stageOutputStatusStore.handleOutputClick({
       monitorIndex: monitorIndexForDisplaySetting(settingsStore.snapshot.graphics.display),
     });
   }
@@ -748,12 +731,6 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     {#if !isWelcomeRoute}
       <div class="top-bar__pills" role="group" aria-label="Adapter status">
         <AdapterPill
-          kind="OUT"
-          state={outState}
-          detail={outDetail}
-          onclick={() => routeStore.set('settings')}
-        />
-        <AdapterPill
           kind="AUDIO"
           state={audioState}
           detail={audioDetail}
@@ -782,37 +759,35 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           <span class="top-bar__metric-unit">fps</span>
           <span class="top-bar__metric-value" data-testid="top-bar-fps-value">{fpsDisplay}</span>
         </span>
-        <span
-          class="top-bar__metric"
-          title={liveGpuPct !== null
-            ? 'Live GPU 60 Hz frame-time budget utilization'
-            : 'GPU utilization (no live telemetry)'}
-        >
-          <span class="top-bar__metric-unit">gpu</span>
-          <span class="top-bar__metric-value" data-testid="top-bar-gpu-value">{gpuDisplay}</span>
-        </span>
       </div>
       <span class="top-bar__hud-sep" aria-hidden="true"></span>
     {/if}
-    {#if !isWelcomeRoute}
+    {#if canToggleStageDock}
       <button
         type="button"
         class="top-bar__stage-btn"
-        class:top-bar__stage-btn--active={canToggleStageDock && stageDockStore.open}
+        class:top-bar__stage-btn--active={stageDockStore.open}
         data-testid="toggle-stage-dock"
-        disabled={!canToggleStageDock}
-        aria-pressed={canToggleStageDock && stageDockStore.open ? 'true' : 'false'}
-        title={!canToggleStageDock
-          ? 'Stage monitor is already visible on this view'
-          : stageDockStore.open
-            ? 'Hide docked Live Stage monitor'
-            : 'Show docked Live Stage monitor'}
-        onclick={() => canToggleStageDock && stageDockStore.toggle()}
+        aria-pressed={stageDockStore.open ? 'true' : 'false'}
+        title={stageDockStore.open ? 'Hide in-app monitor dock' : 'Show in-app monitor dock'}
+        onclick={() => stageDockStore.toggle()}
       >
-        STAGE
+        MONITOR
       </button>
     {/if}
     {#if !isWelcomeRoute}
+      {#if isTwitchLive}
+        <span
+          class="top-bar__twitch"
+          data-testid="top-bar-twitch-live"
+          role="status"
+          aria-label="Twitch broadcast live"
+          title="Twitch broadcast live"
+        >
+          <span class="top-bar__twitch-dot" aria-hidden="true"></span>
+          <span>TWITCH</span>
+        </span>
+      {/if}
       <button
         type="button"
         class="top-bar__rec"
@@ -826,21 +801,6 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       >
         <span class="top-bar__rec-dot" aria-hidden="true"></span>
         <span>REC</span>
-      </button>
-      <button
-        type="button"
-        class="top-bar__dj"
-        class:top-bar__dj--active={djAutopilotActive}
-        data-testid="top-bar-dj-autopilot"
-        aria-pressed={djAutopilotActive ? 'true' : 'false'}
-        aria-label={djAutopilotActive ? 'DJ Autopilot active' : 'DJ Autopilot'}
-        title={djAutopilotActive
-          ? `DJ Autopilot active — auto-advances every ${djAutopilotStore.phraseIntervalBars} bars`
-          : `Enable DJ Autopilot (auto-advance every ${djAutopilotStore.phraseIntervalBars} bars)`}
-        onclick={() => djAutopilotStore.toggle()}
-      >
-        <span class="top-bar__dj-dot" aria-hidden="true"></span>
-        <span>DJ</span>
       </button>
       {#if outputWindowOpen}
         <button
@@ -862,23 +822,16 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         class="top-bar__go-live"
         aria-pressed={outputWindowOpen ? 'true' : 'false'}
         data-live={outputWindowOpen ? 'on' : 'off'}
+        data-armed={goLiveArmed ? 'true' : 'false'}
         title={outputWindowOpen
           ? goLiveArmed
-            ? 'Click again to confirm closing live stage output'
-            : 'Click twice to safely close live stage output'
-          : goLiveArmed
-            ? 'Click again to confirm opening live stage output'
-            : 'Open stage output window on secondary display'}
-        onclick={() => void handleGoLiveClick()}
+            ? 'Click again to confirm closing external Stage Output window'
+            : 'Click twice to safely close external Stage Output window'
+          : `Open external Stage Output window (Display: ${outputDisplayTarget})`}
+        onclick={() => void handleOutputClick()}
       >
-        <span class="top-bar__go-live-glyph"><Icon name="play" size={11} /></span>
-        {outputWindowOpen
-          ? goLiveArmed
-            ? 'STOP LIVE?'
-            : 'LIVE OUT'
-          : goLiveArmed
-            ? 'CONFIRM LIVE?'
-            : 'GO LIVE'}
+        <span class="top-bar__go-live-glyph"><Icon name="perform" size={11} /></span>
+        {outputWindowOpen ? (goLiveArmed ? 'CLOSE OUTPUT?' : 'OUTPUT · ON') : 'OUTPUT'}
       </button>
     {/if}
   </div>
@@ -1530,62 +1483,31 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     box-shadow: 0 0 6px var(--color-signal-red);
   }
 
-  .top-bar__dj {
-    appearance: none;
+  .top-bar__twitch {
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    padding: 4px 7px;
-    background: var(--color-bg-2);
-    border: 1px solid var(--color-line-2);
+    padding: 3px var(--space-xs);
+    background: color-mix(in srgb, var(--color-signal-red) 14%, var(--color-bg-2));
+    border: 1px solid var(--color-signal-red);
     border-radius: var(--radius-xs);
     font-family: var(--font-family-mono);
     font-size: var(--font-size-body-xs);
     font-weight: 700;
-    color: var(--color-text-1);
+    color: var(--color-text-0);
     text-transform: uppercase;
     letter-spacing: 0.06em;
     white-space: nowrap;
     flex-shrink: 0;
-    cursor: pointer;
-    transition:
-      border-color 120ms ease,
-      background-color 120ms ease,
-      color 120ms ease;
   }
 
-  .top-bar__dj:hover {
-    color: var(--color-text-0);
-    background: var(--color-bg-3);
-    border-color: var(--color-line-3);
-  }
-
-  .top-bar__dj:focus-visible {
-    outline: 2px solid var(--color-primary);
-    outline-offset: 2px;
-  }
-
-  .top-bar__dj-dot {
-    width: 5px;
-    height: 5px;
+  .top-bar__twitch-dot {
+    width: 6px;
+    height: 6px;
     border-radius: 50%;
-    background: var(--color-text-3);
-  }
-
-  .top-bar__dj--active {
-    background: var(--color-primary);
-    border-color: var(--color-primary);
-    color: var(--color-on-primary, #0c0e16);
-  }
-
-  .top-bar__dj--active:hover {
-    background: var(--color-primary);
-    color: var(--color-on-primary, #0c0e16);
-    filter: brightness(1.08);
-  }
-
-  .top-bar__dj--active .top-bar__dj-dot {
-    background: currentColor;
+    background: var(--color-signal-red);
+    box-shadow: 0 0 6px var(--color-signal-red);
+    flex-shrink: 0;
   }
 
   .top-bar__metric {
@@ -1645,8 +1567,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 
   .top-bar__stage-full:hover,
   .top-bar__stage-full[aria-pressed='true'] {
-    border-color: var(--color-signal-red);
-    color: var(--color-signal-red);
+    border-color: var(--color-signal-cyan);
+    color: var(--color-signal-cyan);
   }
 
   .top-bar__stage-full:focus-visible {
@@ -1661,10 +1583,12 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }
 
   .top-bar__go-live {
+    display: inline-flex;
+    align-items: center;
     padding: 4px var(--space-md);
-    background: color-mix(in srgb, var(--color-signal-red) 14%, var(--color-bg-2));
-    color: var(--color-signal-red);
-    border: 1px solid color-mix(in srgb, var(--color-signal-red) 50%, transparent);
+    background: var(--color-bg-2);
+    color: var(--color-text-0);
+    border: 1px solid var(--color-line-3, var(--color-line-2));
     border-radius: var(--radius-xs);
     font-family: var(--font-family-mono);
     font-size: var(--font-size-body-sm);
@@ -1674,16 +1598,26 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     white-space: nowrap;
     flex-shrink: 0;
     cursor: pointer;
+    transition:
+      border-color 120ms ease,
+      background-color 120ms ease,
+      color 120ms ease;
   }
 
   .top-bar__go-live[data-live='on'] {
-    background: var(--color-signal-red);
-    color: var(--color-on-primary, #fff);
-    border-color: var(--color-signal-red);
+    background: color-mix(in srgb, var(--color-signal-cyan) 18%, var(--color-bg-2));
+    color: var(--color-text-0);
+    border-color: var(--color-signal-cyan);
+  }
+
+  .top-bar__go-live[data-live='on'][data-armed='true'] {
+    background: var(--color-signal-amber);
+    color: var(--color-bg-0);
+    border-color: var(--color-signal-amber);
   }
 
   .top-bar__go-live:hover {
-    filter: brightness(1.1);
+    filter: brightness(1.08);
   }
 
   .top-bar__go-live:focus-visible {
@@ -1749,9 +1683,6 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     .top-bar__transport-timecode,
     .top-bar__metric {
       display: none;
-    }
-    .top-bar__dj {
-      padding: 3px 6px;
     }
   }
 </style>

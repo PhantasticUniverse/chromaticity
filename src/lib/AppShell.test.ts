@@ -23,9 +23,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import AppShell from './AppShell.svelte';
 import { overlayStack } from './state';
 import { capabilitiesStore, type CapabilitiesSnapshot } from './stores/capabilities.svelte';
+import { djAutopilotStore } from './stores/djAutopilot.svelte';
 import { midiBindingsStore } from './stores/midiBindings.svelte';
+import { playlistStore } from './stores/playlist.svelte';
 import { routeStore } from './stores/route.svelte';
 import { setupWizardStore } from './stores/setupWizard.svelte';
+import { stageDockStore } from './stores/stageDock.svelte';
 
 function stubMatchMedia(): void {
   vi.stubGlobal('matchMedia', (query: string) => ({
@@ -48,11 +51,15 @@ describe('AppShell orchestration', () => {
   });
 
   afterEach(() => {
+    djAutopilotStore.reset();
+    stageDockStore.reset();
+    playlistStore.reset();
     setupWizardStore.close();
     overlayStack.reset();
     routeStore.set('perform');
     capabilitiesStore.setSnapshot(SEED_CAPABILITIES);
     cleanup();
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -208,5 +215,26 @@ describe('AppShell orchestration', () => {
     await vi.waitFor(() => {
       expect(startSpy).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it('labels the docked preview drawer header MONITOR · <Scene> on secondary routes', async () => {
+    routeStore.set('library');
+    stageDockStore.setOpen(true);
+    const { container } = render(AppShell);
+
+    const title = container.querySelector('.stage-dock__title');
+    expect(title?.textContent?.trim()).toBe('MONITOR · Glitch');
+  });
+
+  it('drives playlistStore.advanceActiveCue with djAutopilotStore.crossfadeMs on phrase ticks', async () => {
+    vi.useFakeTimers();
+    const advanceSpy = vi.spyOn(playlistStore, 'advanceActiveCue').mockResolvedValue(undefined);
+    djAutopilotStore.enable({ phraseIntervalBars: 8, crossfadeMs: 1500 });
+
+    render(AppShell);
+    // 8 bars * 4 beats * (60_000 / 120 BPM) = 16_000 ms
+    await vi.advanceTimersByTimeAsync(16_050);
+
+    expect(advanceSpy).toHaveBeenCalledWith(1500);
   });
 });

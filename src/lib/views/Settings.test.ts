@@ -42,6 +42,7 @@ const { invokeMock, dialogOpenMock } = vi.hoisted(() => ({
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: invokeMock,
+  isTauri: () => false,
 }));
 
 // Wave 2.7 SET.B — `pickFolder` first tries
@@ -75,6 +76,7 @@ import { audioDevicesStore } from '../stores/audioDevices.svelte';
 import { audioSnapshotStore } from '../stores/audioSnapshot.svelte';
 import { DEFAULT_SETTINGS, settingsStore } from '../stores/settings.svelte';
 import { setupWizardStore } from '../stores/setupWizard.svelte';
+import { stageOutputStatusStore } from '../stores/stageOutputStatus.svelte';
 
 function getSection(container: HTMLElement, heading: string): HTMLElement {
   const headings = Array.from(
@@ -91,6 +93,7 @@ describe('Settings view', () => {
   afterEach(() => {
     invokeMock.mockReset();
     dialogOpenMock.mockReset();
+    stageOutputStatusStore.reset();
     // ThemeSwitcher writes `document.documentElement.dataset.theme` via
     // a `$effect`; cleanup() unmounts but leaves the attribute behind.
     // Reset so subsequent tests start from the bundle default ("pulse"
@@ -328,7 +331,7 @@ describe('Settings view', () => {
     expect(liveOn).not.toBe(baselineOn);
   });
 
-  it('Graphics / Output renders all expected rows including the W41 expansion', () => {
+  it('Graphics / Output renders all expected rows including the W41 expansion', async () => {
     const { container } = render(Settings);
     const graphics = getSection(container, 'Graphics / Output');
     // W21 PR1 baseline rows.
@@ -347,11 +350,35 @@ describe('Settings view', () => {
     // Resolution preset enumerates all bundle fixture entries.
     const preset = within(graphics).getByLabelText('Render Resolution') as HTMLSelectElement;
     expect(preset.querySelectorAll('option').length).toBe(RESOLUTION_PRESETS.length);
-    // Visualizer Window action buttons are live-wired to output window IPC.
-    const showResizable = within(graphics).getByRole('button', { name: 'Show resizable window' });
+    // Stage Output Window action buttons are live-wired through stageOutputStatusStore.
+    expect(within(graphics).getByText('Stage Output Window')).toBeInTheDocument();
+    const openOutput = within(graphics).getByRole('button', { name: 'Open Output Window' });
     const toggleFullscreen = within(graphics).getByRole('button', { name: 'Toggle fullscreen' });
-    expect(showResizable).not.toBeDisabled();
+    expect(openOutput).not.toBeDisabled();
     expect(toggleFullscreen).not.toBeDisabled();
+
+    // Clicking Open Output Window -> updates stageOutputStatusStore and swaps to Close Output Window.
+    await fireEvent.click(openOutput);
+    await vi.waitFor(() => {
+      expect(stageOutputStatusStore.isOutputOpen).toBe(true);
+      expect(
+        within(graphics).getByRole('button', { name: 'Close Output Window' }),
+      ).toBeInTheDocument();
+    });
+
+    await fireEvent.click(toggleFullscreen);
+    await vi.waitFor(() => {
+      expect(stageOutputStatusStore.isOutputFullscreen).toBe(true);
+    });
+
+    const closeOutput = within(graphics).getByRole('button', { name: 'Close Output Window' });
+    await fireEvent.click(closeOutput);
+    await vi.waitFor(() => {
+      expect(stageOutputStatusStore.isOutputOpen).toBe(false);
+      expect(
+        within(graphics).getByRole('button', { name: 'Open Output Window' }),
+      ).toBeInTheDocument();
+    });
   });
 
   it('Graphics / Output Custom Resolution toggle enables the W/H number inputs', async () => {

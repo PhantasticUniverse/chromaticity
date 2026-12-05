@@ -56,11 +56,13 @@ const { invokeMock } = vi.hoisted(() => ({
 }));
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: invokeMock,
+  isTauri: () => false,
 }));
 
 import Perform from './Perform.svelte';
 import { BUNDLED_LIBRARY_CATALOG } from '../data/bundled-library-catalog';
 import { MEDIA_DEFAULT_ACTIVE_INDEX, MEDIA_TABS } from '../data/perform-fixtures';
+import { djAutopilotStore } from '../stores/djAutopilot.svelte';
 import { clearCache as clearLibraryCache } from '../stores/library';
 import { loadedSceneStore } from '../stores/loadedScene.svelte';
 import { performVariantStore } from '../stores/performVariant.svelte';
@@ -68,6 +70,7 @@ import { playlistStore } from '../stores/playlist.svelte';
 import { presetStore } from '../stores/preset.svelte';
 import { routeStore } from '../stores/route.svelte';
 import { sceneMediaStore } from '../stores/sceneMedia.svelte';
+import { stageOutputStatusStore } from '../stores/stageOutputStatus.svelte';
 import { youtubeLayerStore } from '../stores/youtubeLayer.svelte';
 
 function stubMatchMedia(reduce: boolean): void {
@@ -128,6 +131,8 @@ beforeEach(() => {
   // setlist-row click test re-fetches via the mocked invoke instead
   // of replaying a prior test's `null` cached value.
   clearLibraryCache();
+  djAutopilotStore.reset();
+  stageOutputStatusStore.reset();
   routeStore.set('perform');
   youtubeLayerStore.reset();
 });
@@ -136,6 +141,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   cleanup();
+  djAutopilotStore.reset();
+  stageOutputStatusStore.reset();
   sceneMediaStore.reset();
   // Restore the default variant, route, and YouTube layer for the next block.
   performVariantStore.set('classic');
@@ -589,17 +596,15 @@ describe('Perform view', () => {
     // the LIVE indicator.
     const sceneLabel = container.querySelector('.preview__scene-label');
     expect(sceneLabel?.textContent?.trim()).toBe('Glitch');
-    expect(container.querySelector('.preview__live-tag')).not.toBeNull();
-    expect(container.querySelector('.preview__out-label')?.textContent?.trim()).toBe(
-      'STAGE MONITOR',
-    );
+    expect(container.querySelector('.preview__live-tag')?.textContent?.trim()).toBe('PREVIEW');
+    expect(container.querySelector('.preview__out-label')?.textContent?.trim()).toBe('MONITOR');
     // Nav row inside the Scenes panel exposes Previous / Next.
     const scenesPanel = getByLabelText('Scenes');
     expect(within(scenesPanel).getByRole('button', { name: /Previous/ })).toBeInTheDocument();
     expect(within(scenesPanel).getByRole('button', { name: /Next/ })).toBeInTheDocument();
-    // Shuffle button + auto label.
+    // Shuffle button + interactive AUTO button.
     expect(within(scenesPanel).getByTitle('Shuffle')).toBeInTheDocument();
-    expect(within(scenesPanel).getByText('auto')).toBeInTheDocument();
+    expect(within(scenesPanel).getByRole('button', { name: 'AUTO' })).toBeInTheDocument();
   });
 
   // Wave 2.1 Lane A.4 — preset + playlist IPC wiring assertions.
@@ -955,5 +960,79 @@ describe('Perform view', () => {
     expect(container.querySelector('.preview')).toHaveAttribute('data-blackout', 'false');
     expect(container.querySelector('.preview__blackout-veil')).toBeNull();
     expect(invokeMock).toHaveBeenCalledWith('set_control', { id: 1071, value: 0 });
+  });
+
+  it('toggles AUTO transport button, cycles phrase intervals (8B / 16B / 32B), and pauses on manual scene click or Edit mode', async () => {
+    const { getByTestId, queryByTestId, getByLabelText } = render(Perform);
+    await flushMicrotasks();
+
+    const autoBtn = getByTestId('scene-panel-auto');
+    expect(autoBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(autoBtn.textContent?.trim()).toBe('AUTO');
+    expect(autoBtn.getAttribute('title')).toBe('Auto-advance scenes every 16 bars on the beat');
+    expect(queryByTestId('scene-panel-auto-interval')).toBeNull();
+
+    // Activate AUTO -> shows AUTO · 16B and phrase interval cycle button.
+    await fireEvent.click(autoBtn);
+    await tick();
+    expect(djAutopilotStore.isActive).toBe(true);
+    expect(autoBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(autoBtn.textContent?.trim()).toBe('AUTO · 16B');
+    expect(autoBtn.getAttribute('title')).toBe(
+      'Auto-advance active (every 16 bars, 1.2s crossfade) — click to pause',
+    );
+
+    // Cycle phrase interval: 16B -> 32B -> 8B -> 16B.
+    const intervalBtn = getByTestId('scene-panel-auto-interval');
+    expect(intervalBtn.textContent?.trim()).toBe('16B');
+    await fireEvent.click(intervalBtn);
+    await tick();
+    expect(djAutopilotStore.phraseIntervalBars).toBe(32);
+    expect(autoBtn.textContent?.trim()).toBe('AUTO · 32B');
+    await fireEvent.click(intervalBtn);
+    await tick();
+    expect(djAutopilotStore.phraseIntervalBars).toBe(8);
+    expect(autoBtn.textContent?.trim()).toBe('AUTO · 8B');
+
+    // Manual scene row click automatically pauses AUTO.
+    const scenesPanel = getByLabelText('Scenes');
+    const firstSceneRow = scenesPanel.querySelector(
+      '.scene-panel__list button',
+    ) as HTMLButtonElement;
+    expect(firstSceneRow).not.toBeNull();
+    await fireEvent.click(firstSceneRow);
+    await tick();
+    expect(djAutopilotStore.isActive).toBe(false);
+    expect(autoBtn).toHaveAttribute('aria-pressed', 'false');
+
+    // Re-enable AUTO, then switch to Edit mode -> automatically pauses AUTO.
+    await fireEvent.click(autoBtn);
+    await tick();
+    expect(djAutopilotStore.isActive).toBe(true);
+    const modeRow = scenesPanel.querySelector('.scene-panel__mode') as HTMLElement;
+    const editBtn = within(modeRow).getByRole('button', { name: 'Edit' });
+    await fireEvent.click(editBtn);
+    await tick();
+    expect(djAutopilotStore.isActive).toBe(false);
+    expect(autoBtn).toHaveAttribute('aria-pressed', 'false');
+  });
+
+  it('shows PREVIEW when Stage Output is closed and ON OUTPUT when stageOutputStatusStore is open', async () => {
+    const { getByTestId } = render(Perform);
+    await flushMicrotasks();
+
+    const statusBadge = getByTestId('perform-preview-status');
+    expect(statusBadge.textContent?.trim()).toBe('PREVIEW');
+    expect(statusBadge).not.toHaveClass('preview__live-tag--on-output');
+
+    await stageOutputStatusStore.openOutput();
+    await tick();
+    expect(stageOutputStatusStore.isOutputOpen).toBe(true);
+    expect(statusBadge.textContent?.trim()).toBe('ON OUTPUT');
+    expect(statusBadge).toHaveClass('preview__live-tag--on-output');
+
+    await stageOutputStatusStore.closeOutput();
+    await tick();
+    expect(statusBadge.textContent?.trim()).toBe('PREVIEW');
   });
 });
