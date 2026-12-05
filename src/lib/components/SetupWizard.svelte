@@ -1729,12 +1729,18 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     max-height: min(88vh, 820px);
     display: flex;
     flex-direction: column;
+    font-family: var(--font-family-sans, 'Inter', 'Helvetica Neue', Helvetica, Arial, sans-serif);
+    font-size: var(--font-size-body-md, 13px);
     background: var(--color-bg-1, #13161d);
     color: var(--color-text-0, #f4f6fa);
     border: 1px solid var(--color-line-2, #2b3140);
     border-radius: var(--radius-lg, 12px);
     box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
     overflow: hidden;
+  }
+
+  .wizard-modal :where(button, input, select) {
+    font-family: inherit;
   }
 
   .wizard-modal:focus {
