@@ -59,7 +59,6 @@ import Settings from './Settings.svelte';
 import { ampToDb, dbToFraction } from '../audio/metering';
 import {
   AUDIO_INPUT_DEVICES,
-  AUDIO_METER_BARS,
   AUDIO_OUTPUT_DEVICES,
   AUDIO_SAMPLE_RATES,
   COLOR_SPACE_OPTIONS,
@@ -307,15 +306,15 @@ describe('Settings view', () => {
   });
 
   it('Audio Device monitoring meter reflects audioSnapshotStore.snapshot.rms', async () => {
-    const onCountFor = (amp: number): number =>
-      Math.round(dbToFraction(ampToDb(amp)) * AUDIO_METER_BARS);
+    const expectedPctFor = (amp: number): number =>
+      Math.round(dbToFraction(ampToDb(amp)) * 1000) / 10;
 
     const { container } = render(Settings);
     const audio = getSection(container, 'Audio Device');
     const meter = within(audio).getByLabelText(/Audio input monitor/);
-    // Baseline: honestly silent (0 lit bars) when no live audio snapshot is active.
-    const baselineOn = meter.querySelectorAll('.meter-bar.on').length;
-    expect(baselineOn).toBe(0);
+    // Baseline: honestly silent (0% fill) when no live audio snapshot is active.
+    const baselinePct = Number(meter.getAttribute('data-level-pct'));
+    expect(baselinePct).toBe(0);
     // Inject a live snapshot with a distinct (quieter) rms and re-assert.
     audioSnapshotStore.snapshot = {
       bpm: 120,
@@ -328,9 +327,9 @@ describe('Settings view', () => {
     };
     // Allow Svelte to flush the $effect that advances the ballistics.
     await Promise.resolve();
-    const liveOn = meter.querySelectorAll('.meter-bar.on').length;
-    expect(liveOn).toBe(onCountFor(0.25));
-    expect(liveOn).not.toBe(baselineOn);
+    const livePct = Number(meter.getAttribute('data-level-pct'));
+    expect(livePct).toBe(expectedPctFor(0.25));
+    expect(livePct).not.toBe(baselinePct);
   });
 
   it('Graphics / Output renders all expected rows including the W41 expansion', async () => {

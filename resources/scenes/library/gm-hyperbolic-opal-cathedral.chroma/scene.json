@@ -135,7 +135,7 @@
       }
     },
     {
-      "NAME": "Deep Warehouse",
+      "NAME": "Obsidian Crypt",
       "DESCRIPTION": "Dark obsidian crypt crawl with heavy monolithic columns, dramatic shafts, and deep crimson-gold veins.",
       "VALUES": {
         "speed": 0.18,
@@ -153,7 +153,7 @@
       }
     },
     {
-      "NAME": "Peak-Time Strobe",
+      "NAME": "Escher Vault",
       "DESCRIPTION": "High-speed Escher dual-vault reflection with beat-locked clerestory strobe and hyper-folded fractal tracery.",
       "VALUES": {
         "speed": 0.88,
@@ -171,7 +171,7 @@
       }
     },
     {
-      "NAME": "Iridescent Dream",
+      "NAME": "Opal Clerestory",
       "DESCRIPTION": "Gentle reverse glide looking upward into pastel liquid-opal vaults drenched in soft prismatic shafts.",
       "VALUES": {
         "speed": -0.22,
@@ -189,7 +189,7 @@
       }
     },
     {
-      "NAME": "Sub-Bass Minimal",
+      "NAME": "Dark Canal",
       "DESCRIPTION": "Clean architectural ribs and subtle tracery emphasizing bass-reactive electric rails along the dark canal.",
       "VALUES": {
         "speed": 0.24,

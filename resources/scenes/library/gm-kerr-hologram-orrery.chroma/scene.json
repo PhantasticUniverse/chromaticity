@@ -135,7 +135,7 @@
       }
     },
     {
-      "NAME": "Deep Warehouse",
+      "NAME": "Event Horizon",
       "DESCRIPTION": "Slow ominous reverse Kerr spin, heavy gravitational lensing, low glass glare, and bass-heavy crimson plasma.",
       "VALUES": {
         "speed": -0.28,
@@ -153,7 +153,7 @@
       }
     },
     {
-      "NAME": "Peak-Time Strobe",
+      "NAME": "Relativistic Flare",
       "DESCRIPTION": "High-velocity kaleidoscopic mirror fold with beat-synced photon strobe and hyper-dispersive electric cyan rings.",
       "VALUES": {
         "speed": 0.88,
@@ -171,7 +171,7 @@
       }
     },
     {
-      "NAME": "Iridescent Dream",
+      "NAME": "Denisyuk Prism",
       "DESCRIPTION": "Gentle forward drift with maximum Bragg rainbow dispersion, lush crown-glass sheen, and violet-opal glow.",
       "VALUES": {
         "speed": 0.22,
@@ -189,7 +189,7 @@
       }
     },
     {
-      "NAME": "Sub-Bass Minimal",
+      "NAME": "Quiet Orbit",
       "DESCRIPTION": "Tight architectural orrery rings around a crisp black horizon with restrained glare and pure gold-white accents.",
       "VALUES": {
         "speed": 0.16,

@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: LicenseRef-Chromaticity-Proprietary
 // SPDX-FileCopyrightText: 2026 Chromaticity
 //
-// Meter widget tests — the world-class rebuild renders a LOGARITHMIC
-// dBFS ladder (src/lib/audio/metering.ts): `levelDb` maps to a segment
-// count via `dbToFraction`, each "on" segment is colored by the dB it
-// represents (green/amber/red zones), a floating peak-hold cap tracks
-// `peakDb` above the fill, and `silent` renders the no-signal state.
-// Expectations are computed from the metering helpers so they stay
-// correct if the scale/zone breakpoints are retuned.
+// Meter widget tests — OBS-style continuous horizontal dBFS bar built on
+// `src/lib/audio/metering.ts`: `levelDb` maps to a clipped gradient fill
+// via `dbToFraction`, a 2 px peak-hold hairline tracks `peakDb`, `silent`
+// renders the neutral no-signal state, and clicking the peak pill calls
+// `onResetPeak`.
 //
 // `afterEach(cleanup)` per `feedback_vitest_svelte_cleanup_required.md`.
 
@@ -16,92 +14,77 @@ import { cleanup, fireEvent, render } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import Meter from './Meter.svelte';
-import { dbToFraction, formatDb, fractionToDb, zoneForDb } from '../audio/metering';
+import { dbToFraction, formatDb } from '../audio/metering';
 
 describe('Meter widget (dBFS)', () => {
   afterEach(() => {
     cleanup();
   });
 
-  it('renders the requested number of segments', () => {
-    const { container } = render(Meter, { props: { levelDb: -30, bars: 28 } });
-    expect(container.querySelectorAll('.meter-bar').length).toBe(28);
+  it('scales the continuous fill width to the logarithmic dB level', () => {
+    const { container } = render(Meter, { props: { levelDb: -30 } });
+    const meter = container.querySelector('.meter');
+    const expectedPct = Math.round(dbToFraction(-30) * 1000) / 10;
+    expect(Number(meter?.getAttribute('data-level-pct'))).toBe(expectedPct);
+    expect(container.querySelector('.meter__fill')?.classList.contains('green')).toBe(true);
   });
 
-  it('lights segments up to the dB-scaled level cursor', () => {
-    // -30 dBFS sits at the scale midpoint → 10 of 20 segments lit.
-    const { container } = render(Meter, { props: { levelDb: -30, bars: 20 } });
-    const levelIdx = Math.round(dbToFraction(-30) * 20);
-    expect(levelIdx).toBe(10);
-    // Segments 0..9 are "on"; index 10 carries the (level-tracking) peak cap.
-    expect(container.querySelectorAll('.meter-bar.on').length).toBe(10);
+  it('reports the active dB zone (green / amber / red) on fill and peak hairline', () => {
+    const { container, rerender } = render(Meter, { props: { levelDb: -18, peakDb: -6 } });
+    expect(container.querySelector('.meter__fill')?.classList.contains('green')).toBe(true);
+    expect(container.querySelector('.meter__peak')?.classList.contains('amber')).toBe(true);
+
+    void rerender({ levelDb: -0.5, peakDb: 0 });
+    expect(container.querySelector('.meter__fill')?.classList.contains('red')).toBe(true);
+    expect(container.querySelector('.meter__peak')?.classList.contains('red')).toBe(true);
   });
 
-  it('colors each on-segment by the dB zone it represents', () => {
-    const bars = 20;
-    const { container } = render(Meter, { props: { levelDb: 0, bars } });
-    // Full scale → every segment on, colored by its own dB position.
-    let green = 0;
-    let amber = 0;
-    let red = 0;
-    for (let i = 0; i < bars; i++) {
-      const z = zoneForDb(fractionToDb((i + 1) / bars));
-      if (z === 'green') green++;
-      else if (z === 'amber') amber++;
-      else red++;
-    }
-    expect(green).toBeGreaterThan(0);
-    expect(red).toBeGreaterThan(0);
-    expect(container.querySelectorAll('.meter-bar.green').length).toBe(green);
-    expect(container.querySelectorAll('.meter-bar.amber').length).toBe(amber);
-    expect(container.querySelectorAll('.meter-bar.red').length).toBe(red);
+  it('positions the peak-hold hairline at the held dB position above the fill', () => {
+    const { container } = render(Meter, { props: { levelDb: -42, peakDb: -12 } });
+    const meter = container.querySelector('.meter');
+    const expectedPeak = Math.round(dbToFraction(-12) * 1000) / 10;
+    expect(Number(meter?.getAttribute('data-peak-pct'))).toBe(expectedPeak);
+    expect(container.querySelector('.meter__peak')).not.toBeNull();
   });
 
-  it('floats the peak-hold cap at the held dB position above the fill', () => {
-    const { container } = render(Meter, { props: { levelDb: -42, peakDb: -12, bars: 20 } });
-    const peakBars = container.querySelectorAll('.meter-bar.peak');
-    expect(peakBars.length).toBe(1);
-    const peakIdx = Math.round(dbToFraction(-12) * 20);
-    const allBars = container.querySelectorAll('.meter-bar');
-    expect(allBars[peakIdx]?.classList.contains('peak')).toBe(true);
-  });
-
-  it('caps at the level when peakDb is omitted', () => {
-    const { container } = render(Meter, { props: { levelDb: -30, bars: 20 } });
-    const levelIdx = Math.round(dbToFraction(-30) * 20);
-    const allBars = container.querySelectorAll('.meter-bar');
-    expect(allBars[levelIdx]?.classList.contains('peak')).toBe(true);
+  it('tracks the level with the peak hairline when peakDb is omitted', () => {
+    const { container } = render(Meter, { props: { levelDb: -30 } });
+    const meter = container.querySelector('.meter');
+    const expectedPct = Math.round(dbToFraction(-30) * 1000) / 10;
+    expect(Number(meter?.getAttribute('data-peak-pct'))).toBe(expectedPct);
   });
 
   it('renders the no-signal state when silent', () => {
-    const { container } = render(Meter, { props: { levelDb: -80, silent: true, bars: 20 } });
+    const { container } = render(Meter, { props: { levelDb: -80, silent: true } });
     expect(container.querySelector('.meter')?.classList.contains('silent')).toBe(true);
+    expect(Number(container.querySelector('.meter')?.getAttribute('data-level-pct'))).toBe(0);
+    expect(container.querySelector('.meter__peak')).toBeNull();
     expect(container.querySelector('.meter__no-signal')?.textContent?.trim()).toBe('no signal');
     expect(container.querySelector('.meter')?.getAttribute('aria-label')).toBe('Level — no signal');
   });
 
   it('announces the no-signal state via aria even when a custom ariaLabel is set', () => {
     const { container } = render(Meter, {
-      props: { levelDb: -80, silent: true, bars: 20, ariaLabel: 'Audio input monitor' },
+      props: { levelDb: -80, silent: true, ariaLabel: 'Audio input monitor' },
     });
     expect(container.querySelector('.meter')?.getAttribute('aria-label')).toBe(
       'Audio input monitor — no signal',
     );
   });
 
-  it('shows the numeric dB readout when requested', () => {
+  it('shows the numeric dB readout and peak pill when requested', () => {
     const { container } = render(Meter, {
-      props: { levelDb: -12.3, peakDb: -6, bars: 20, showReadout: true },
+      props: { levelDb: -12.3, peakDb: -6, showReadout: true },
     });
-    const readout = container.querySelector('.meter__readout');
-    expect(readout).not.toBeNull();
+    expect(container.querySelector('.meter__readout')).not.toBeNull();
     expect(container.querySelector('.meter__db')?.textContent?.trim()).toBe(formatDb(-12.3));
+    expect(container.querySelector('.meter__held')?.textContent?.trim()).toContain(formatDb(-6));
   });
 
-  it('invokes onResetPeak when the reset affordance is clicked', async () => {
+  it('invokes onResetPeak when the peak-hold pill is clicked', async () => {
     const onResetPeak = vi.fn();
     const { container } = render(Meter, {
-      props: { levelDb: -6, peakDb: -3, bars: 20, showReadout: true, onResetPeak },
+      props: { levelDb: -6, peakDb: -3, showReadout: true, onResetPeak },
     });
     const reset = container.querySelector('.meter__reset') as HTMLButtonElement | null;
     expect(reset).not.toBeNull();
@@ -110,7 +93,7 @@ describe('Meter widget (dBFS)', () => {
   });
 
   it('defaults the ARIA label to the dBFS level', () => {
-    const { container } = render(Meter, { props: { levelDb: -12.3, bars: 20 } });
+    const { container } = render(Meter, { props: { levelDb: -12.3 } });
     expect(container.querySelector('.meter')?.getAttribute('aria-label')).toBe(
       `Level ${formatDb(-12.3)} dBFS`,
     );
@@ -118,7 +101,7 @@ describe('Meter widget (dBFS)', () => {
 
   it('honours an explicit ariaLabel prop', () => {
     const { container } = render(Meter, {
-      props: { levelDb: -12, bars: 20, ariaLabel: 'Audio input monitor' },
+      props: { levelDb: -12, ariaLabel: 'Audio input monitor' },
     });
     expect(container.querySelector('.meter')?.getAttribute('aria-label')).toBe(
       'Audio input monitor',

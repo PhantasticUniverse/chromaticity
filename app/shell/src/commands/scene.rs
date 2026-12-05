@@ -31,8 +31,9 @@
 //! engine-side [`chromaticity_scene::loader::LoadError`] feeds
 //! [`std::fmt::Display`] into the wrapper.
 
+use chromaticity_runtime::{Command, CommandBus, ControlId, ControlValue as RuntimeControlValue};
 use chromaticity_scene::loader::load_chroma_dir;
-use chromaticity_scene::schema::Scene;
+use chromaticity_scene::schema::{ControlBound, ControlDecl, ControlValue, Scene};
 use chromaticity_ui_bridge::{ControlSchemaPayload, LoadedScenePayload};
 use std::path::{Path, PathBuf};
 use tauri::State;
@@ -131,11 +132,44 @@ pub(crate) fn load_scene_impl(
         script_guard.set_scene(payload.id.clone(), &path_buf);
     }
 
-    // Clear the previous scene's in-memory preset bank so slots from Scene A
-    // never leak into Scene B even when no disk preset bank exists for Scene B.
-    match app.state.lock() {
-        Ok(mut state) => state.clear_all_presets(),
-        Err(poisoned) => poisoned.into_inner().clear_all_presets(),
+    // Clear the previous scene's in-memory preset bank and seed runtime
+    // shader controls 0..MAX_SHADER_CONTROLS with this scene's authored
+    // `DEFAULT` values (normalized into [0, 1] matching `Perform.svelte`
+    // and `capture_scene_filmstrips`), resetting unused slots to 0.5 so
+    // stale toggles or sliders from a previous scene never leak in.
+    {
+        let mut state = match app.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.clear_all_presets();
+        for idx in 0..crate::render::MAX_SHADER_CONTROLS {
+            let id = ControlId(idx as u32);
+            if let Some(ctl) = scene.controls.get(idx) {
+                let (scalar, xy) = normalize_scene_control_default(ctl);
+                let _ = app.bus.dispatch_and_commit_into(
+                    Command::ControlSet {
+                        id,
+                        value: RuntimeControlValue(scalar),
+                    },
+                    &mut state,
+                );
+                if let Some(vec2) = xy {
+                    let _ = app.bus.dispatch_and_commit_into(
+                        Command::ControlSet2D { id, value: vec2 },
+                        &mut state,
+                    );
+                }
+            } else {
+                let _ = app.bus.dispatch_and_commit_into(
+                    Command::ControlSet {
+                        id,
+                        value: RuntimeControlValue(0.5),
+                    },
+                    &mut state,
+                );
+            }
+        }
     }
 
     // Store the parsed scene + path on AppState behind the mutex.
@@ -157,6 +191,45 @@ pub(crate) fn load_scene_impl(
     }
 
     Ok(payload)
+}
+
+/// Normalize a scene control's authored `DEFAULT` into `[0, 1]` for the
+/// GPU shader control uniform slots (`chroma_Ctrl0..7`), returning an
+/// optional `[x, y]` pair for `Vec2` (XY pad) controls.
+fn normalize_scene_control_default(ctl: &ControlDecl) -> (f32, Option<[f32; 2]>) {
+    let min = ctl.min.as_ref().and_then(ControlBound::as_scalar);
+    let max = ctl.max.as_ref().and_then(ControlBound::as_scalar);
+    let norm_scalar = |raw: f64| -> f32 {
+        let v = match (min, max) {
+            (Some(lo), Some(hi)) if hi > lo => (raw - lo) / (hi - lo),
+            _ => raw,
+        };
+        if v.is_finite() {
+            v.clamp(0.0, 1.0) as f32
+        } else {
+            0.5
+        }
+    };
+    match &ctl.default {
+        ControlValue::Bool(b) => (if *b { 1.0 } else { 0.0 }, None),
+        ControlValue::Float(v) => (norm_scalar(*v), None),
+        ControlValue::Vec2([x, y]) => {
+            let nx = if x.is_finite() {
+                x.clamp(0.0, 1.0) as f32
+            } else {
+                0.5
+            };
+            let ny = if y.is_finite() {
+                y.clamp(0.0, 1.0) as f32
+            } else {
+                0.5
+            };
+            (nx, Some([nx, ny]))
+        }
+        ControlValue::Vec3(rgb) => (norm_scalar(rgb[0]), None),
+        ControlValue::Vec4(rgba) => (norm_scalar(rgba[0]), None),
+        _ => (0.5, None),
+    }
 }
 
 /// Read the most recently loaded scene's payload, or `None` if no
@@ -255,7 +328,7 @@ mod tests {
         assert_eq!(payload.id, "demo-kaleido");
         assert_eq!(payload.name, "Demo Kaleido");
         assert_eq!(payload.credit, "chromaticity demo");
-        assert!(payload.description.contains("radial"));
+        assert!(payload.description.contains("kaleidoscope"));
         assert!(payload.path.ends_with("demo-kaleido.chroma"));
         assert_eq!(payload.schema_version, 1);
 
@@ -389,5 +462,43 @@ mod tests {
         assert_eq!(second.id, "demo-kaleido");
         let after = loaded_scene_impl(&app).unwrap().expect("scene loaded");
         assert_eq!(after, second);
+    }
+
+    #[test]
+    fn load_scene_impl_seeds_authored_control_defaults_and_clears_stale_slots() {
+        use chromaticity_runtime::ControlId;
+        use std::path::PathBuf;
+
+        let app = AppState::new();
+        let nebula = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../resources/scenes/library/gm-quantum-ferro-nebula.chroma")
+            .to_string_lossy()
+            .into_owned();
+        load_scene_impl(&app, nebula, None).unwrap();
+
+        {
+            let state = app.state.lock().unwrap();
+            // index 0: speed DEFAULT 0.35 in [-1.0, 1.0] -> (0.35 - -1.0) / 2.0 = 0.675
+            let speed = state.control_value(ControlId(0)).unwrap().0;
+            assert!((speed - 0.675).abs() < 1e-4, "expected 0.675, got {speed}");
+            // index 4: mirrorAxis DEFAULT false -> 0.0 (not 0.5!)
+            assert_eq!(state.control_value(ControlId(4)).unwrap().0, 0.0);
+            // index 8: intensity DEFAULT 0.78 -> 0.78 (not 0.5!)
+            let intensity = state.control_value(ControlId(8)).unwrap().0;
+            assert!(
+                (intensity - 0.78).abs() < 1e-4,
+                "expected 0.78, got {intensity}"
+            );
+            // index 9: invertSolar DEFAULT false -> 0.0 (not 0.5!)
+            assert_eq!(state.control_value(ControlId(9)).unwrap().0, 0.0);
+            // index 11: focus XY DEFAULT [0.5, 0.5]
+            assert_eq!(state.xy_control_value(ControlId(11)), Some([0.5, 0.5]));
+        }
+
+        // Switching to a scene with fewer controls resets higher slots to 0.5.
+        let kaleido = demo_kaleido_path().to_string_lossy().into_owned();
+        load_scene_impl(&app, kaleido, None).unwrap();
+        let state = app.state.lock().unwrap();
+        assert_eq!(state.control_value(ControlId(9)).unwrap().0, 0.5);
     }
 }

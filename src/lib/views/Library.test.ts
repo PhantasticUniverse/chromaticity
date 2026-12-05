@@ -1395,4 +1395,40 @@ describe('Library view', () => {
       opening: null,
     });
   });
+
+  it('switches the right-rail detail preview when clicking another tile while a scene is already loaded', async () => {
+    dispatchInvoke({
+      default_scene_root: () => '/user-root',
+      list_bundled_scene_packages: () => BUNDLED_CARDS,
+      list_scene_packages: () => [],
+      load_scene: () => ({
+        id: BUNDLED_CARDS[0]!.id,
+        path: BUNDLED_CARDS[0]!.path,
+        name: BUNDLED_CARDS[0]!.title,
+        credit: BUNDLED_CARDS[0]!.credit,
+        description: BUNDLED_CARDS[0]!.description,
+        controls: [],
+        schema_version: 1,
+      }),
+    });
+
+    // Simulate returning to Library after Welcome is already loaded.
+    await loadedSceneStore.load(BUNDLED_CARDS[0]!.path);
+    const { container } = render(Library);
+    await waitFor(() => {
+      expect(container.querySelector('.scene-detail__title')?.textContent?.trim()).toBe('Welcome');
+    });
+
+    // Single-click Glitch in the grid — the detail sidebar must switch from
+    // the loaded scene (Welcome) to the clicked scene (Glitch) with Load CTA.
+    const glitchTile = container.querySelector('[aria-label="Select scene Glitch"]');
+    expect(glitchTile).not.toBeNull();
+    await fireEvent.click(glitchTile!);
+
+    await waitFor(() => {
+      expect(container.querySelector('.scene-detail__title')?.textContent?.trim()).toBe('Glitch');
+    });
+    const primaryAction = container.querySelector('.scene-detail__action--primary');
+    expect(primaryAction?.textContent?.trim()).toBe('Load');
+  });
 });

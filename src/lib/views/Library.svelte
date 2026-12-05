@@ -448,6 +448,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   // confusing on a multi-tile grid.
   async function openSceneCard(card: SceneCard, target: 'perform' | 'author'): Promise<void> {
     if (openState.kind === 'opening') return;
+    selectedId = card.id;
     if (target === 'author' && loadedSceneStore.snapshot?.id === card.id) {
       routeStore.set('author');
       return;
@@ -484,24 +485,25 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   // `views/library.jsx`).
   //
   // Selection model:
-  //   - `selectedId` holds a single-click selection.
-  //   - The active card is derived: if a scene is loaded, that wins
-  //     (so the rail reflects what the runtime is currently bound
-  //     to); otherwise the user's selection wins; otherwise the
-  //     first card in the filtered list.
+  //   - `selectedId` holds a single-click selection and always wins
+  //     when present in the filtered list (so clicking another scene
+  //     while one is already loaded previews that clicked scene).
+  //   - Otherwise, if a scene is loaded, fall back to the loaded card;
+  //     otherwise fall back to the first card in the filtered list.
   //   - Single-click on a tile updates `selectedId`; double-click
   //     still triggers `handleSceneOpen` per Wave 2.1 Lane A.1.
   let selectedId = $state<string | null>(null);
 
   const selectedCard = $derived.by<SceneCard | null>(() => {
     if (filteredCards.length === 0) return null;
-    const loadedId = loadedSceneStore.snapshot?.id;
-    if (loadedId) {
-      const match = cards.find((c) => c.id === loadedId);
-      if (match) return match;
-    }
     if (selectedId) {
       const match = filteredCards.find((c) => c.id === selectedId);
+      if (match) return match;
+    }
+    const loadedId = loadedSceneStore.snapshot?.id;
+    if (loadedId) {
+      const match =
+        filteredCards.find((c) => c.id === loadedId) ?? cards.find((c) => c.id === loadedId);
       if (match) return match;
     }
     return filteredCards[0] ?? null;

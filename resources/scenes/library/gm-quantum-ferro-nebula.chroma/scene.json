@@ -143,7 +143,7 @@
       }
     },
     {
-      "NAME": "Deep Warehouse",
+      "NAME": "Dark Mercury",
       "DESCRIPTION": "Heavy dark mercury sculpture with slow reverse curl, moody low nebula haze, and aggressive bass spikes.",
       "VALUES": {
         "speed": -0.26,
@@ -161,7 +161,7 @@
       }
     },
     {
-      "NAME": "Peak-Time Strobe",
+      "NAME": "Rorschach Surge",
       "DESCRIPTION": "Quad-mirror Rorschach chrome symmetry with hyper-warped filaments, rapid spin, and electric neon strips.",
       "VALUES": {
         "speed": 0.88,
@@ -179,7 +179,7 @@
       }
     },
     {
-      "NAME": "Iridescent Dream",
+      "NAME": "Opal Filaments",
       "DESCRIPTION": "Silky oil-slick nebula bloom with wide orbiting trefoil ribbons and calm high-elevation drift.",
       "VALUES": {
         "speed": 0.2,
@@ -197,7 +197,7 @@
       }
     },
     {
-      "NAME": "Sub-Bass Minimal",
+      "NAME": "Zero-Point Core",
       "DESCRIPTION": "Pure sculptural liquid-mercury core with restrained volumetric cloud and razor-sharp studio chrome reflections.",
       "VALUES": {
         "speed": 0.16,

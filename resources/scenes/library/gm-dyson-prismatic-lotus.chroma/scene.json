@@ -135,7 +135,7 @@
       }
     },
     {
-      "NAME": "Deep Warehouse",
+      "NAME": "Obsidian Bud",
       "DESCRIPTION": "Tightly folded obsidian bud with slow reverse spin, heavy mercury waves, and sub-bass core reactivity.",
       "VALUES": {
         "speed": -0.24,
@@ -153,7 +153,7 @@
       }
     },
     {
-      "NAME": "Peak-Time Strobe",
+      "NAME": "Sacred Bloom",
       "DESCRIPTION": "Wide-open sacred bloom with symmetrical kaleido mirror, maximum RGB refraction, and blazing core caustics.",
       "VALUES": {
         "speed": 0.86,
@@ -171,7 +171,7 @@
       }
     },
     {
-      "NAME": "Iridescent Dream",
+      "NAME": "Mercury Mirror",
       "DESCRIPTION": "High-elevation meditative orbit over a glass-still mercury mirror with lush pastel thin-film refraction.",
       "VALUES": {
         "speed": 0.2,
@@ -189,7 +189,7 @@
       }
     },
     {
-      "NAME": "Sub-Bass Minimal",
+      "NAME": "Crystal Totem",
       "DESCRIPTION": "Architectural closed crystal totem with restrained caustics, low ripple, and warm amber-gold core highlights.",
       "VALUES": {
         "speed": 0.15,
