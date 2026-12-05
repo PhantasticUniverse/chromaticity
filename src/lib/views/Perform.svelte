@@ -76,7 +76,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   //     (`stores/control.ts`, `stores/snap.ts`, `stores/preset.ts`,
   //     `stores/playlist.ts`) remain — they back the engine IPC tests and
   //     the W10 Inputs Inspector view. Only the Perform-side markup leaves.
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
 
   import { BUNDLED_LIBRARY_CATALOG } from '../data/bundled-library-catalog';
   import {
@@ -91,6 +91,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     type PerformMediaCard,
   } from '../data/perform-fixtures';
   import Icon from '../Icon.svelte';
+  import { readSceneFiles } from '../ipc/author';
   import type { ControlSchemaPayload, SceneCard } from '../ipc/bindings';
   import { dispatchAndRead, dispatchXy } from '../stores/control';
   import { controlLockStore } from '../stores/controlLock.svelte';
@@ -549,162 +550,99 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   let controlValues = $state<ControlValueCache>({});
 
   /**
-   * Curated Factory Presets for the Perform view's Scene Controls strip.
-   * Each preset defines a cohesive mood profile with named overrides for
-   * common flagship scene controls plus deterministic fallback curves so
-   * any loaded scene shifts cleanly into that mood on a single click.
+   * Scene-authored Factory Presets loaded directly from the active scene's
+   * `scene.json` `"PRESETS"` array. Scenes without authored presets omit
+   * the factory preset strip entirely rather than showing arbitrary demos.
    */
-  type FactoryPresetId =
-    | 'default'
-    | 'deep-club'
-    | 'peak-strobe'
-    | 'iridescent-drift'
-    | 'sub-bass-minimal';
-
-  interface FactoryPresetSpec {
-    readonly id: FactoryPresetId;
+  interface AuthoredPresetSpec {
+    readonly id: string;
     readonly label: string;
     readonly description: string;
-    readonly overrides: Readonly<Record<string, number>>;
-    readonly scalarScale: number;
-    readonly scalarOffset: number;
-    readonly toggleActive: boolean;
-    readonly xyTarget: readonly [number, number];
+    readonly values: Readonly<Record<string, unknown>>;
   }
 
-  const FACTORY_PRESETS: readonly FactoryPresetSpec[] = [
-    {
-      id: 'default',
-      label: 'Default',
-      description: 'Reset scene controls to their authored factory defaults',
-      overrides: {},
-      scalarScale: 1,
-      scalarOffset: 0,
-      toggleActive: false,
-      xyTarget: [0, 0],
-    },
-    {
-      id: 'deep-club',
-      label: 'Deep Club',
-      description: 'Low-end pulse, rich dark saturation, hypnotic mid-tempo motion',
-      overrides: {
-        speed: 0.35,
-        rotation_speed: 0.28,
-        intensity: 0.68,
-        energy: 0.64,
-        bloom: 0.55,
-        glow: 0.6,
-        hue: 0.72,
-        saturation: 0.88,
-        contrast: 0.76,
-        density: 0.52,
-        bass_react: 0.9,
-        audio_react: 0.82,
-        feedback: 0.65,
-        invert: 0,
-      },
-      scalarScale: 0.75,
-      scalarOffset: 0.14,
-      toggleActive: false,
-      xyTarget: [-0.25, -0.15],
-    },
-    {
-      id: 'peak-strobe',
-      label: 'Peak Strobe',
-      description: 'High-energy peak drop with fast motion, sharp contrast, and active FX',
-      overrides: {
-        speed: 0.92,
-        rotation_speed: 0.88,
-        intensity: 0.96,
-        energy: 0.95,
-        bloom: 0.85,
-        glow: 0.9,
-        hue: 0.12,
-        saturation: 0.95,
-        contrast: 0.94,
-        density: 0.86,
-        chaos: 0.84,
-        glitch: 0.82,
-        bass_react: 0.95,
-        audio_react: 0.95,
-        feedback: 0.78,
-        invert: 1,
-      },
-      scalarScale: 0.45,
-      scalarOffset: 0.52,
-      toggleActive: true,
-      xyTarget: [0.45, 0.35],
-    },
-    {
-      id: 'iridescent-drift',
-      label: 'Iridescent Drift',
-      description: 'Prismatic colour sweep, silky slow drift, wide harmonic bloom',
-      overrides: {
-        speed: 0.24,
-        rotation_speed: 0.2,
-        intensity: 0.58,
-        energy: 0.5,
-        bloom: 0.78,
-        glow: 0.82,
-        hue: 0.54,
-        saturation: 0.92,
-        contrast: 0.52,
-        density: 0.62,
-        warp: 0.7,
-        symmetry: 0.75,
-        feedback: 0.72,
-        invert: 0,
-      },
-      scalarScale: 0.6,
-      scalarOffset: 0.28,
-      toggleActive: false,
-      xyTarget: [0.2, -0.3],
-    },
-    {
-      id: 'sub-bass-minimal',
-      label: 'Sub-Bass Minimal',
-      description: 'Sparse architectural geometry locked to sub-bass transients',
-      overrides: {
-        speed: 0.18,
-        rotation_speed: 0.12,
-        intensity: 0.42,
-        energy: 0.38,
-        bloom: 0.25,
-        glow: 0.3,
-        hue: 0.05,
-        saturation: 0.35,
-        contrast: 0.85,
-        density: 0.22,
-        chaos: 0.1,
-        glitch: 0.08,
-        bass_react: 0.88,
-        audio_react: 0.76,
-        feedback: 0.2,
-        invert: 0,
-      },
-      scalarScale: 0.45,
-      scalarOffset: 0.08,
-      toggleActive: false,
-      xyTarget: [0, 0],
-    },
-  ];
+  function parseAuthoredPresets(sceneJson: string | null | undefined): AuthoredPresetSpec[] {
+    if (!sceneJson) return [];
+    try {
+      const parsed = JSON.parse(sceneJson) as {
+        PRESETS?: unknown;
+        presets?: unknown;
+      };
+      const rawList = Array.isArray(parsed.PRESETS)
+        ? parsed.PRESETS
+        : Array.isArray(parsed.presets)
+          ? parsed.presets
+          : [];
+      const out: AuthoredPresetSpec[] = [];
+      for (let i = 0; i < rawList.length; i += 1) {
+        const entry = rawList[i];
+        if (!entry || typeof entry !== 'object') continue;
+        const rec = entry as Record<string, unknown>;
+        const rawName = rec.NAME ?? rec.name;
+        const label = typeof rawName === 'string' ? rawName.trim() : '';
+        if (!label) continue;
+        const rawDesc = rec.DESCRIPTION ?? rec.description;
+        const description = typeof rawDesc === 'string' ? rawDesc.trim() : '';
+        const rawValues = rec.VALUES ?? rec.values;
+        const values =
+          rawValues && typeof rawValues === 'object' && !Array.isArray(rawValues)
+            ? (rawValues as Record<string, unknown>)
+            : {};
+        out.push({
+          id: `${label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${i}`,
+          label,
+          description: description || `Apply authored preset "${label}"`,
+          values,
+        });
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  let authoredPresets = $state<readonly AuthoredPresetSpec[]>([]);
+  let authoredPresetLoadSeq = 0;
+
+  $effect(() => {
+    const scenePath = loadedSceneStore.snapshot?.path ?? null;
+    const seq = ++authoredPresetLoadSeq;
+    if (!scenePath) {
+      authoredPresets = [];
+      return;
+    }
+    void readSceneFiles(scenePath)
+      .then((bundle) => {
+        if (seq !== authoredPresetLoadSeq) return;
+        authoredPresets = parseAuthoredPresets(bundle?.scene_json);
+      })
+      .catch(() => {
+        if (seq !== authoredPresetLoadSeq) return;
+        authoredPresets = [];
+      });
+  });
 
   /** Dedicated Meta-Control IDs for instant Live FX pads (1070+ sub-namespace). */
   const META_STROBE_CONTROL_ID = META_CONTROL_ID_BASE + 70;
   const META_BLACKOUT_CONTROL_ID = META_CONTROL_ID_BASE + 71;
 
-  let activeFactoryPresetByScene = $state<Record<string, FactoryPresetId | null>>({});
+  let activeFactoryPresetByScene = $state<Record<string, string | null>>({});
   const activeSceneScopeKey = $derived(loadedSceneId ?? SCENELESS_CONTROL_SCOPE);
-  const activeFactoryPresetId = $derived<FactoryPresetId | null>(
+  const defaultAuthoredPresetId = $derived<string | null>(
+    authoredPresets.find((p) => p.label.toLowerCase() === 'default')?.id ??
+      authoredPresets[0]?.id ??
+      null,
+  );
+  const activeFactoryPresetId = $derived<string | null>(
     activeSceneScopeKey in activeFactoryPresetByScene
       ? (activeFactoryPresetByScene[activeSceneScopeKey] ?? null)
-      : 'default',
+      : defaultAuthoredPresetId,
   );
 
   const strobeActive = $derived(liveFxStore.strobeActive);
   const blackoutActive = $derived(liveFxStore.blackoutActive);
 
-  function setActiveFactoryPresetForScene(id: FactoryPresetId | null): void {
+  function setActiveFactoryPresetForScene(id: string | null): void {
     activeFactoryPresetByScene = {
       ...activeFactoryPresetByScene,
       [activeSceneScopeKey]: id,
@@ -715,67 +653,56 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     return Math.max(0, Math.min(1, value));
   }
 
-  function factoryPresetValueForSchema(
-    preset: FactoryPresetSpec,
-    ctl: ControlSchemaPayload,
-    idx: number,
-  ): number | null {
-    if (ctl.kind === 'Color') return null;
-    const normalizedName = ctl.name.trim().toLowerCase();
-    const override = preset.overrides[normalizedName];
-    if (typeof override === 'number') {
-      return ctl.kind === 'Toggle' ? (override >= 0.5 ? 1 : 0) : clampUnit(override);
+  function lookupPresetValue(
+    values: Readonly<Record<string, unknown>>,
+    controlName: string,
+  ): unknown {
+    if (controlName in values) return values[controlName];
+    const target = controlName.trim().toLowerCase();
+    for (const [key, val] of Object.entries(values)) {
+      if (key.trim().toLowerCase() === target) return val;
     }
-    if (ctl.kind === 'Toggle') {
-      return preset.toggleActive ? 1 : 0;
-    }
-    const base = defaultValueToFloat(ctl.default, ctl.min, ctl.max) ?? 0.5;
-    // Slight deterministic per-index spread keeps adjacent faders visually distinct.
-    const spread = ((idx % 3) - 1) * 0.04;
-    return clampUnit(base * preset.scalarScale + preset.scalarOffset + spread);
+    return undefined;
   }
 
-  function applyFactoryPreset(preset: FactoryPresetSpec): void {
-    if (preset.id === 'default') {
+  function applyAuthoredPreset(preset: AuthoredPresetSpec): void {
+    const snapshot = untrack(() => loadedSceneStore.snapshot);
+    if (!snapshot) return;
+    if (Object.keys(preset.values).length === 0 && preset.label.toLowerCase() === 'default') {
       resetSceneControlsToDefaults();
+      setActiveFactoryPresetForScene(preset.id);
       return;
     }
-    const snapshot = loadedSceneStore.snapshot;
-    if (snapshot) {
-      snapshot.controls.forEach((ctl, idx) => {
-        if (ctl.kind === 'Xy') {
-          const min = typeof ctl.min === 'number' ? ctl.min : -1;
-          const max = typeof ctl.max === 'number' ? ctl.max : 1;
-          const mid = (min + max) / 2;
-          const half = (max - min) / 2;
-          dispatchXyControl(idx, [
-            mid + preset.xyTarget[0] * half,
-            mid + preset.xyTarget[1] * half,
-          ]);
-          return;
+    snapshot.controls.forEach((ctl, idx) => {
+      const raw = lookupPresetValue(preset.values, ctl.name);
+      if (raw === undefined) return;
+      if (ctl.kind === 'Xy') {
+        if (
+          Array.isArray(raw) &&
+          raw.length >= 2 &&
+          typeof raw[0] === 'number' &&
+          typeof raw[1] === 'number'
+        ) {
+          dispatchXyControl(idx, [raw[0], raw[1]]);
         }
-        const value = factoryPresetValueForSchema(preset, ctl, idx);
-        if (value !== null) {
-          dispatchControl(idx, value);
-        }
-      });
-    } else {
-      for (const group of SCENE_CONTROL_GROUPS) {
-        for (const ctl of group.controls) {
-          if (ctl.kind === 'swatch' || ctl.controlId === undefined) continue;
-          if (ctl.kind === 'toggle') {
-            dispatchControl(ctl.controlId, preset.toggleActive ? 1 : 0);
-          } else if (ctl.kind === 'fader' || ctl.kind === 'knob') {
-            dispatchControl(
-              ctl.controlId,
-              clampUnit(ctl.value * preset.scalarScale + preset.scalarOffset),
-            );
-          } else if (ctl.kind === 'xy') {
-            dispatchXyControl(ctl.controlId, preset.xyTarget);
-          }
-        }
+        return;
       }
-    }
+      if (ctl.kind === 'Toggle') {
+        const on = typeof raw === 'boolean' ? raw : typeof raw === 'number' ? raw >= 0.5 : false;
+        dispatchControl(idx, on ? 1 : 0);
+        return;
+      }
+      if (ctl.kind === 'Color') return;
+      if (typeof raw === 'number' && Number.isFinite(raw)) {
+        const min = typeof ctl.min === 'number' ? ctl.min : null;
+        const max = typeof ctl.max === 'number' ? ctl.max : null;
+        const normalized =
+          min !== null && max !== null && max > min
+            ? clampUnit((raw - min) / (max - min))
+            : clampUnit(raw);
+        dispatchControl(idx, normalized);
+      }
+    });
     setActiveFactoryPresetForScene(preset.id);
   }
 
@@ -1027,7 +954,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           dispatchControl(idx, value);
         }
       });
-      setActiveFactoryPresetForScene('default');
+      setActiveFactoryPresetForScene(defaultAuthoredPresetId);
       return;
     }
     // No scene loaded — sweep the fixture rows. Fixture rows lack
@@ -1046,7 +973,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         }
       }
     }
-    setActiveFactoryPresetForScene('default');
+    setActiveFactoryPresetForScene(defaultAuthoredPresetId);
   }
 
   /**
@@ -1562,28 +1489,30 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         <Icon name="random" size={12} /> Random
       </button>
     </header>
-    <div
-      class="preset-strip"
-      data-testid="factory-preset-strip"
-      role="group"
-      aria-label="Factory presets"
-    >
-      <span class="preset-strip__label" aria-hidden="true">Presets</span>
-      <div class="preset-strip__pills">
-        {#each FACTORY_PRESETS as preset (preset.id)}
-          <button
-            type="button"
-            class="preset-pill"
-            class:preset-pill--active={activeFactoryPresetId === preset.id}
-            aria-pressed={activeFactoryPresetId === preset.id ? 'true' : 'false'}
-            title={preset.description}
-            onclick={() => applyFactoryPreset(preset)}
-          >
-            {preset.label}
-          </button>
-        {/each}
+    {#if authoredPresets.length > 0}
+      <div
+        class="preset-strip"
+        data-testid="factory-preset-strip"
+        role="group"
+        aria-label="Scene presets"
+      >
+        <span class="preset-strip__label" aria-hidden="true">Presets</span>
+        <div class="preset-strip__pills">
+          {#each authoredPresets as preset (preset.id)}
+            <button
+              type="button"
+              class="preset-pill"
+              class:preset-pill--active={activeFactoryPresetId === preset.id}
+              aria-pressed={activeFactoryPresetId === preset.id ? 'true' : 'false'}
+              title={preset.description}
+              onclick={() => applyAuthoredPreset(preset)}
+            >
+              {preset.label}
+            </button>
+          {/each}
+        </div>
       </div>
-    </div>
+    {/if}
     <div class="panel__body panel__body--row-scroll">
       {#each sceneControlGroups as group (group.name)}
         {@render controlGroupBlock(group, true)}

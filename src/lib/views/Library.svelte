@@ -775,14 +775,25 @@ SPDX-FileCopyrightText: 2026 Chromaticity
            SceneCanvas reads metadata via the W36 / Wave 2.2 R.1
            heuristic — the same wiring Perform's preview hero uses. -->
       <div class="scene-detail__preview" aria-label="Selected scene preview">
-        <SceneCanvas
-          kind={sceneKindFromMetadata(selectedCard)}
-          seed={sceneSeedFromMetadata(selectedCard)}
-          audio
-          gpuLive={loadedSceneStore.snapshot?.id === selectedCard.id}
-          scenePath={selectedCard.path}
-          ariaLabel={`Preview of ${selectedCard.title || selectedCard.id}`}
-        />
+        {#if loadedSceneStore.snapshot?.id === selectedCard.id}
+          <SceneCanvas
+            kind={sceneKindFromMetadata(selectedCard)}
+            seed={sceneSeedFromMetadata(selectedCard)}
+            audio
+            gpuLive
+            scenePath={selectedCard.path}
+            ariaLabel={`Preview of ${selectedCard.title || selectedCard.id}`}
+          />
+        {:else}
+          <SceneStill
+            kind={sceneKindFromMetadata(selectedCard)}
+            seed={sceneSeedFromMetadata(selectedCard)}
+            width={440}
+            height={248}
+            scenePath={selectedCard.path}
+            ariaLabel={`Preview of ${selectedCard.title || selectedCard.id}`}
+          />
+        {/if}
       </div>
       <div class="scene-detail__body">
         <header class="scene-detail__head">

@@ -953,9 +953,9 @@ describe('Library view', () => {
     await findByText('My Geometric Sketch');
     const sidebar = container.querySelector('.scene-detail') as HTMLElement;
     expect(sidebar).not.toBeNull();
-    // Preview pane renders a SceneCanvas <canvas> per the bundle's
-    // right-rail Preview block.
-    expect(sidebar.querySelector('canvas.scene-canvas')).not.toBeNull();
+    // Preview pane renders a SceneStill (GPU thumbnail when unloaded) or
+    // SceneCanvas (live 60 FPS when active) <canvas>.
+    expect(sidebar.querySelector('canvas.scene-still, canvas.scene-canvas')).not.toBeNull();
     // The sidebar's title binds to the first bundled card by default
     // (no scene loaded, no manual selection).
     const title = sidebar.querySelector('.scene-detail__title');

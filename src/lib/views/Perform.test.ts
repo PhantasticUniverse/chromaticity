@@ -887,7 +887,39 @@ describe('Perform view', () => {
     expect(cue.textContent).toContain(`Cue 1 of ${BUNDLED_LIBRARY_CATALOG.length}`);
   });
 
-  it('renders the Factory Preset pill strip and applies presets to active scene controls in 1 click', async () => {
+  it('loads scene-authored PRESETS from scene.json and hides the strip when a scene defines none', async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'read_scene_files') {
+        return Promise.resolve({
+          main_glsl: null,
+          script_js: null,
+          scene_json: JSON.stringify({
+            PRESETS: [
+              {
+                NAME: 'Default',
+                DESCRIPTION: 'Factory default look',
+                VALUES: {
+                  rotation_speed: 0.25,
+                  invert: false,
+                  focus: [0, 0],
+                },
+              },
+              {
+                NAME: 'Deep Warehouse',
+                DESCRIPTION: 'Heavy calibrated bass look',
+                VALUES: {
+                  rotation_speed: 0.88,
+                  invert: true,
+                  focus: [0.45, 0.35],
+                },
+              },
+            ],
+          }),
+        });
+      }
+      return Promise.resolve(0);
+    });
+
     loadedSceneStore.snapshot = {
       id: 'demo-kaleido',
       path: '/fake/Resources/scenes/library/demo-kaleido.chroma',
@@ -935,43 +967,57 @@ describe('Perform view', () => {
       schema_version: 1,
     };
 
-    const { getByTestId } = render(Perform);
+    const { getByTestId, queryByTestId } = render(Perform);
     await flushMicrotasks();
     invokeMock.mockClear();
 
     const strip = getByTestId('factory-preset-strip');
     const defaultPill = within(strip).getByRole('button', { name: 'Default' });
-    const deepClubPill = within(strip).getByRole('button', { name: 'Deep Club' });
-    const peakStrobePill = within(strip).getByRole('button', { name: 'Peak Strobe' });
-    const iridescentPill = within(strip).getByRole('button', { name: 'Iridescent Drift' });
-    const subBassPill = within(strip).getByRole('button', { name: 'Sub-Bass Minimal' });
+    const warehousePill = within(strip).getByRole('button', { name: 'Deep Warehouse' });
 
     expect(defaultPill).toHaveAttribute('aria-pressed', 'true');
-    expect(deepClubPill).toHaveAttribute('aria-pressed', 'false');
-    expect(peakStrobePill).toHaveAttribute('aria-pressed', 'false');
-    expect(iridescentPill).toHaveAttribute('aria-pressed', 'false');
-    expect(subBassPill).toHaveAttribute('aria-pressed', 'false');
+    expect(warehousePill).toHaveAttribute('aria-pressed', 'false');
 
-    // Click "Peak Strobe" — updates aria-pressed and dispatches scene controls.
-    await fireEvent.click(peakStrobePill);
+    // Click "Deep Warehouse" — dispatches the scene's exact calibrated values.
+    await fireEvent.click(warehousePill);
     await flushMicrotasks();
 
-    expect(peakStrobePill).toHaveAttribute('aria-pressed', 'true');
+    expect(warehousePill).toHaveAttribute('aria-pressed', 'true');
     expect(defaultPill).toHaveAttribute('aria-pressed', 'false');
     expect(invokeMock).toHaveBeenCalledWith('set_control', { id: 0, value: 0.88 });
     expect(invokeMock).toHaveBeenCalledWith('set_control', { id: 1, value: 1 });
     expect(invokeMock).toHaveBeenCalledWith('set_control_2d', { id: 2, value: [0.45, 0.35] });
 
-    // Click "Default" — restores authored defaults and flips aria-pressed back.
+    // Click "Default" — restores calibrated defaults and flips aria-pressed back.
     invokeMock.mockClear();
     await fireEvent.click(defaultPill);
     await flushMicrotasks();
 
     expect(defaultPill).toHaveAttribute('aria-pressed', 'true');
-    expect(peakStrobePill).toHaveAttribute('aria-pressed', 'false');
+    expect(warehousePill).toHaveAttribute('aria-pressed', 'false');
     expect(invokeMock).toHaveBeenCalledWith('set_control', { id: 0, value: 0.25 });
     expect(invokeMock).toHaveBeenCalledWith('set_control', { id: 1, value: 0 });
     expect(invokeMock).toHaveBeenCalledWith('set_control_2d', { id: 2, value: [0, 0] });
+
+    // Switching to a scene with no PRESETS hides the strip completely.
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'read_scene_files') {
+        return Promise.resolve({
+          main_glsl: null,
+          script_js: null,
+          scene_json: JSON.stringify({ PRESETS: [] }),
+        });
+      }
+      return Promise.resolve(0);
+    });
+    loadedSceneStore.snapshot = {
+      ...loadedSceneStore.snapshot,
+      id: 'benton-foil',
+      path: '/fake/Resources/scenes/library/benton-foil.chroma',
+      name: 'Benton Rainbow Foil',
+    };
+    await flushMicrotasks();
+    expect(queryByTestId('factory-preset-strip')).toBeNull();
   });
 
   it('activates Momentary STROBE on pointerdown/keydown and releases on pointerup/keyup', async () => {
