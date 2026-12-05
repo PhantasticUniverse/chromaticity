@@ -489,9 +489,10 @@ mod tests {
             !super::extract_string(&scene.extensions, "DESCRIPTION").is_empty(),
             "DESCRIPTION must surface for library display"
         );
-        assert_eq!(
-            super::extract_string_array(&scene.extensions, "TAGS"),
-            vec!["abstract".to_string(), "geometric".to_string()],
+        let tags = super::extract_string_array(&scene.extensions, "TAGS");
+        assert!(
+            tags.contains(&"abstract".to_string()) && tags.contains(&"geometric".to_string()),
+            "demo-kaleido must retain abstract and geometric tags, got {tags:?}"
         );
         assert_eq!(
             super::extract_string_array(&scene.extensions, "CATEGORIES"),

@@ -539,11 +539,11 @@ mod tests {
         // tag/category filters.
         let index = SceneIndex::build(&[(library_fixture_root(), SceneSource::Bundled)])
             .expect("library corpus must build");
-        // demo-text carries TAGS ["text"] only (no "audio"); pin the
-        // skip semantics by querying for a tag it does not have.
-        let hits = index.filter_by_tag("audio");
+        // demo-text carries TAGS ["text", "hologram", "hud", "audio"]; pin
+        // the skip semantics by querying for a tag it does not have.
+        let hits = index.filter_by_tag("organic");
         let ids: Vec<&str> = hits.iter().map(|c| c.id.as_str()).collect();
-        assert!(!ids.contains(&"demo-text"), "demo-text has no audio tag");
+        assert!(!ids.contains(&"demo-text"), "demo-text has no organic tag");
     }
 
     #[test]
@@ -617,8 +617,8 @@ mod tests {
     fn search_matches_description_substring() {
         let index = SceneIndex::build(&[(library_fixture_root(), SceneSource::Bundled)])
             .expect("library corpus must build");
-        // demo-text DESCRIPTION mentions "glyph plate"; surface it.
-        let hits = index.search("glyph plate");
+        // demo-text DESCRIPTION mentions "holographic title stage"; surface it.
+        let hits = index.search("holographic title stage");
         let ids: Vec<&str> = hits.iter().map(|c| c.id.as_str()).collect();
         assert!(
             ids.contains(&"demo-text"),
