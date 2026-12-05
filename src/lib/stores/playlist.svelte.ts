@@ -7,8 +7,10 @@
 // cue-list persistence, shuffle selection, and diagnostics registration.
 
 import { audioSnapshotStore } from './audioSnapshot.svelte';
+import { clockSyncStore } from './clockSync.svelte';
 import { fetchBundledSceneCards } from './library';
 import { loadedSceneStore } from './loadedScene.svelte';
+import { presetStore } from './preset.svelte';
 import { resolveSetlistRowToSceneId } from '../data/perform-setlist-resolver';
 import { FESTIVAL_SET_CUES, type CueFixture } from '../data/playlist-fixtures';
 import { registerStateMachine } from '../state';
@@ -32,6 +34,11 @@ export const PLAYLIST_CUES_STORAGE_KEY = 'chromaticity.playlist.cues.v1';
 
 export type PlaylistPlaybackState = 'stopped' | 'playing';
 
+export type PlaylistScheduleState =
+  | { readonly kind: 'idle' }
+  | { readonly kind: 'cue_timer'; readonly timerId: ReturnType<typeof setTimeout> }
+  | { readonly kind: 'awaiting_beat'; readonly timerId: ReturnType<typeof setTimeout> };
+
 export interface PlaylistPlayOptions {
   readonly playlistId?: string;
   readonly cueIndex?: number;
@@ -49,32 +56,66 @@ const MIN_CUE_DURATION_MS = 1_000;
 export const MAX_BEAT_QUANTIZE_WAIT_MS = 2_000;
 
 /**
- * Compute milliseconds until the next beat boundary at `bpm` relative to `nowMs`.
- * Returns `0` immediately when `bpm` is invalid or `<= 0`, and clamps waits to
- * `<= MAX_BEAT_QUANTIZE_WAIT_MS`.
+ * Compute milliseconds until the next beat boundary at `bpm` given a real
+ * fractional `beatPhase` in `[0, 1)`. Returns `0` immediately when `bpm` is
+ * invalid or `<= 0` or `beatPhase` is unavailable, and clamps waits to
+ * `[0, MAX_BEAT_QUANTIZE_WAIT_MS]`.
  */
 export function computeBeatQuantizeWaitMs(
   bpm: number | null | undefined,
-  nowMs = Date.now(),
+  beatPhase: number | null | undefined,
 ): number {
   if (bpm === null || bpm === undefined || !Number.isFinite(bpm) || bpm <= 0) {
+    return 0;
+  }
+  if (beatPhase === null || beatPhase === undefined || !Number.isFinite(beatPhase)) {
     return 0;
   }
   const beatPeriodMs = 60_000 / bpm;
   if (!Number.isFinite(beatPeriodMs) || beatPeriodMs <= 0) {
     return 0;
   }
-  const phaseMs = ((nowMs % beatPeriodMs) + beatPeriodMs) % beatPeriodMs;
-  if (phaseMs === 0) return 0;
-  const remainingMs = beatPeriodMs - phaseMs;
+  const normalizedPhase = ((beatPhase % 1) + 1) % 1;
+  const remainingFraction = (1 - normalizedPhase) % 1;
+  const remainingMs = remainingFraction * beatPeriodMs;
   return Math.min(MAX_BEAT_QUANTIZE_WAIT_MS, Math.max(0, Math.round(remainingMs)));
 }
 
-function readLiveBpm(): number | null {
-  const snap = audioSnapshotStore.snapshot;
-  if (!snap || snap.bpm_availability !== 'Ready') return null;
-  if (!Number.isFinite(snap.bpm) || snap.bpm <= 0) return null;
-  return snap.bpm;
+function readLiveBeatClock(): { readonly bpm: number; readonly beatPhase: number } | null {
+  const clockBpm =
+    Number.isFinite(clockSyncStore.bpm) && clockSyncStore.bpm > 0 ? clockSyncStore.bpm : 0;
+  const audioSnap = audioSnapshotStore.snapshot;
+  const audioBpm =
+    audioSnap &&
+    audioSnap.bpm_availability === 'Ready' &&
+    Number.isFinite(audioSnap.bpm) &&
+    audioSnap.bpm > 0
+      ? audioSnap.bpm
+      : 0;
+  const effectiveBpm = clockBpm > 0 ? clockBpm : audioBpm;
+  if (effectiveBpm <= 0) return null;
+  const hasBeatPhase = clockSyncStore.bpm > 0 || clockSyncStore.isMidiClockLocked;
+  return {
+    bpm: effectiveBpm,
+    beatPhase: hasBeatPhase ? clockSyncStore.beatPhase : 0,
+  };
+}
+
+/**
+ * Parse a numeric preset slot from `cue.preset` or `cue.controlPreset`
+ * (e.g. `3`, `"3"`, `"preset:3"`, `"slot 3"`). Named label presets such as
+ * `"default"` or `"Hard Techno"` return `null`.
+ */
+export function parseCuePresetId(cue: Pick<CueFixture, 'controlPreset' | 'preset'>): number | null {
+  const raw = cue.preset !== undefined ? cue.preset : cue.controlPreset;
+  if (typeof raw === 'number') {
+    return Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
+  }
+  const trimmed = raw.trim();
+  const match = /^(?:(?:preset|slot)[:.\s-]*)?(\d+)$/i.exec(trimmed);
+  if (!match?.[1]) return null;
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
 }
 
 /**
@@ -153,8 +194,8 @@ class PlaylistStore {
   /** Persisted cue lists keyed by playlist id. */
   cuesByPlaylist: CueMap = $state(loadPersistedCues());
 
-  #timer: ReturnType<typeof setTimeout> | null = null;
-  #awaitingBeatQuantize = false;
+  /** Explicit timer scheduling state machine (`idle | cue_timer | awaiting_beat`). */
+  schedule: PlaylistScheduleState = $state({ kind: 'idle' });
 
   cuesFor(playlistId: string): readonly CueFixture[] {
     return this.cuesByPlaylist[playlistId] ?? [];
@@ -209,7 +250,7 @@ class PlaylistStore {
     await this.advance(step);
   }
 
-  /** Load the scene associated with `cue` into the runtime engine (best-effort). */
+  /** Load the scene associated with `cue` into the runtime engine and recall its preset slot if numeric. */
   async loadCueScene(cue: CueFixture): Promise<void> {
     try {
       const cards = await fetchBundledSceneCards();
@@ -219,25 +260,36 @@ class PlaylistStore {
       );
       if (directMatch) {
         await loadedSceneStore.load(directMatch.path, { fadeMs: cueFadeMs(cue) });
-        return;
+      } else {
+        const targetId = resolveSetlistRowToSceneId({ name: cue.scene, kind: '' });
+        if (targetId !== null) {
+          const card = cards.find((c) => c.id === targetId);
+          if (card) {
+            await loadedSceneStore.load(card.path, { fadeMs: cueFadeMs(cue) });
+          }
+        }
       }
-      const targetId = resolveSetlistRowToSceneId({ name: cue.scene, kind: '' });
-      if (targetId === null) return;
-      const card = cards.find((c) => c.id === targetId);
-      if (!card) return;
-      await loadedSceneStore.load(card.path, { fadeMs: cueFadeMs(cue) });
     } catch {
       // Outside Tauri or scene unavailable: continue playback safely.
+    }
+
+    const presetId = parseCuePresetId(cue);
+    if (presetId !== null) {
+      try {
+        await presetStore.recall(presetId);
+      } catch {
+        // Outside Tauri or preset unavailable: continue playback safely.
+      }
     }
   }
 
   setAutoAdvance(enabled: boolean): void {
     this.autoAdvance = enabled;
     if (!enabled) {
-      this.#clearTimer();
+      this.#clearSchedule();
       return;
     }
-    if (this.playback === 'playing' && this.#timer === null) {
+    if (this.playback === 'playing' && this.schedule.kind === 'idle') {
       const cues = this.cuesFor(this.activePlaylistId);
       const current = cues.find((c) => c.index === this.activeCueIndex) ?? cues[0];
       if (current) {
@@ -248,8 +300,8 @@ class PlaylistStore {
 
   setQuantizeToBeat(enabled: boolean): void {
     this.quantizeToBeat = enabled;
-    if (!enabled && this.#awaitingBeatQuantize) {
-      this.#clearTimer();
+    if (!enabled && this.schedule.kind === 'awaiting_beat') {
+      this.#clearSchedule();
       if (this.playback === 'playing' && this.autoAdvance) {
         this.#advanceToNextCue();
       }
@@ -278,7 +330,7 @@ class PlaylistStore {
   }
 
   pause(): void {
-    this.#clearTimer();
+    this.#clearSchedule();
     this.playback = 'stopped';
   }
 
@@ -291,7 +343,7 @@ class PlaylistStore {
   }
 
   reset(): void {
-    this.#clearTimer();
+    this.#clearSchedule();
     this.position = 0;
     this.playback = 'stopped';
     this.activePlaylistId = 'festival-set-dusk';
@@ -309,12 +361,11 @@ class PlaylistStore {
     }
   }
 
-  #clearTimer(): void {
-    if (this.#timer !== null) {
-      clearTimeout(this.#timer);
-      this.#timer = null;
+  #clearSchedule(): void {
+    if (this.schedule.kind !== 'idle') {
+      clearTimeout(this.schedule.timerId);
+      this.schedule = { kind: 'idle' };
     }
-    this.#awaitingBeatQuantize = false;
   }
 
   #advanceToNextCue(): void {
@@ -346,30 +397,33 @@ class PlaylistStore {
   }
 
   #scheduleNextCue(current: CueFixture): void {
-    this.#clearTimer();
+    this.#clearSchedule();
     if (this.playback !== 'playing' || !this.autoAdvance) return;
 
     const delayMs = parseCueDurationMs(current.duration);
-    this.#timer = setTimeout(() => {
-      this.#timer = null;
+    const cueTimerId = setTimeout(() => {
+      this.schedule = { kind: 'idle' };
       if (this.playback !== 'playing' || !this.autoAdvance) return;
 
       if (this.quantizeToBeat) {
-        const quantizeWaitMs = computeBeatQuantizeWaitMs(readLiveBpm(), Date.now());
+        const beatClock = readLiveBeatClock();
+        const quantizeWaitMs = beatClock
+          ? computeBeatQuantizeWaitMs(beatClock.bpm, beatClock.beatPhase)
+          : 0;
         if (quantizeWaitMs > 0) {
-          this.#awaitingBeatQuantize = true;
-          this.#timer = setTimeout(() => {
-            this.#timer = null;
-            this.#awaitingBeatQuantize = false;
+          const beatTimerId = setTimeout(() => {
+            this.schedule = { kind: 'idle' };
             if (this.playback !== 'playing' || !this.autoAdvance) return;
             this.#advanceToNextCue();
           }, quantizeWaitMs);
+          this.schedule = { kind: 'awaiting_beat', timerId: beatTimerId };
           return;
         }
       }
 
       this.#advanceToNextCue();
     }, delayMs);
+    this.schedule = { kind: 'cue_timer', timerId: cueTimerId };
   }
 
   #persist(): void {
@@ -386,6 +440,7 @@ export const playlistStore = new PlaylistStore();
 
 registerStateMachine('playlist', () => ({
   playback: playlistStore.playback,
+  schedule: playlistStore.schedule.kind,
   position: playlistStore.position,
   activePlaylistId: playlistStore.activePlaylistId,
   activeCueIndex: playlistStore.activeCueIndex,

@@ -235,6 +235,20 @@ describe('Patch view', () => {
     await fireEvent.click(unrouteBtn);
     expect(queryByText('MIDI · CC 14')).toBeNull();
     expect(getAllByText('no source').length).toBe(2);
+    // Dead `+ route` buttons are honestly disabled and labeled as planned.
+    const routeBtns = document.querySelectorAll('.patch__inspector-source--empty button');
+    expect(routeBtns.length).toBe(2);
+    for (const btn of routeBtns) {
+      expect(btn).toBeDisabled();
+      expect(btn.textContent).toContain('planned');
+    }
+  });
+
+  it('displays an honest preview-layout note clarifying the node graph vs live modulation engine', () => {
+    const { getByRole } = render(Patch);
+    const note = getByRole('note');
+    expect(note.textContent).toContain('Preview node-graph layout');
+    expect(note.textContent).toContain('Live Modulation');
   });
 
   it('live modulation bar toggles running state and route enable flags', async () => {

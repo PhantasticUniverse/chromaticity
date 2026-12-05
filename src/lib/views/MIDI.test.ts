@@ -36,9 +36,7 @@ import {
   BPM_SYNC_SOURCES,
   MIDI_CAPABILITY,
   MIDI_DEVICES,
-  MIDI_HISTORY_FIXTURE,
   MIDI_LEARN_FIXTURE,
-  MIDI_MTC,
   MIDI_ROWS_BY_TAB,
   MIDI_SNAP_SLOTS,
   MIDI_TABS,
@@ -295,11 +293,11 @@ describe('MIDI view', () => {
     expect(lastDown?.disabled).toBe(true);
   });
 
-  it('renders the MTC readout panel with honest idle timecode when no MIDI devices are connected', () => {
+  it('renders the MTC readout panel honestly as Planned without fake uniform claims', () => {
     const { container, getByText } = render(MIDI);
     expect(getByText('00:00:00:00')).toBeInTheDocument();
-    expect(container.querySelector('.midi__mtc-fps')?.textContent?.trim()).toBe('idle');
-    expect(container.querySelector('.midi__mtc-uniform')?.textContent).toBe(MIDI_MTC.uniformName);
+    expect(container.querySelector('.midi__mtc-fps')?.textContent?.trim()).toBe('planned');
+    expect(container.textContent).not.toContain('chroma_Timecode');
   });
 
   it('renders the Virtual Pad with the selected device dimensions (Launchpad X = 8×8 = 64 cells)', () => {
@@ -628,11 +626,11 @@ describe('MIDI view', () => {
     }
   });
 
-  it('MTC panel exposes the canonical assembly-state prose alongside the uniform name', () => {
+  it('MTC panel honestly labels quarter-frame MTC as Planned', () => {
     const { container } = render(MIDI);
     const prose = container.querySelector('.midi__mtc-prose');
-    expect(prose?.textContent).toContain('idle');
-    expect(prose?.textContent).toContain(MIDI_MTC.uniformName);
+    expect(prose?.textContent).toContain('Planned');
+    expect(prose?.textContent).not.toContain('chroma_Timecode');
   });
 
   it('Virtual Pad controller select lists every pad-capable fixture device (and only those)', () => {
@@ -688,18 +686,48 @@ describe('MIDI view', () => {
     });
   });
 
-  it('learn-mode history strip renders one row per history fixture entry under reduced motion', async () => {
+  it('learn-mode history strip shows honest waiting state in Tauri mode and records only real captures', async () => {
+    isTauriMock.mockReturnValue(true);
     const { container, getByRole } = render(MIDI);
+    await waitFor(() => expect(midiStore.devices.length).toBeGreaterThan(0));
     await fireEvent.click(getByRole('button', { name: /Click to map/ }));
-    // Reduced-motion default short-circuits the live ring buffer to the
-    // static fixture (5 entries).
+    await waitFor(() => {
+      expect(midiLearnStore.machine.kind).toBe('listening');
+      const empty = container.querySelector('.midi__history .midi__history-empty');
+      expect(empty?.textContent).toContain('Waiting for real MIDI input...');
+      expect(container.querySelectorAll('.midi__history .midi__history-row').length).toBe(0);
+    });
+
+    // Inject a real captured MIDI learn event — history strip shows it without any fake fixtures.
+    midiLearnStore.machine = {
+      kind: 'captured',
+      portId: 'input-0',
+      payload: {
+        port_id: 'input-0',
+        raw_bytes: [0xb0, 74, 96],
+        kind: 'ControlChange',
+        channel: 1,
+        note_or_cc: 74,
+        velocity_or_value: 96,
+      },
+    };
     await waitFor(() => {
       const histRows = container.querySelectorAll('.midi__history .midi__history-row');
-      expect(histRows.length).toBe(MIDI_HISTORY_FIXTURE.length);
-      expect(histRows.length).toBe(5);
-      // First row is the head row (most recent in the live model, even for
-      // the static seed since the fixture is ordered newest-first).
+      expect(histRows.length).toBe(1);
       expect(histRows[0]?.classList.contains('midi__history-row--head')).toBe(true);
+      expect(histRows[0]?.textContent).toContain('control change 74');
+      expect(histRows[0]?.textContent).toContain('input-0');
+    });
+  });
+
+  it('learn-mode history strip shows labeled browser-preview notice outside Tauri without fake spoofing', async () => {
+    isTauriMock.mockReturnValue(false);
+    const { container, getByRole } = render(MIDI);
+    await fireEvent.click(getByRole('button', { name: /Click to map/ }));
+    await waitFor(() => {
+      const empty = container.querySelector('.midi__history .midi__history-empty');
+      expect(empty?.textContent).toContain('Browser preview');
+      expect(container.querySelectorAll('.midi__history .midi__history-row').length).toBe(0);
     });
   });
 

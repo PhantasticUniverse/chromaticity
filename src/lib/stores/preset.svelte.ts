@@ -16,6 +16,12 @@ class PresetStore {
   /** Active preset id reported by the engine, or `null` when none recalled. */
   activeId: PresetId | null = $state(null);
 
+  /** Set of preset slot ids that currently hold a saved control snapshot. */
+  savedIds: ReadonlySet<PresetId> = $state(new Set());
+
+  /** Most recently cleared preset slot id (for explicit Alt-click clear feedback). */
+  lastClearedId: PresetId | null = $state(null);
+
   /** Current async lifecycle phase for observability. */
   phase: PresetStorePhase = $state('idle');
 
@@ -23,7 +29,7 @@ class PresetStore {
   #reqSeq = 0;
 
   /**
-   * Read the engine's current active preset and update `activeId`.
+   * Read the engine's current active preset and saved slot ids.
    * Used for mount-time hydration and as the post-commit read-back
    * step inside `recall()` / `save()`.
    */
@@ -35,6 +41,16 @@ class PresetStore {
       const id = await invoke<PresetId | null>('active_preset');
       if (reqSeq !== this.#reqSeq) return;
       this.activeId = id;
+      try {
+        const saved = await invoke<PresetId[]>('list_saved_presets');
+        if (reqSeq !== this.#reqSeq) return;
+        if (Array.isArray(saved)) {
+          this.savedIds = new Set(saved);
+        }
+      } catch {
+        // Swallow — `list_saved_presets` may be unavailable outside Tauri
+        // or in partial test mocks; keep existing `savedIds`.
+      }
     } catch {
       // Swallow — no Tauri runtime available; `activeId` stays at
       // its previous value and consumers fall back to the default
@@ -60,6 +76,7 @@ class PresetStore {
       const active = await invoke<PresetId | null>('active_preset');
       if (reqSeq !== this.#reqSeq) return;
       this.activeId = active;
+      this.lastClearedId = null;
     } catch {
       // Swallow — no Tauri runtime available; `activeId` stays at
       // its previous value. Vite dev / vitest jsdom both hit this
@@ -84,6 +101,8 @@ class PresetStore {
       const { invoke } = await import('@tauri-apps/api/core');
       await invoke<void>('save_preset', { id });
       if (reqSeq !== this.#reqSeq) return;
+      this.savedIds = new Set([...this.savedIds, id]);
+      this.lastClearedId = null;
       const active = await invoke<PresetId | null>('active_preset');
       if (reqSeq !== this.#reqSeq) return;
       this.activeId = active;
@@ -99,10 +118,10 @@ class PresetStore {
   }
 
   /**
-   * Milestone 5d — clear preset slot `id` via `clear_preset` and
-   * perform a post-commit `active_preset` read-back so `activeId`
-   * reflects the engine's updated active slot (e.g. `null` if the
-   * cleared slot was active).
+   * Milestone 5d — clear preset slot `id` via `clear_preset`, remove it
+   * from `savedIds`, and perform post-commit `active_preset` and
+   * `list_saved_presets` read-backs so the UI reflects the engine's
+   * updated state.
    */
   async clear(id: PresetId): Promise<void> {
     const reqSeq = ++this.#reqSeq;
@@ -111,9 +130,20 @@ class PresetStore {
       const { invoke } = await import('@tauri-apps/api/core');
       await invoke<boolean>('clear_preset', { id });
       if (reqSeq !== this.#reqSeq) return;
+      this.savedIds = new Set([...this.savedIds].filter((savedId) => savedId !== id));
+      this.lastClearedId = id;
       const active = await invoke<PresetId | null>('active_preset');
       if (reqSeq !== this.#reqSeq) return;
       this.activeId = active;
+      try {
+        const saved = await invoke<PresetId[]>('list_saved_presets');
+        if (reqSeq !== this.#reqSeq) return;
+        if (Array.isArray(saved)) {
+          this.savedIds = new Set(saved);
+        }
+      } catch {
+        // Swallow — keep the optimistic removal when `list_saved_presets` is unavailable.
+      }
     } catch {
       // Swallow — no Tauri runtime available; `activeId` stays at
       // its previous value. Vite dev / vitest jsdom both hit this
@@ -130,6 +160,8 @@ class PresetStore {
     this.#reqSeq += 1;
     this.phase = 'idle';
     this.activeId = null;
+    this.savedIds = new Set();
+    this.lastClearedId = null;
   }
 }
 
@@ -138,4 +170,5 @@ export const presetStore = new PresetStore();
 registerStateMachine('preset', () => ({
   state: presetStore.phase,
   activeId: presetStore.activeId,
+  savedCount: presetStore.savedIds.size,
 }));

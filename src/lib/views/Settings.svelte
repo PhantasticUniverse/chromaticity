@@ -52,7 +52,6 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   } from '../audio/metering';
   import { HOTKEYS } from '../data/hotkeys';
   import {
-    ABLETON_LINK_PEER_FIXTURE,
     AUDIO_INPUT_DEVICES,
     AUDIO_INPUT_GAIN_DB_RANGE_DB,
     AUDIO_LATENCY_HINTS,
@@ -66,8 +65,6 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     DEFAULT_SCENE_FOLDERS,
     FPS_TARGETS,
     HDR_TARGETS,
-    MIDI_CLOCK_INPUT_DEVICES,
-    MIDI_CLOCK_OUTPUT_DEVICES,
     MULTI_DISPLAY_MODE_OPTIONS,
     QUANTIZE_TRANSITION_OPTIONS,
     RENDER_SCALE_MAX,
@@ -109,6 +106,12 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import ThemeSwitcher from '../ThemeSwitcher.svelte';
   import { ControlGroup, Fader, Meter, OutputRoutingTile, TabSegment } from '../widgets';
   import SceneStill from '../widgets/SceneStill.svelte';
+
+  const midiClockInputOptions = $derived(
+    midiStore.devices.length > 0
+      ? midiStore.devices.map((d) => ({ id: d.id, label: d.name }))
+      : [{ id: '', label: 'No MIDI inputs detected' }],
+  );
 
   // Wave 2.1 Lane C.3 — persist Audio / Graphics / General settings
   // via the `get_settings` / `set_settings` Tauri IPC handlers.
@@ -1621,52 +1624,42 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           </div>
         </div>
         <div class="settings__field">
-          <span class="settings__label">Ableton Link</span>
+          <span class="settings__label">
+            Ableton Link <span class="settings__planned-badge">(planned)</span>
+          </span>
           <div class="settings__field-row">
             <button
               type="button"
               class="settings__pill-toggle"
-              class:on={tempoSnapshot.ableton_link_enabled}
-              aria-pressed={tempoSnapshot.ableton_link_enabled}
+              aria-pressed="false"
               aria-label="Ableton Link"
-              onclick={() =>
-                settingsStore.update({
-                  tempo: { ableton_link_enabled: !tempoSnapshot.ableton_link_enabled },
-                })}
+              disabled
+              title="Planned — use MIDI Clock 0xF8"
             >
               <span class="settings__pill-thumb"></span>
             </button>
-            <span
-              class="settings__link-pill"
-              data-state={tempoSnapshot.ableton_link_enabled ? 'active' : 'idle'}
-            >
-              <span class="settings__link-dot" aria-hidden="true"></span>
-              {ABLETON_LINK_PEER_FIXTURE.count} peers · {ABLETON_LINK_PEER_FIXTURE.bpm.toFixed(2)}
-              BPM
-            </span>
             <span class="settings__hint settings__hint--inline">
-              sync BPM + phase with Link-enabled apps on the LAN
+              Planned — use MIDI Clock 0xF8
             </span>
           </div>
         </div>
         <div class="settings__field">
-          <span class="settings__label">Start / Stop Sync</span>
+          <span class="settings__label">
+            Start / Stop Sync <span class="settings__planned-badge">(planned)</span>
+          </span>
           <div class="settings__field-row">
             <button
               type="button"
               class="settings__pill-toggle"
-              class:on={tempoSnapshot.start_stop_sync}
-              aria-pressed={tempoSnapshot.start_stop_sync}
+              aria-pressed="false"
               aria-label="Start Stop Sync"
-              onclick={() =>
-                settingsStore.update({
-                  tempo: { start_stop_sync: !tempoSnapshot.start_stop_sync },
-                })}
+              disabled
+              title="Planned — requires Ableton Link"
             >
               <span class="settings__pill-thumb"></span>
             </button>
             <span class="settings__hint settings__hint--inline">
-              follow transport start / stop messages across Link peers
+              Planned — follow transport start / stop messages across Link peers
             </span>
           </div>
         </div>
@@ -1689,48 +1682,41 @@ SPDX-FileCopyrightText: 2026 Chromaticity
             <select
               id="midi-clock-in-device"
               class="settings__select settings__select--compact"
-              value={tempoSnapshot.midi_clock_in_device}
+              value={midiStore.devices.length > 0 ? tempoSnapshot.midi_clock_in_device : ''}
               onchange={(e) =>
                 settingsStore.update({
                   tempo: { midi_clock_in_device: e.currentTarget.value },
                 })}
-              disabled={!tempoSnapshot.midi_clock_in_enabled}
+              disabled={!tempoSnapshot.midi_clock_in_enabled || midiStore.devices.length === 0}
             >
-              {#each MIDI_CLOCK_INPUT_DEVICES as opt (opt.id)}
+              {#each midiClockInputOptions as opt (opt.id)}
                 <option value={opt.id}>{opt.label}</option>
               {/each}
             </select>
           </div>
         </div>
         <div class="settings__field">
-          <label for="midi-clock-out-device" class="settings__label">MIDI Clock Output</label>
+          <label for="midi-clock-out-device" class="settings__label">
+            MIDI Clock Output <span class="settings__planned-badge">(planned)</span>
+          </label>
           <div class="settings__field-row">
             <button
               type="button"
               class="settings__pill-toggle"
-              class:on={tempoSnapshot.midi_clock_out_enabled}
-              aria-pressed={tempoSnapshot.midi_clock_out_enabled}
+              aria-pressed="false"
               aria-label="MIDI Clock Output"
-              onclick={() =>
-                settingsStore.update({
-                  tempo: { midi_clock_out_enabled: !tempoSnapshot.midi_clock_out_enabled },
-                })}
+              disabled
+              title="Planned — MIDI backend is currently input-only"
             >
               <span class="settings__pill-thumb"></span>
             </button>
             <select
               id="midi-clock-out-device"
               class="settings__select settings__select--compact"
-              value={tempoSnapshot.midi_clock_out_device}
-              onchange={(e) =>
-                settingsStore.update({
-                  tempo: { midi_clock_out_device: e.currentTarget.value },
-                })}
-              disabled={!tempoSnapshot.midi_clock_out_enabled}
+              value=""
+              disabled
             >
-              {#each MIDI_CLOCK_OUTPUT_DEVICES as opt (opt.id)}
-                <option value={opt.id}>{opt.label}</option>
-              {/each}
+              <option value="">Planned — input-only MIDI backend</option>
             </select>
           </div>
         </div>
@@ -2732,33 +2718,18 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     margin-left: 2px;
   }
 
-  /* ----- W40 Ableton Link peer pill ----- */
-  .settings__link-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-xs);
-    padding: 2px var(--space-sm);
-    background: var(--color-bg-3);
-    color: var(--color-text-1);
+  /* ----- Planned-feature badge & disabled pill toggle ----- */
+  .settings__planned-badge {
+    margin-left: var(--space-xs);
+    color: var(--color-text-3);
     font-family: var(--font-family-mono);
-    font-size: var(--font-size-mono-sm);
-    border-radius: var(--radius-full);
-    border: 1px solid var(--color-line-2);
+    font-size: var(--font-size-caps-sm);
+    font-weight: var(--font-weight-body);
+    letter-spacing: 0.04em;
   }
-  .settings__link-pill[data-state='active'] {
-    color: var(--color-signal-cyan);
-    border-color: color-mix(in oklab, var(--color-signal-cyan) 60%, transparent);
-  }
-  .settings__link-dot {
-    display: inline-block;
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--color-text-3);
-  }
-  .settings__link-pill[data-state='active'] .settings__link-dot {
-    background: var(--color-signal-cyan);
-    box-shadow: 0 0 0 2px color-mix(in oklab, var(--color-signal-cyan) 25%, transparent);
+  .settings__pill-toggle:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 
   .settings__bpm-sensitivity {

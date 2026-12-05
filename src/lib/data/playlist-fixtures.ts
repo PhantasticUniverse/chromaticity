@@ -27,6 +27,8 @@
  * W14+ extends the fixture set or wires real persistence.
  */
 
+import { BUNDLED_LIBRARY_CATALOG } from './bundled-library-catalog';
+
 export interface PlaylistFixture {
   readonly id: string;
   readonly name: string;
@@ -67,32 +69,16 @@ export interface CueFixture {
   readonly cp2: readonly [number, number];
   readonly snap: CueSnapDivisor;
   readonly controlPreset: string;
+  readonly preset?: number | string;
   readonly trigger: CueTrigger;
 }
 
 /**
- * W35 stub option lists for the inspector edit-mode dropdowns. These are
- * fixture lists, not the canonical scene / preset registries — those live
- * runtime-side and arrive with the Phase-3 cue persistence work. The lists
- * here cover (a) every value already present in `FESTIVAL_SET_CUES` so the
- * default-selected option always matches the cue's stored value, plus
- * (b) a small set of stub additions to make the dropdown actionable in
- * the W35 UX preview.
+ * Bundled scene titles derived directly from `BUNDLED_LIBRARY_CATALOG` so
+ * every selectable scene in the Playlist inspector resolves to a real
+ * `.chroma` package.
  */
-export const SCENE_OPTIONS: readonly string[] = [
-  'Quicksand',
-  'Glob',
-  'Glitch',
-  'GPU_Melter',
-  'Glassier',
-  'Churning',
-  'Hex Array',
-  'Ink Shot',
-  'MyxoplASM',
-  'Sun_Set',
-  'Plasma Field',
-  'Wireframe Globe',
-];
+export const SCENE_OPTIONS: readonly string[] = BUNDLED_LIBRARY_CATALOG.map((card) => card.title);
 
 export const CONTROL_PRESET_OPTIONS: readonly string[] = [
   'default',
@@ -131,7 +117,7 @@ export const FESTIVAL_SET_CUES: readonly CueFixture[] = [
   {
     index: 1,
     name: 'Intro Drift',
-    scene: 'Quicksand',
+    scene: 'Wind-Carved Dunes',
     duration: '02:30',
     crossfade: '06.4s',
     transition: 'fade',
@@ -144,7 +130,7 @@ export const FESTIVAL_SET_CUES: readonly CueFixture[] = [
   {
     index: 2,
     name: 'Boring',
-    scene: 'Glob',
+    scene: 'Psy Liquid Opal Flow',
     duration: '02:00',
     crossfade: '06.4s',
     transition: 'fade',
@@ -157,7 +143,7 @@ export const FESTIVAL_SET_CUES: readonly CueFixture[] = [
   {
     index: 3,
     name: 'First Drop',
-    scene: 'Glitch',
+    scene: 'Cyber Filament Loom',
     duration: '03:30',
     crossfade: '04.8s',
     transition: 'fade',
@@ -170,7 +156,7 @@ export const FESTIVAL_SET_CUES: readonly CueFixture[] = [
   {
     index: 4,
     name: 'Peak',
-    scene: 'GPU_Melter',
+    scene: 'Quantum Ferro-Chromatic Singularity',
     duration: '02:30',
     crossfade: '04.8s',
     transition: 'snap',
@@ -183,7 +169,7 @@ export const FESTIVAL_SET_CUES: readonly CueFixture[] = [
   {
     index: 5,
     name: 'Release',
-    scene: 'Glassier',
+    scene: 'Dyson Prismatic Lotus',
     duration: '03:30',
     crossfade: '04.8s',
     transition: 'fade',
@@ -196,7 +182,7 @@ export const FESTIVAL_SET_CUES: readonly CueFixture[] = [
   {
     index: 6,
     name: 'Plateau',
-    scene: 'Churning',
+    scene: 'Alien Ferrofluid Crown',
     duration: '04:30',
     crossfade: '04.8s',
     transition: 'fade',
@@ -209,7 +195,7 @@ export const FESTIVAL_SET_CUES: readonly CueFixture[] = [
   {
     index: 7,
     name: 'Callback',
-    scene: 'Hex Array',
+    scene: 'Dichroic Monolith',
     duration: '03:30',
     crossfade: '04.8s',
     transition: 'snap',
@@ -222,7 +208,7 @@ export const FESTIVAL_SET_CUES: readonly CueFixture[] = [
   {
     index: 8,
     name: 'Ink Slam',
-    scene: 'Ink Shot',
+    scene: 'Showdown Black Hole',
     duration: '02:30',
     crossfade: '04.8s',
     transition: 'cut',
@@ -235,7 +221,7 @@ export const FESTIVAL_SET_CUES: readonly CueFixture[] = [
   {
     index: 9,
     name: 'Second Drop',
-    scene: 'MyxoplASM',
+    scene: 'Kerr Holographic Orrery',
     duration: '04:30',
     crossfade: '04.8s',
     transition: 'fade',
@@ -248,7 +234,7 @@ export const FESTIVAL_SET_CUES: readonly CueFixture[] = [
   {
     index: 10,
     name: 'Cooldown',
-    scene: 'Sun_Set',
+    scene: 'Bioluminescent Alien Reef',
     duration: '02:00',
     crossfade: '06.4s',
     transition: 'fade',

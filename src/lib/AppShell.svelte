@@ -439,10 +439,10 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }
 
   $effect(() => {
-    void capabilitiesStore.refreshFromEngine();
-    if (midiBindingsStore.bindings.length > 0) {
+    untrack(() => {
+      void capabilitiesStore.refreshFromEngine();
       void midiBindingsStore.startListening();
-    }
+    });
     void (async () => {
       try {
         const { invoke } = await import('@tauri-apps/api/core');

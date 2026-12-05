@@ -29,15 +29,21 @@ describe('presetStore', () => {
     vi.restoreAllMocks();
   });
 
-  it('refresh() invokes active_preset and stores the returned id', async () => {
-    invokeMock.mockResolvedValueOnce(7);
+  it('refresh() invokes active_preset and list_saved_presets and stores returned state', async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'active_preset') return 7;
+      if (cmd === 'list_saved_presets') return [2, 7, 11];
+      throw new Error(`unhandled-${cmd}`);
+    });
     const { presetStore } = await import('./preset.svelte');
     presetStore.reset();
 
     await presetStore.refresh();
 
     expect(invokeMock).toHaveBeenCalledWith('active_preset');
+    expect(invokeMock).toHaveBeenCalledWith('list_saved_presets');
     expect(presetStore.activeId).toBe(7);
+    expect([...presetStore.savedIds]).toEqual([2, 7, 11]);
   });
 
   it('refresh() stores null when the engine reports no active preset', async () => {
@@ -118,6 +124,7 @@ describe('presetStore', () => {
     expect(calls[0]).toEqual(['save_preset', { id: 4 }]);
     expect(calls[1]?.[0]).toBe('active_preset');
     expect(presetStore.activeId).toBe(4);
+    expect(presetStore.savedIds.has(4)).toBe(true);
   });
 
   it('save() swallows invoke rejection and leaves activeId unchanged', async () => {
@@ -129,7 +136,7 @@ describe('presetStore', () => {
     expect(presetStore.activeId).toBeNull();
   });
 
-  it('clear() invokes clear_preset with id then refreshes activeId', async () => {
+  it('clear() invokes clear_preset with id then refreshes activeId and list_saved_presets', async () => {
     const calls: Array<[string, unknown]> = [];
     invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
       calls.push([cmd, args]);
@@ -138,6 +145,9 @@ describe('presetStore', () => {
       if (cmd === 'active_preset') {
         return calls.some(([c]) => c === 'clear_preset') ? null : 6;
       }
+      if (cmd === 'list_saved_presets') {
+        return calls.some(([c]) => c === 'clear_preset') ? [] : [6];
+      }
       throw new Error(`unhandled-${cmd}`);
     });
     const { presetStore } = await import('./preset.svelte');
@@ -145,14 +155,18 @@ describe('presetStore', () => {
 
     await presetStore.save(6);
     expect(presetStore.activeId).toBe(6);
+    expect(presetStore.savedIds.has(6)).toBe(true);
 
     calls.length = 0;
     await presetStore.clear(6);
 
-    expect(calls.length).toBe(2);
+    expect(calls.length).toBe(3);
     expect(calls[0]).toEqual(['clear_preset', { id: 6 }]);
     expect(calls[1]?.[0]).toBe('active_preset');
+    expect(calls[2]?.[0]).toBe('list_saved_presets');
     expect(presetStore.activeId).toBeNull();
+    expect(presetStore.savedIds.has(6)).toBe(false);
+    expect(presetStore.lastClearedId).toBe(6);
     expect(presetStore.phase).toBe('idle');
   });
 
@@ -216,6 +230,7 @@ describe('presetStore', () => {
     expect(inspectAllStateMachines().preset).toEqual({
       state: 'idle',
       activeId: 7,
+      savedCount: 0,
     });
   });
 });

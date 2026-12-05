@@ -142,21 +142,58 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   let selectedDisplay = $state<string>(DISPLAY_AUTO);
   let outputStatus = $state<OutputWindowStatus | null>(null);
 
+  // Explicit discriminated unions for active hardware probe lifecycles
+  // (zero loose booleans or untracked timers/unlisten handles).
+  type WebcamProbeState =
+    | { readonly kind: 'idle' }
+    | { readonly kind: 'starting'; readonly seq: number }
+    | { readonly kind: 'active'; readonly seq: number; readonly stream: MediaStream }
+    | { readonly kind: 'error'; readonly message: string };
+
+  type MidiProbeState =
+    | { readonly kind: 'idle' }
+    | { readonly kind: 'starting'; readonly seq: number; readonly unlisten: UnlistenFn | null }
+    | {
+        readonly kind: 'listening';
+        readonly seq: number;
+        readonly portId: string;
+        readonly unlisten: UnlistenFn;
+      };
+
+  type RecordingProbeState =
+    | { readonly kind: 'idle' }
+    | { readonly kind: 'starting'; readonly seq: number }
+    | {
+        readonly kind: 'recording';
+        readonly seq: number;
+        readonly timerId: ReturnType<typeof setTimeout> | null;
+        readonly cancelWait: (() => void) | null;
+      }
+    | { readonly kind: 'stopping'; readonly seq: number };
+
   // Step 3: Camera & Media state
   let cameras = $state<readonly CameraDevicePayload[]>([]);
   let compositorCaps = $state<CompositorCapabilitiesDto | null>(null);
   let webcamPreviewEl: HTMLVideoElement | undefined = $state();
-  let webcamPreviewActive = $state<boolean>(false);
-  let webcamError = $state<string | null>(null);
-  let activeMediaStream: MediaStream | null = null;
+  let webcamProbe = $state<WebcamProbeState>({ kind: 'idle' });
+  const webcamPreviewActive = $derived(webcamProbe.kind === 'active');
+  const webcamError = $derived(webcamProbe.kind === 'error' ? webcamProbe.message : null);
+
+  function readWebcamProbe(): WebcamProbeState {
+    return webcamProbe;
+  }
 
   // Step 4: MIDI & Clock state
   let midiDevices = $state<readonly MidiDevicePayload[]>([]);
   let selectedMidiPortId = $state<string>('');
-  let midiLearnActive = $state<boolean>(false);
+  let midiProbe = $state<MidiProbeState>({ kind: 'idle' });
+  const midiLearnActive = $derived(midiProbe.kind !== 'idle');
   let lastMidiLearnSummary = $state<string | null>(null);
   let clockStatus = $state<ClockSyncStatusDto | null>(null);
-  let midiLearnUnlisten: UnlistenFn | null = null;
+
+  function readMidiProbe(): MidiProbeState {
+    return midiProbe;
+  }
 
   // Step 5: OSC & Show Control state
   let oscLocalIp = $state<string>('127.0.0.1');
@@ -176,8 +213,12 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   let streamStatus = $state<StreamStatusDto | null>(null);
   let twitchIngestUrl = $state<string>('rtmps://live.twitch.tv/app');
   let twitchStreamKey = $state<string>('');
-  let recordingTestActive = $state<boolean>(false);
-  let recordingTimer: ReturnType<typeof setTimeout> | null = null;
+  let recordingProbe = $state<RecordingProbeState>({ kind: 'idle' });
+  const recordingTestActive = $derived(recordingProbe.kind !== 'idle');
+
+  function readRecordingProbe(): RecordingProbeState {
+    return recordingProbe;
+  }
 
   // Derived audio level readouts
   const liveAudioRms = $derived(audioSnapshotStore.snapshot?.rms ?? 0);
@@ -185,45 +226,46 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   const liveAudioDegraded = $derived(audioSnapshotStore.snapshot?.degraded ?? false);
 
   function stopActiveWebcamPreview(): void {
-    if (activeMediaStream) {
-      for (const track of activeMediaStream.getTracks()) {
+    const current = webcamProbe;
+    if (current.kind === 'active') {
+      for (const track of current.stream.getTracks()) {
         track.stop();
       }
-      activeMediaStream = null;
     }
     if (webcamPreviewEl) {
       webcamPreviewEl.srcObject = null;
     }
-    webcamPreviewActive = false;
+    webcamProbe = { kind: 'idle' };
   }
 
   async function stopActiveMidiLearn(): Promise<void> {
-    if (midiLearnUnlisten) {
-      midiLearnUnlisten();
-      midiLearnUnlisten = null;
+    const current = midiProbe;
+    if (current.kind === 'idle') return;
+    midiProbe = { kind: 'idle' };
+    if (current.unlisten) {
+      current.unlisten();
     }
-    if (midiLearnActive) {
-      midiLearnActive = false;
-      if (isTauri()) {
-        try {
-          await stopMidiLearn();
-        } catch {
-          // Best-effort cleanup on exit.
-        }
+    if (current.kind === 'listening' && isTauri()) {
+      try {
+        await stopMidiLearn();
+      } catch {
+        // Best-effort cleanup on exit.
       }
     }
   }
 
   async function stopActiveRecordingTest(): Promise<void> {
-    if (recordingTimer !== null) {
-      clearTimeout(recordingTimer);
-      recordingTimer = null;
-    }
-    if (recordingTestActive) {
-      recordingTestActive = false;
-      if (isTauri()) {
-        await stopRecording();
+    const current = recordingProbe;
+    if (current.kind === 'idle') return;
+    if (current.kind === 'recording') {
+      if (current.timerId !== null) {
+        clearTimeout(current.timerId);
       }
+      current.cancelWait?.();
+    }
+    recordingProbe = { kind: 'idle' };
+    if (current.kind === 'recording' && isTauri()) {
+      await stopRecording();
     }
   }
 
@@ -542,22 +584,37 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }
 
   async function toggleWebcamPreview(): Promise<void> {
-    if (webcamPreviewActive) {
+    if (webcamProbe.kind === 'active' || webcamProbe.kind === 'starting') {
       stopActiveWebcamPreview();
       return;
     }
-    webcamError = null;
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      webcamError = 'Browser MediaDevices API is unavailable in this environment.';
+      webcamProbe = {
+        kind: 'error',
+        message: 'Browser MediaDevices API is unavailable in this environment.',
+      };
       return;
     }
+    const runSeq = setupWizardStore.currentRunSeq;
+    webcamProbe = { kind: 'starting', seq: runSeq };
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
-      activeMediaStream = stream;
-      webcamPreviewActive = true;
+      const postWebcam = readWebcamProbe();
+      if (
+        runSeq !== setupWizardStore.currentRunSeq ||
+        postWebcam.kind !== 'starting' ||
+        postWebcam.seq !== runSeq
+      ) {
+        for (const track of stream.getTracks()) {
+          track.stop();
+        }
+        return;
+      }
+      webcamProbe = { kind: 'active', seq: runSeq, stream };
       queueMicrotask(() => {
-        if (webcamPreviewEl && activeMediaStream) {
-          webcamPreviewEl.srcObject = activeMediaStream;
+        const curWebcam = readWebcamProbe();
+        if (webcamPreviewEl && curWebcam.kind === 'active') {
+          webcamPreviewEl.srcObject = curWebcam.stream;
         }
       });
       setupWizardStore.setStepOutcomeDirect('camera_media', {
@@ -565,7 +622,18 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         summary: 'Live webcam preview verified (tracks release automatically on step exit).',
       });
     } catch (err: unknown) {
-      webcamError = err instanceof Error ? err.message : String(err);
+      const errWebcam = readWebcamProbe();
+      if (
+        runSeq !== setupWizardStore.currentRunSeq ||
+        errWebcam.kind !== 'starting' ||
+        errWebcam.seq !== runSeq
+      ) {
+        return;
+      }
+      webcamProbe = {
+        kind: 'error',
+        message: err instanceof Error ? err.message : String(err),
+      };
     }
   }
 
@@ -619,7 +687,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }
 
   async function toggleMidiLearn(): Promise<void> {
-    if (midiLearnActive) {
+    if (midiProbe.kind !== 'idle') {
       await stopActiveMidiLearn();
       return;
     }
@@ -627,9 +695,13 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       lastMidiLearnSummary = 'Desktop Preview Mode — MIDI Learn requires native desktop runtime.';
       return;
     }
+    const runSeq = setupWizardStore.currentRunSeq;
     const portId = selectedMidiPortId || midiDevices[0]?.id || 'input-0';
+    midiProbe = { kind: 'starting', seq: runSeq, unlisten: null };
+    let safeUnlisten: UnlistenFn | null = null;
     try {
-      midiLearnUnlisten = await listen<unknown>(MIDI_LEARN_EVENT, (event) => {
+      const rawUnlisten = await listen<unknown>(MIDI_LEARN_EVENT, (event) => {
+        if (runSeq !== setupWizardStore.currentRunSeq) return;
         const detail =
           typeof event.payload === 'string' ? event.payload : JSON.stringify(event.payload);
         lastMidiLearnSummary = `Received MIDI Learn event: ${detail}`;
@@ -639,12 +711,49 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         });
         void stopActiveMidiLearn();
       });
+      let unlistened = false;
+      safeUnlisten = () => {
+        if (unlistened) return;
+        unlistened = true;
+        rawUnlisten();
+      };
+      const postListen = readMidiProbe();
+      if (
+        runSeq !== setupWizardStore.currentRunSeq ||
+        postListen.kind !== 'starting' ||
+        postListen.seq !== runSeq
+      ) {
+        safeUnlisten();
+        return;
+      }
+      midiProbe = { kind: 'starting', seq: runSeq, unlisten: safeUnlisten };
+
       await startMidiLearn(portId);
-      midiLearnActive = true;
+      const postStart = readMidiProbe();
+      if (
+        runSeq !== setupWizardStore.currentRunSeq ||
+        postStart.kind !== 'starting' ||
+        postStart.seq !== runSeq
+      ) {
+        safeUnlisten();
+        try {
+          await stopMidiLearn();
+        } catch {
+          // Best-effort cleanup when wizard closed or stepped away mid-IPC.
+        }
+        return;
+      }
+      midiProbe = { kind: 'listening', seq: runSeq, portId, unlisten: safeUnlisten };
       lastMidiLearnSummary = `Listening on ${portId} — move a hardware knob or fader…`;
     } catch (err: unknown) {
-      lastMidiLearnSummary = err instanceof Error ? err.message : String(err);
-      await stopActiveMidiLearn();
+      safeUnlisten?.();
+      const errMidi = readMidiProbe();
+      if (errMidi.kind !== 'idle' && errMidi.seq === runSeq) {
+        midiProbe = { kind: 'idle' };
+      }
+      if (runSeq === setupWizardStore.currentRunSeq) {
+        lastMidiLearnSummary = err instanceof Error ? err.message : String(err);
+      }
     }
   }
 
@@ -797,44 +906,89 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       });
       return;
     }
+    recordingProbe = { kind: 'starting', seq };
     try {
       const started = await startRecording();
-      if (seq !== setupWizardStore.currentRunSeq) return;
+      const postStartRec = readRecordingProbe();
+      if (
+        seq !== setupWizardStore.currentRunSeq ||
+        postStartRec.kind !== 'starting' ||
+        postStartRec.seq !== seq
+      ) {
+        if (started) {
+          await stopRecording();
+        }
+        const afterStop = readRecordingProbe();
+        if (afterStop.kind !== 'idle' && afterStop.seq === seq) {
+          recordingProbe = { kind: 'idle' };
+        }
+        return;
+      }
       if (!started) {
+        recordingProbe = { kind: 'idle' };
         setupWizardStore.resolveStepOutcome('broadcast_rec', seq, {
           status: 'failed',
           error: 'start_recording returned null.',
         });
         return;
       }
-      recordingTestActive = true;
       await new Promise<void>((resolve) => {
-        recordingTimer = setTimeout(() => {
-          recordingTimer = null;
+        const timerId = setTimeout(() => {
+          const curRec = readRecordingProbe();
+          if (curRec.kind === 'recording' && curRec.seq === seq) {
+            recordingProbe = { kind: 'recording', seq, timerId: null, cancelWait: null };
+          }
           resolve();
         }, 3000);
+        recordingProbe = { kind: 'recording', seq, timerId, cancelWait: resolve };
       });
-      if (seq !== setupWizardStore.currentRunSeq) return;
+      const postWaitRec = readRecordingProbe();
+      if (
+        seq !== setupWizardStore.currentRunSeq ||
+        postWaitRec.kind !== 'recording' ||
+        postWaitRec.seq !== seq
+      ) {
+        return;
+      }
+      recordingProbe = { kind: 'stopping', seq };
       const midStatus = await getRecorderStatus();
+      if (seq !== setupWizardStore.currentRunSeq) {
+        await stopRecording();
+        const afterAbort = readRecordingProbe();
+        if (afterAbort.kind !== 'idle' && afterAbort.seq === seq) {
+          recordingProbe = { kind: 'idle' };
+        }
+        return;
+      }
       const stopped = await stopRecording();
-      recordingTestActive = false;
+      const postStopRec = readRecordingProbe();
+      if (postStopRec.kind !== 'idle' && postStopRec.seq === seq) {
+        recordingProbe = { kind: 'idle' };
+      }
       if (seq !== setupWizardStore.currentRunSeq) return;
+      const fragmentsWritten = Math.max(
+        midStatus?.fragments_written ?? 0,
+        stopped?.fragments_written ?? 0,
+      );
       const bytesWritten = Math.max(midStatus?.bytes_written ?? 0, stopped?.bytes_written ?? 0);
-      if (bytesWritten > 0) {
+      if (fragmentsWritten > 0) {
         setupWizardStore.resolveStepOutcome('broadcast_rec', seq, {
           status: 'passed',
-          summary: `3 s crash-safe fMP4 test passed (${bytesWritten} bytes written).`,
+          summary: `3 s crash-safe fMP4 test passed (${fragmentsWritten} fragment(s), ${bytesWritten} bytes written).`,
         });
       } else {
         setupWizardStore.resolveStepOutcome('broadcast_rec', seq, {
           status: 'warned',
           summary:
-            'Recorder started and stopped cleanly, but 0 bytes were written (no active program frames).',
-          remediation: 'Open Mix or Perform so frames flow into the recorder, then re-test.',
+            'Recorder started cleanly, but 0 video frames were pushed during the 3 s window (0 media fragments written).',
+          remediation: 'Open Perform or Mix to feed frames into the recorder, then re-test.',
         });
       }
     } catch (err: unknown) {
-      recordingTestActive = false;
+      const errRec = readRecordingProbe();
+      if (errRec.kind !== 'idle' && errRec.seq === seq) {
+        recordingProbe = { kind: 'idle' };
+      }
       setupWizardStore.resolveStepOutcome('broadcast_rec', seq, {
         status: 'failed',
         error: err instanceof Error ? err.message : String(err),

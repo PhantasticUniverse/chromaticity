@@ -50,7 +50,7 @@ describe('Playlist view (W35 inspector edit-mode)', () => {
     const labelInput = getByLabelText('Cue label') as HTMLInputElement;
     expect(labelInput.value).toBe('First Drop');
     const sceneSelect = getByLabelText('Cue scene') as HTMLSelectElement;
-    expect(sceneSelect.value).toBe('Glitch');
+    expect(sceneSelect.value).toBe('Cyber Filament Loom');
     const durationInput = getByLabelText('Cue duration') as HTMLInputElement;
     expect(durationInput.value).toBe('03:30');
     const triggerSelect = getByLabelText('Cue trigger') as HTMLSelectElement;
@@ -70,7 +70,7 @@ describe('Playlist view (W35 inspector edit-mode)', () => {
     const labelInput = getByLabelText('Cue label') as HTMLInputElement;
     expect(labelInput.value).toBe('Peak');
     const sceneSelect = getByLabelText('Cue scene') as HTMLSelectElement;
-    expect(sceneSelect.value).toBe('GPU_Melter');
+    expect(sceneSelect.value).toBe('Quantum Ferro-Chromatic Singularity');
     const triggerSelect = getByLabelText('Cue trigger') as HTMLSelectElement;
     expect(triggerSelect.value).toBe('beat');
   });

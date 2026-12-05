@@ -69,6 +69,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   //     button, BPM-source reorder, snap-mode separators all render
   //     via the W19 PR3 `Icon.svelte` primitive (`x` / `link` / `bang`
   //     / `settings` / `caret` / `chevron`) per `views/midi.jsx`.
+  import { isTauri } from '@tauri-apps/api/core';
   import { untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
 
@@ -76,17 +77,13 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     BPM_SYNC_SOURCES,
     MIDI_CAPABILITY,
     MIDI_DEVICES,
-    MIDI_HISTORY_FIXTURE,
     MIDI_LEARN_FIXTURE,
-    MIDI_MTC,
     MIDI_ROWS_BY_TAB,
     MIDI_SNAP_SLOTS,
     MIDI_TABS,
     MIDI_TAB_HINTS,
     MPE_BANNER_COPY,
     RELATIVE_ENCODER_MODES,
-    clampWaveformSample,
-    midiLearnWaveformBase,
     type MidiDevice,
     type MidiBindingMode,
     type MidiBindingRow,
@@ -421,99 +418,56 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   // closed-panel CPU is zero.
   const WAVE_W = 100;
   const WAVE_H = 32;
-  const HISTORY_OPTIONS: readonly { readonly msg: string; readonly device: string }[] = [
-    { msg: 'CC 15 MSB', device: 'APC40' },
-    { msg: 'CC 47 LSB', device: 'APC40' },
-    { msg: 'CC 14', device: 'APC40' },
-    { msg: 'Note 42', device: 'LPX' },
-    { msg: 'CC 21', device: 'LPX' },
-  ];
 
-  let liveWaveform = $state<readonly number[]>([...MIDI_LEARN_FIXTURE.waveform]);
-  let liveHistory = $state<readonly MidiHistoryEntry[]>(
-    MIDI_HISTORY_FIXTURE.map((e) => ({ ...e })),
+  let liveWaveform = $state<readonly number[]>(
+    new Array<number>(MIDI_LEARN_FIXTURE.waveform.length).fill(0),
   );
-  let learnReducedMotion = $state<boolean>(false);
-
-  $effect(() => {
-    if (typeof window === 'undefined') return;
-    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
-    learnReducedMotion = mq.matches;
-    const handler = (e: MediaQueryListEvent): void => {
-      learnReducedMotion = e.matches;
-    };
-    mq.addEventListener('change', handler);
-    return () => mq.removeEventListener('change', handler);
-  });
+  let liveHistory = $state<readonly MidiHistoryEntry[]>([]);
+  let historySeq = 0;
 
   $effect(() => {
     if (!learning) return;
-    // Reset to fresh fixture state every time the panel re-opens so
-    // operators see a clean baseline rather than the tail of an old
-    // session.
-    if (learnReducedMotion) {
-      liveWaveform = [...MIDI_LEARN_FIXTURE.waveform];
-      liveHistory = MIDI_HISTORY_FIXTURE.map((e) => ({ ...e }));
-      return;
-    }
-    // Closure-local mirrors so the rAF / setInterval bodies don't read
-    // `$state` (which would self-trigger the effect on each write).
-    const samples = [...MIDI_LEARN_FIXTURE.waveform];
-    let history = MIDI_HISTORY_FIXTURE.map((e) => ({ ...e }));
-    liveWaveform = [...samples];
-    liveHistory = [...history];
+    // Reset to a clean empty baseline whenever learn mode opens — never
+    // inject fake `Math.random()` hardware events in Tauri or browser preview.
+    liveWaveform = new Array<number>(MIDI_LEARN_FIXTURE.waveform.length).fill(0);
+    liveHistory = [];
 
-    let raf = 0;
-    let lastSampleTime = 0;
-    let entryCounter = 1000;
-    const start = performance.now();
-
-    const tick = (now: number): void => {
-      if (now - lastSampleTime > 50) {
-        lastSampleTime = now;
-        // Sweep continues from the fixture's `t = 17 s` tail; using
-        // `Math.random()` for spike + noise matches the bundle.
-        const t = 17 + (now - start) / 1000;
-        const spike = Math.random() < 0.08 ? Math.random() * 0.35 : 0;
-        const noise = (Math.random() - 0.5) * 0.04;
-        samples.shift();
-        samples.push(clampWaveformSample(midiLearnWaveformBase(t) + spike + noise));
-        liveWaveform = [...samples];
-      }
-      raf = requestAnimationFrame(tick);
-    };
-    raf = requestAnimationFrame(tick);
-
-    // Periodic event injection — bundle uses 900ms cadence (3000ms
-    // under reduced motion, but we already short-circuit above).
-    const injectInterval = window.setInterval(() => {
-      const pick =
-        HISTORY_OPTIONS[Math.floor(Math.random() * HISTORY_OPTIONS.length)] ?? HISTORY_OPTIONS[0]!;
-      const val = Math.floor(Math.random() * 128);
-      const next: MidiHistoryEntry = {
-        id: `h-live-${entryCounter++}`,
-        msg: pick.msg,
-        device: pick.device,
-        hex: '0x' + val.toString(16).padStart(2, '0'),
-        value: val,
-        relativeMs: 0,
-      };
-      history = [next, ...history.slice(0, 4)];
-      liveHistory = [...history];
-    }, 900);
-
-    // "ago" label refresh — bundle ticks at 250ms so labels read
-    // smoothly without per-frame DOM thrash.
+    // "ago" label refresh — ticks at 250ms only when real captured events exist.
     const tickInterval = window.setInterval(() => {
-      history = history.map((e, i) => (i === 0 ? e : { ...e, relativeMs: e.relativeMs + 250 }));
-      liveHistory = [...history];
+      const current = untrack(() => liveHistory);
+      if (current.length === 0) return;
+      liveHistory = current.map((e, i) => (i === 0 ? e : { ...e, relativeMs: e.relativeMs + 250 }));
     }, 250);
 
     return () => {
-      cancelAnimationFrame(raf);
-      window.clearInterval(injectInterval);
       window.clearInterval(tickInterval);
     };
+  });
+
+  // Record real `MIDI_LEARN_EVENT` payloads captured by `midiLearnStore`
+  // into the learn-mode history ring buffer and live waveform.
+  $effect(() => {
+    if (midiLearnStore.machine.kind !== 'captured') return;
+    const { portId, payload } = midiLearnStore.machine;
+    const val = payload.velocity_or_value ?? 0;
+    const msg = `${captureKindLabel(payload.kind)}${
+      payload.note_or_cc !== null && payload.note_or_cc !== undefined
+        ? ` ${payload.note_or_cc}`
+        : ''
+    }`;
+    const entry: MidiHistoryEntry = {
+      id: `h-real-${++historySeq}`,
+      msg,
+      device: portId,
+      hex: '0x' + val.toString(16).padStart(2, '0'),
+      value: val,
+      relativeMs: 0,
+    };
+    const prev = untrack(() => liveHistory);
+    liveHistory = [entry, ...prev.slice(0, 4)];
+    const prevWave = untrack(() => liveWaveform);
+    const nextSample = Math.max(0, Math.min(1, val / 127));
+    liveWaveform = [...prevWave.slice(1), nextSample];
   });
 
   const wavePath = $derived.by(() => {
@@ -1151,14 +1105,22 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           <div class="midi__learn-cell">
             <span class="midi__caps">history · last 5</span>
             <ul class="midi__history">
-              {#each liveHistory as entry, i (entry.id)}
-                <li class="midi__history-row" class:midi__history-row--head={i === 0}>
-                  <span class="midi__history-msg mono">{entry.msg}</span>
-                  <span class="midi__history-dev mono">{entry.device}</span>
-                  <span class="midi__history-hex mono">{entry.hex}</span>
-                  <span class="midi__history-ago mono">{relativeMs(entry.relativeMs)}</span>
+              {#if liveHistory.length === 0}
+                <li class="midi__history-empty mono">
+                  {isTauri()
+                    ? 'Waiting for real MIDI input...'
+                    : 'Browser preview — connect a MIDI device in desktop app for live input'}
                 </li>
-              {/each}
+              {:else}
+                {#each liveHistory as entry, i (entry.id)}
+                  <li class="midi__history-row" class:midi__history-row--head={i === 0}>
+                    <span class="midi__history-msg mono">{entry.msg}</span>
+                    <span class="midi__history-dev mono">{entry.device}</span>
+                    <span class="midi__history-hex mono">{entry.hex}</span>
+                    <span class="midi__history-ago mono">{relativeMs(entry.relativeMs)}</span>
+                  </li>
+                {/each}
+              {/if}
             </ul>
           </div>
 
@@ -1326,21 +1288,15 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     <article class="midi__panel">
       <header class="midi__panel-head">
         <h2 class="midi__panel-title">MIDI Time Code</h2>
-        <span class="midi__panel-sub">Quarter-frame MTC</span>
+        <span class="midi__panel-sub">Quarter-frame MTC · Planned</span>
       </header>
       <div class="midi__panel-body">
         <div class="midi__mtc">
-          <span class="midi__mtc-tc mono">
-            {midiStore.devices.length > 0 ? MIDI_MTC.timecode : '00:00:00:00'}
-          </span>
-          <span class="midi__mtc-fps mono">
-            {midiStore.devices.length > 0 ? MIDI_MTC.framerate : 'idle'}
-          </span>
+          <span class="midi__mtc-tc mono">00:00:00:00</span>
+          <span class="midi__mtc-fps mono">planned</span>
         </div>
         <p class="midi__mtc-prose mono">
-          quarter-frame assembly: {midiStore.devices.length > 0 ? MIDI_MTC.assemblyState : 'idle'} · exposed
-          to scenes as
-          <span class="midi__mtc-uniform">{MIDI_MTC.uniformName}</span>
+          Planned — quarter-frame MTC decoding is not yet wired to the render runtime.
         </p>
       </div>
     </article>
@@ -2435,8 +2391,10 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     font-size: var(--font-size-caps-sm);
     color: var(--color-text-2);
   }
-  .midi__mtc-uniform {
-    color: var(--color-info);
+  .midi__history-empty {
+    font-size: var(--font-size-caps-sm);
+    color: var(--color-text-3);
+    padding: 4px 0;
   }
 
   /* ---------------- Active bindings panel (G6.2) ------------------- */

@@ -439,6 +439,11 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       </button>
     </header>
 
+    <div class="patch__preview-note mono" role="note">
+      Preview node-graph layout — live audio modulation routes are driven by the Live Modulation
+      engine below.
+    </div>
+
     <!-- Scrollable / auto-fitted viewport containing the unified 1:1 stage -->
     <div class="patch__viewport" bind:this={viewportEl}>
       <!-- Dotted-grid background -->
@@ -708,9 +713,10 @@ SPDX-FileCopyrightText: 2026 Chromaticity
               <button
                 type="button"
                 class="patch__btn patch__btn--ghost patch__btn--sm"
-                title="Route a source"
+                disabled
+                title="Planned — interactive node-graph routing is not wired yet; use the live 3-route modulation engine above"
               >
-                <Icon name="plus" size={10} /> route
+                <Icon name="plus" size={10} /> route (planned)
               </button>
             </div>
           {/if}
@@ -878,6 +884,14 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }
   .patch__canvas-spacer {
     flex: 1;
+  }
+
+  .patch__preview-note {
+    padding: 4px var(--space-md);
+    font-size: var(--font-size-caps-sm);
+    color: var(--color-text-3);
+    border-bottom: 1px solid var(--color-line-2);
+    background: var(--color-bg-1);
   }
   .patch__legend {
     display: inline-flex;

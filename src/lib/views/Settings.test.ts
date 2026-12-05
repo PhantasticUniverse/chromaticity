@@ -580,9 +580,23 @@ describe('Settings view', () => {
     const quantizeTablist = within(tempo).getByRole('tablist', { name: 'Quantize transitions' });
     const quantizeTabs = within(quantizeTablist).getAllByRole('tab');
     expect(quantizeTabs.length).toBe(QUANTIZE_TRANSITION_OPTIONS.length);
-    // Ableton Link toggle is on by default (peer pill matches fixture).
-    const link = within(tempo).getByLabelText('Ableton Link') as HTMLButtonElement;
-    expect(link).toHaveAttribute('aria-pressed', 'true');
+    // Ableton Link & Start/Stop Sync are honestly disabled & badged (planned),
+    // with no fake peer count pill.
+    const link = within(tempo).getByRole('button', { name: 'Ableton Link' }) as HTMLButtonElement;
+    expect(link).toBeDisabled();
+    expect(link).toHaveAttribute('aria-pressed', 'false');
+    expect(tempo.textContent).toContain('Planned — use MIDI Clock 0xF8');
+    expect(tempo.textContent).not.toContain('peers ·');
+
+    const startStop = within(tempo).getByRole('button', {
+      name: 'Start Stop Sync',
+    }) as HTMLButtonElement;
+    expect(startStop).toBeDisabled();
+
+    const midiOut = within(tempo).getByRole('button', {
+      name: 'MIDI Clock Output',
+    }) as HTMLButtonElement;
+    expect(midiOut).toBeDisabled();
   });
 
   it('Tempo & Sync tap-tempo button advances the readout once two taps are recorded', async () => {
@@ -604,22 +618,27 @@ describe('Settings view', () => {
     expect(readout.textContent).toContain('BPM');
   });
 
-  it('Tempo & Sync MIDI Clock Input device select is disabled until the toggle is on', async () => {
+  it('Tempo & Sync MIDI Clock Input shows honest empty fallback and enables with real midiStore devices', async () => {
+    const { midiStore } = await import('../stores/midiStore.svelte');
+    midiStore.reset();
     const { container } = render(Settings);
     const tempo = getSection(container, 'Tempo & Sync');
     const inDevice = container.querySelector<HTMLSelectElement>('#midi-clock-in-device');
     expect(inDevice).not.toBeNull();
     if (!inDevice) return;
     expect(inDevice.disabled).toBe(true);
-    // The string "MIDI Clock Input" is both a `<label for=...>` (for
-    // the device select) and an `aria-label` on the pill toggle. Scope
-    // to the toggle by role + name so the two labels don't collide.
+    expect(inDevice.options[0]?.textContent).toBe('No MIDI inputs detected');
+
+    // Provide a real device via midiStore; toggle enables the select.
+    midiStore.devices = [{ id: 'midi-in-0', name: 'Pioneer DJM-900NXS2', kind: 'Input' }];
     const inToggle = within(tempo).getByRole('button', {
       name: 'MIDI Clock Input',
     }) as HTMLButtonElement;
     await fireEvent.click(inToggle);
     expect(inToggle).toHaveAttribute('aria-pressed', 'true');
     expect(inDevice.disabled).toBe(false);
+    expect(inDevice.options[0]?.textContent).toBe('Pioneer DJM-900NXS2');
+    midiStore.reset();
   });
 
   it('General section renders the ThemeSwitcher and writes a non-default theme to dataset', async () => {
@@ -771,18 +790,17 @@ describe('Settings view', () => {
     expect(resetCalls.length).toBe(0);
   });
 
-  it('Tempo & Sync Ableton Link toggle writes through settingsStore', async () => {
-    // Wave 2.7 Lane SET.A — Tempo & Sync controls persist through the
-    // settingsStore. The Ableton Link toggle starts at the bundle
-    // default (true); clicking it flips the store-side value.
+  it('Tempo & Sync Ableton Link, Start/Stop Sync, and MIDI Clock Output remain disabled as planned', async () => {
     const { container } = render(Settings);
     const tempo = getSection(container, 'Tempo & Sync');
-    const link = within(tempo).getByLabelText('Ableton Link') as HTMLButtonElement;
-    expect(link).toHaveAttribute('aria-pressed', 'true');
-    expect(settingsStore.snapshot.tempo.ableton_link_enabled).toBe(true);
+    const link = within(tempo).getByRole('button', { name: 'Ableton Link' }) as HTMLButtonElement;
+    expect(link).toBeDisabled();
+    const before = settingsStore.snapshot.tempo.ableton_link_enabled;
     await fireEvent.click(link);
-    expect(settingsStore.snapshot.tempo.ableton_link_enabled).toBe(false);
-    expect(link).toHaveAttribute('aria-pressed', 'false');
+    expect(settingsStore.snapshot.tempo.ableton_link_enabled).toBe(before);
+    const outSelect = container.querySelector<HTMLSelectElement>('#midi-clock-out-device');
+    expect(outSelect).not.toBeNull();
+    expect(outSelect?.disabled).toBe(true);
   });
 
   it('Tempo & Sync Manual BPM input writes through settingsStore on input', async () => {

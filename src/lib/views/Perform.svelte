@@ -320,6 +320,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   // from the existing fixture pending live setlist persistence (a
   // future-wave widening).
   const activePresetId = $derived(presetStore.activeId);
+  const savedPresetIds = $derived(presetStore.savedIds);
+  const lastClearedPresetId = $derived(presetStore.lastClearedId);
   const playlistPosition = $derived(playlistStore.position);
   const setlistCount = $derived(SETLIST_FIXTURE.length);
 
@@ -1876,18 +1878,32 @@ SPDX-FileCopyrightText: 2026 Chromaticity
            `EV-PRESET-PLAYLIST` narrowing). -->
       <div class="scene-panel__preset-rail" role="toolbar" aria-label="Preset slots">
         {#each PRESET_RAIL_IDS as presetId (presetId)}
+          {@const isSaved = savedPresetIds.has(presetId)}
           <button
             type="button"
             class="btn btn--ghost preset-slot"
             class:preset-slot--active={activePresetId === presetId}
+            class:preset-slot--saved={isSaved}
+            data-saved={isSaved ? 'true' : 'false'}
             aria-pressed={activePresetId === presetId ? 'true' : 'false'}
-            title={`Recall preset ${presetId} (Cmd/Ctrl-click to save · Alt-click to clear)`}
+            aria-label={isSaved ? `Preset ${presetId} (saved)` : `Preset ${presetId}`}
+            title={isSaved
+              ? `Recall preset ${presetId} (saved) (Cmd/Ctrl-click to save · Alt-click to clear)`
+              : `Recall preset ${presetId} (Cmd/Ctrl-click to save · Alt-click to clear)`}
             onclick={(event: MouseEvent) => selectPreset(presetId, event)}
           >
             <span class="mono">{presetId}</span>
+            {#if isSaved}
+              <span class="preset-slot__dot" aria-hidden="true"></span>
+            {/if}
           </button>
         {/each}
       </div>
+      {#if lastClearedPresetId !== null}
+        <div class="scene-panel__preset-feedback mono" role="status" aria-live="polite">
+          Cleared preset {lastClearedPresetId}
+        </div>
+      {/if}
     {:else}
       <ol class="scene-panel__list">
         {#each SETLIST_FIXTURE as scene (scene.idx)}
@@ -3146,16 +3162,36 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     align-content: start;
   }
   .preset-slot {
+    position: relative;
     aspect-ratio: 1 / 1;
     display: flex;
     align-items: center;
     justify-content: center;
     font-size: var(--font-size-display-sm, 14px);
   }
+  .preset-slot--saved {
+    border-color: var(--color-primary);
+  }
+  .preset-slot__dot {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--color-primary);
+  }
   .preset-slot--active {
     color: var(--color-primary);
     border-color: var(--color-primary);
     box-shadow: inset 0 0 0 1px var(--color-primary);
+  }
+  .scene-panel__preset-feedback {
+    padding: 4px var(--space-lg);
+    color: var(--color-text-3);
+    font-size: var(--font-size-caps-sm);
+    letter-spacing: var(--letter-spacing-caps-sm);
+    border-top: 1px solid var(--color-line-2);
   }
 
   /* ---------------- Utility ----------------------------------------------- */

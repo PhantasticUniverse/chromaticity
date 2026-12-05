@@ -23,6 +23,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import AppShell from './AppShell.svelte';
 import { overlayStack } from './state';
 import { capabilitiesStore, type CapabilitiesSnapshot } from './stores/capabilities.svelte';
+import { midiBindingsStore } from './stores/midiBindings.svelte';
 import { routeStore } from './stores/route.svelte';
 import { setupWizardStore } from './stores/setupWizard.svelte';
 
@@ -194,6 +195,18 @@ describe('AppShell orchestration', () => {
     await vi.waitFor(() => {
       expect(setupWizardStore.isOpen).toBe(false);
       expect(overlayStack.isOpen('setup-wizard')).toBe(false);
+    });
+  });
+
+  it('auto-starts the MIDI performance listener on mount even with 0 learned bindings (0xF8 clock flow)', async () => {
+    midiBindingsStore.reset();
+    expect(midiBindingsStore.bindings.length).toBe(0);
+    const startSpy = vi.spyOn(midiBindingsStore, 'startListening').mockResolvedValue(0);
+
+    render(AppShell);
+
+    await vi.waitFor(() => {
+      expect(startSpy).toHaveBeenCalledTimes(1);
     });
   });
 });

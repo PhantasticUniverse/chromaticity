@@ -756,6 +756,46 @@ describe('Perform view', () => {
     expect(invokeMock).toHaveBeenCalledWith('clear_preset', { id: 2 });
     expect(invokeMock).not.toHaveBeenCalledWith('recall_preset', { id: 2 });
     expect(invokeMock).not.toHaveBeenCalledWith('save_preset', { id: 2 });
+    expect(within(scenesPanel).getByRole('status')).toHaveTextContent('Cleared preset 2');
+  });
+
+  it('renders populated-slot indicators for saved presets and updates on save/clear', async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'active_preset') return 1;
+      if (cmd === 'list_saved_presets') return [1, 4];
+      if (cmd === 'playlist_position') return 0;
+      if (cmd === 'save_preset') return undefined;
+      if (cmd === 'clear_preset') return true;
+      return null;
+    });
+    const { getByLabelText } = render(Perform);
+    await flushMicrotasks();
+    const scenesPanel = getByLabelText('Scenes');
+    await fireEvent.click(within(scenesPanel).getByTitle('Presets'));
+    const presetRail = within(scenesPanel).getByRole('toolbar', { name: 'Preset slots' });
+    const slots = within(presetRail).getAllByRole('button');
+
+    // Hydrated saved slots 1 and 4 carry populated indicators and "(saved)" labels.
+    expect(slots[1]).toHaveClass('preset-slot--saved');
+    expect(slots[1]).toHaveAttribute('data-saved', 'true');
+    expect(slots[1]).toHaveAttribute('aria-label', 'Preset 1 (saved)');
+    expect(slots[1]?.getAttribute('title')).toContain('(saved)');
+    expect(slots[1]?.querySelector('.preset-slot__dot')).not.toBeNull();
+
+    expect(slots[4]).toHaveClass('preset-slot--saved');
+    expect(slots[4]).toHaveAttribute('data-saved', 'true');
+
+    // Unsaved slot 2 does not carry the saved indicator.
+    expect(slots[2]).not.toHaveClass('preset-slot--saved');
+    expect(slots[2]).toHaveAttribute('data-saved', 'false');
+    expect(slots[2]).toHaveAttribute('aria-label', 'Preset 2');
+    expect(slots[2]?.querySelector('.preset-slot__dot')).toBeNull();
+
+    // Cmd-clicking slot 2 marks it saved immediately.
+    await fireEvent.click(slots[2]!, { metaKey: true });
+    await flushMicrotasks();
+    expect(slots[2]).toHaveClass('preset-slot--saved');
+    expect(slots[2]).toHaveAttribute('data-saved', 'true');
   });
 
   it('reflects the engine active-preset read-back as the highlighted rail slot', async () => {

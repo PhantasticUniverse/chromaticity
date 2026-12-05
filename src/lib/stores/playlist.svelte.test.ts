@@ -14,17 +14,21 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { invokeMock } = vi.hoisted(() => ({
+const { invokeMock, isTauriMock } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
+  isTauriMock: vi.fn<() => boolean>(() => false),
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: invokeMock,
+  isTauri: isTauriMock,
 }));
 
 describe('playlistStore', () => {
   beforeEach(() => {
     invokeMock.mockReset();
+    isTauriMock.mockReset();
+    isTauriMock.mockReturnValue(false);
     vi.resetModules();
   });
 
@@ -168,48 +172,68 @@ describe('playlistStore', () => {
     playlistStore.pause();
   });
 
-  it('setQuantizeToBeat(true) aligns cue advance to the next beat boundary when BPM is ready', async () => {
+  it('setQuantizeToBeat(true) aligns cue advance to clockSyncStore.beatPhase and exposes PlaylistScheduleState', async () => {
     vi.useFakeTimers();
-    // 120 BPM => 500 ms beat period. Starting at 10_150 ms + 2_000 ms cue
-    // expires at 12_150 ms, which is 350 ms before the 12_500 ms beat boundary.
-    vi.setSystemTime(10_150);
+    isTauriMock.mockReturnValue(true);
+    // 120 BPM => 500 ms beat period; beat_phase = 0.30 => 0.70 * 500 ms = 350 ms until next beat.
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_clock_sync_status') {
+        return {
+          active_source: 'MIDI Clock (0xF8)',
+          bpm: 120,
+          beat_phase: 0.3,
+        };
+      }
+      return undefined;
+    });
 
-    const { audioSnapshotStore } = await import('./audioSnapshot.svelte');
+    const { clockSyncStore } = await import('./clockSync.svelte');
     const { playlistStore } = await import('./playlist.svelte');
+    const { inspectAllStateMachines } = await import('../state');
+    clockSyncStore.reset();
+    await clockSyncStore.refresh();
     playlistStore.reset();
-    audioSnapshotStore.snapshot = {
-      bpm: 120,
-      bpm_availability: 'Ready',
-      rms: 0.4,
-      peak: 0.8,
-      fft_bands: [0, 0, 0, 0, 0, 0, 0, 0],
-      fft_availability: 'Ready',
-      degraded: false,
-    };
+
+    expect(playlistStore.schedule.kind).toBe('idle');
     playlistStore.saveCue('festival-set-dusk', 1, { duration: '00:02' });
     playlistStore.setQuantizeToBeat(true);
     playlistStore.play({ cueIndex: 1, autoAdvance: true });
 
-    // Cue duration expires at 2_000 ms, but beat boundary is 350 ms away.
+    expect(playlistStore.schedule.kind).toBe('cue_timer');
+    expect((inspectAllStateMachines()['playlist'] as Record<string, unknown>)['schedule']).toBe(
+      'cue_timer',
+    );
+
+    // Cue duration expires at 2_000 ms, entering awaiting_beat for 350 ms.
     vi.advanceTimersByTime(2_000);
     expect(playlistStore.activeCueIndex).toBe(1);
+    expect(playlistStore.schedule.kind).toBe('awaiting_beat');
+    expect((inspectAllStateMachines()['playlist'] as Record<string, unknown>)['schedule']).toBe(
+      'awaiting_beat',
+    );
 
     vi.advanceTimersByTime(349);
     expect(playlistStore.activeCueIndex).toBe(1);
 
     vi.advanceTimersByTime(1);
     expect(playlistStore.activeCueIndex).toBe(2);
+    expect(playlistStore.schedule.kind).toBe('cue_timer');
 
     playlistStore.pause();
-    audioSnapshotStore.snapshot = null;
+    expect(playlistStore.schedule.kind).toBe('idle');
+    expect((inspectAllStateMachines()['playlist'] as Record<string, unknown>)['schedule']).toBe(
+      'idle',
+    );
+    clockSyncStore.reset();
   });
 
   it('setQuantizeToBeat(true) falls back immediately to raw duration when BPM is 0 or unavailable', async () => {
     vi.useFakeTimers();
-    vi.setSystemTime(10_150);
 
     const { audioSnapshotStore } = await import('./audioSnapshot.svelte');
+    const { clockSyncStore } = await import('./clockSync.svelte');
     const { playlistStore } = await import('./playlist.svelte');
+    clockSyncStore.reset();
     playlistStore.reset();
     audioSnapshotStore.snapshot = {
       bpm: 0,
@@ -229,6 +253,53 @@ describe('playlistStore', () => {
 
     playlistStore.pause();
     audioSnapshotStore.snapshot = null;
+  });
+
+  it('all 10 default FESTIVAL_SET_CUES resolve to real bundled scenes in BUNDLED_LIBRARY_CATALOG', async () => {
+    const { BUNDLED_LIBRARY_CATALOG } = await import('../data/bundled-library-catalog');
+    const { FESTIVAL_SET_CUES } = await import('../data/playlist-fixtures');
+
+    expect(FESTIVAL_SET_CUES.length).toBe(10);
+    for (const cue of FESTIVAL_SET_CUES) {
+      const normalized = cue.scene.trim().toLowerCase();
+      const match = BUNDLED_LIBRARY_CATALOG.find(
+        (card) => card.id.toLowerCase() === normalized || card.title.toLowerCase() === normalized,
+      );
+      expect(
+        match,
+        `Cue ${cue.index} (${cue.name}) scene "${cue.scene}" must exist in catalog`,
+      ).toBeDefined();
+    }
+  });
+
+  it('loadCueScene loads the bundled scene and recalls numeric preset slots via presetStore', async () => {
+    const { BUNDLED_LIBRARY_CATALOG } = await import('../data/bundled-library-catalog');
+    const { FESTIVAL_SET_CUES } = await import('../data/playlist-fixtures');
+    const { presetStore } = await import('./preset.svelte');
+    const { playlistStore } = await import('./playlist.svelte');
+    playlistStore.reset();
+    presetStore.reset();
+
+    const recallSpy = vi.spyOn(presetStore, 'recall').mockResolvedValue(undefined);
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'list_bundled_scene_packages') return [...BUNDLED_LIBRARY_CATALOG];
+      if (cmd === 'load_scene') return { id: 'wind-carved-dunes', name: 'Wind-Carved Dunes' };
+      return undefined;
+    });
+
+    // Cue with numeric preset slot -> recalls preset slot 3.
+    const cue1 = FESTIVAL_SET_CUES[0]!;
+    await playlistStore.loadCueScene({ ...cue1, preset: 3 });
+    expect(recallSpy).toHaveBeenCalledWith(3);
+
+    // Cue with named label preset ("default") -> does not call presetStore.recall.
+    recallSpy.mockClear();
+    await playlistStore.loadCueScene(cue1);
+    expect(recallSpy).not.toHaveBeenCalled();
+
+    // Cue with numeric controlPreset string ("slot 5") -> recalls preset slot 5.
+    await playlistStore.loadCueScene({ ...cue1, controlPreset: 'slot 5' });
+    expect(recallSpy).toHaveBeenCalledWith(5);
   });
 
   it('setLoop(false) pauses after the final cue whereas setLoop(true) wraps to cue 1', async () => {
@@ -255,7 +326,7 @@ describe('playlistStore', () => {
     expect(playlistStore.activeCueIndex).toBe(lastCue.index);
   });
 
-  it('registerStateMachine("playlist", ...) exposes quantizeToBeat alongside autoAdvance and loop', async () => {
+  it('registerStateMachine("playlist", ...) exposes schedule, quantizeToBeat, autoAdvance, and loop', async () => {
     const { playlistStore } = await import('./playlist.svelte');
     const { inspectAllStateMachines } = await import('../state');
     playlistStore.reset();
@@ -266,6 +337,7 @@ describe('playlistStore', () => {
 
     const snapshot = inspectAllStateMachines()['playlist'] as Record<string, unknown> | undefined;
     expect(snapshot).toBeDefined();
+    expect(snapshot?.['schedule']).toBe('idle');
     expect(snapshot?.['autoAdvance']).toBe(false);
     expect(snapshot?.['quantizeToBeat']).toBe(true);
     expect(snapshot?.['loop']).toBe(false);
@@ -273,22 +345,27 @@ describe('playlistStore', () => {
 });
 
 describe('computeBeatQuantizeWaitMs', () => {
-  it('computes bounded beat-boundary waits and falls back to 0 for invalid BPM', async () => {
+  it('computes bounded beat-phase waits from fractional beatPhase and falls back to 0 for invalid inputs', async () => {
     const { computeBeatQuantizeWaitMs, MAX_BEAT_QUANTIZE_WAIT_MS } =
       await import('./playlist.svelte');
     // 120 BPM => 500 ms period.
-    expect(computeBeatQuantizeWaitMs(120, 1_000)).toBe(0);
-    expect(computeBeatQuantizeWaitMs(120, 1_150)).toBe(350);
-    expect(computeBeatQuantizeWaitMs(120, 1_499)).toBe(1);
+    expect(computeBeatQuantizeWaitMs(120, 0)).toBe(0);
+    expect(computeBeatQuantizeWaitMs(120, 1)).toBe(0);
+    expect(computeBeatQuantizeWaitMs(120, 0.3)).toBe(350);
+    expect(computeBeatQuantizeWaitMs(120, 0.998)).toBe(1);
+    expect(computeBeatQuantizeWaitMs(120, 2.3)).toBe(350);
     // Very slow BPM (15 BPM => 4000 ms period) clamps to MAX_BEAT_QUANTIZE_WAIT_MS.
-    expect(computeBeatQuantizeWaitMs(15, 100)).toBe(MAX_BEAT_QUANTIZE_WAIT_MS);
-    // Invalid / non-positive BPM falls back immediately.
-    expect(computeBeatQuantizeWaitMs(0, 1_150)).toBe(0);
-    expect(computeBeatQuantizeWaitMs(-90, 1_150)).toBe(0);
-    expect(computeBeatQuantizeWaitMs(Number.NaN, 1_150)).toBe(0);
-    expect(computeBeatQuantizeWaitMs(Number.POSITIVE_INFINITY, 1_150)).toBe(0);
-    expect(computeBeatQuantizeWaitMs(null, 1_150)).toBe(0);
-    expect(computeBeatQuantizeWaitMs(undefined, 1_150)).toBe(0);
+    expect(computeBeatQuantizeWaitMs(15, 0.1)).toBe(MAX_BEAT_QUANTIZE_WAIT_MS);
+    // Invalid / non-positive BPM or missing beatPhase falls back immediately.
+    expect(computeBeatQuantizeWaitMs(0, 0.3)).toBe(0);
+    expect(computeBeatQuantizeWaitMs(-90, 0.3)).toBe(0);
+    expect(computeBeatQuantizeWaitMs(Number.NaN, 0.3)).toBe(0);
+    expect(computeBeatQuantizeWaitMs(Number.POSITIVE_INFINITY, 0.3)).toBe(0);
+    expect(computeBeatQuantizeWaitMs(null, 0.3)).toBe(0);
+    expect(computeBeatQuantizeWaitMs(undefined, 0.3)).toBe(0);
+    expect(computeBeatQuantizeWaitMs(120, null)).toBe(0);
+    expect(computeBeatQuantizeWaitMs(120, undefined)).toBe(0);
+    expect(computeBeatQuantizeWaitMs(120, Number.NaN)).toBe(0);
   });
 });
 

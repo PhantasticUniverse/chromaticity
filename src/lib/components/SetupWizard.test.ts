@@ -158,4 +158,173 @@ describe('SetupWizard component', () => {
     expect(invokeMock).toHaveBeenCalledWith('osc_health_snapshot');
     expect(invokeMock).toHaveBeenCalledWith('osc_routes_snapshot');
   });
+
+  it('resolves 3 s recording test as warned when bytes_written > 0 (init segment) but fragments_written === 0', async () => {
+    vi.useFakeTimers();
+    isTauriMock.mockReturnValue(true);
+    const baseStatus = {
+      state: 'recording',
+      is_recording: true,
+      width: 1920,
+      height: 1080,
+      started_ms: 1000,
+      fragments_written: 0,
+      bytes_written: 1024,
+      replay_gop_count: 0,
+      replay_packet_count: 0,
+      replay_retained_bytes: 0,
+      replay_retained_secs: 0,
+      replay_max_duration_secs: 30,
+    };
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'start_recording') return baseStatus;
+      if (cmd === 'get_recorder_status') return baseStatus;
+      if (cmd === 'stop_recording') return { ...baseStatus, state: 'idle', is_recording: false };
+      return null;
+    });
+
+    setupWizardStore.open('settings');
+    setupWizardStore.toggleProfile('vj_stage');
+    setupWizardStore.toggleCustomStep('broadcast_rec');
+    setupWizardStore.startTesting();
+
+    const { getByRole, getByTestId } = render(SetupWizard);
+    await fireEvent.click(getByRole('button', { name: 'Run 3 s Recording Test' }));
+    await vi.advanceTimersByTimeAsync(3000);
+
+    expect(getByTestId('wizard-step-status')).toHaveTextContent(/WARNED/);
+    expect(getByTestId('wizard-step-status')).toHaveTextContent(/0 video frames/);
+    expect(setupWizardStore.machine.kind).toBe('testing_step');
+    if (setupWizardStore.machine.kind === 'testing_step') {
+      expect(setupWizardStore.machine.outcomes.broadcast_rec.status).toBe('warned');
+    }
+    vi.useRealTimers();
+  });
+
+  it('resolves 3 s recording test as passed when fragments_written > 0', async () => {
+    vi.useFakeTimers();
+    isTauriMock.mockReturnValue(true);
+    const activeStatus = {
+      state: 'recording',
+      is_recording: true,
+      width: 1920,
+      height: 1080,
+      started_ms: 1000,
+      fragments_written: 3,
+      bytes_written: 65_536,
+      replay_gop_count: 3,
+      replay_packet_count: 90,
+      replay_retained_bytes: 65_536,
+      replay_retained_secs: 3,
+      replay_max_duration_secs: 30,
+    };
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'start_recording') return { ...activeStatus, fragments_written: 0 };
+      if (cmd === 'get_recorder_status') return activeStatus;
+      if (cmd === 'stop_recording') return { ...activeStatus, state: 'idle', is_recording: false };
+      return null;
+    });
+
+    setupWizardStore.open('settings');
+    setupWizardStore.toggleProfile('vj_stage');
+    setupWizardStore.toggleCustomStep('broadcast_rec');
+    setupWizardStore.startTesting();
+
+    const { getByRole, getByTestId } = render(SetupWizard);
+    await fireEvent.click(getByRole('button', { name: 'Run 3 s Recording Test' }));
+    await vi.advanceTimersByTimeAsync(3000);
+
+    expect(getByTestId('wizard-step-status')).toHaveTextContent(/PASSED/);
+    expect(getByTestId('wizard-step-status')).toHaveTextContent(/3 fragment\(s\)/);
+    if (setupWizardStore.machine.kind === 'testing_step') {
+      expect(setupWizardStore.machine.outcomes.broadcast_rec.status).toBe('passed');
+    }
+    vi.useRealTimers();
+  });
+
+  it('tears down recording deterministically when closed mid-startRecording', async () => {
+    isTauriMock.mockReturnValue(true);
+    let resolveStart: ((value: unknown) => void) | null = null;
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'start_recording') {
+        return new Promise((resolve) => {
+          resolveStart = resolve;
+        });
+      }
+      if (cmd === 'stop_recording') {
+        return Promise.resolve({
+          state: 'idle',
+          is_recording: false,
+          fragments_written: 0,
+          bytes_written: 0,
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    setupWizardStore.open('settings');
+    setupWizardStore.toggleProfile('vj_stage');
+    setupWizardStore.toggleCustomStep('broadcast_rec');
+    setupWizardStore.startTesting();
+
+    const { getByRole } = render(SetupWizard);
+    await fireEvent.click(getByRole('button', { name: 'Run 3 s Recording Test' }));
+    expect(resolveStart).not.toBeNull();
+
+    // Close wizard while start_recording is still in flight.
+    setupWizardStore.close();
+
+    // Now start_recording resolves — SetupWizard must immediately stop_recording.
+    resolveStart!({
+      state: 'recording',
+      is_recording: true,
+      fragments_written: 0,
+      bytes_written: 1024,
+    });
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('stop_recording');
+    });
+  });
+
+  it('tears down MIDI Learn listener and backend session when closed mid-startMidiLearn', async () => {
+    isTauriMock.mockReturnValue(true);
+    const unlistenSpy = vi.fn();
+    listenMock.mockResolvedValue(unlistenSpy);
+
+    let resolveStartMidiLearn: ((value: unknown) => void) | null = null;
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'start_midi_learn') {
+        return new Promise((resolve) => {
+          resolveStartMidiLearn = resolve;
+        });
+      }
+      if (cmd === 'stop_midi_learn') {
+        return Promise.resolve(undefined);
+      }
+      return Promise.resolve(null);
+    });
+
+    setupWizardStore.open('settings');
+    setupWizardStore.toggleProfile('vj_stage');
+    setupWizardStore.toggleCustomStep('midi');
+    setupWizardStore.startTesting();
+
+    const { getByRole } = render(SetupWizard);
+    await fireEvent.click(getByRole('button', { name: 'Listen for MIDI Learn' }));
+
+    await waitFor(() => {
+      expect(resolveStartMidiLearn).not.toBeNull();
+    });
+
+    // Close wizard while start_midi_learn is still in flight.
+    setupWizardStore.close();
+    expect(unlistenSpy).toHaveBeenCalledTimes(1);
+
+    // Now start_midi_learn resolves — SetupWizard must call stop_midi_learn and not double-unlisten.
+    resolveStartMidiLearn!(undefined);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('stop_midi_learn');
+    });
+    expect(unlistenSpy).toHaveBeenCalledTimes(1);
+  });
 });
