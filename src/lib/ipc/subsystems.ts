@@ -60,6 +60,11 @@ export async function setBroadcastAudioDelay(delayMs: number): Promise<Broadcast
   });
 }
 
+/** Attach or detach a dedicated secondary microphone capture device for the broadcast mixer. */
+export async function setBroadcastMicDevice(deviceName: string | null): Promise<string | null> {
+  return invoke<string | null>('set_broadcast_mic_device', { deviceName });
+}
+
 export async function setBroadcastBusConfig(
   busId: string,
   gainDb: number,

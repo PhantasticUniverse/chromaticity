@@ -74,6 +74,10 @@ pub fn render_gpu_frame(
             Err(p) => p.into_inner(),
         };
         gpu.sync_media(media_seq, media_frame.as_deref())?;
+        match inputs.spectrum_64 {
+            Some(bins) => gpu.set_spectrum_64(bins),
+            None => gpu.clear_spectrum_64(),
+        }
         gpu.set_script_uniforms(inputs.script_uniforms);
         // Meta Controls run on the GPU before the single readback.
         let bytes = gpu.render_frame_with_meta_and_clock(
@@ -112,6 +116,7 @@ pub(crate) struct FrameInputs {
     pub elapsed_secs: f32,
     pub frame: u64,
     pub audio: AudioUniformSnapshot,
+    pub spectrum_64: Option<[f32; 64]>,
     pub controls: crate::render::ShaderControls,
     pub script_uniforms: crate::render::ScriptUniformTable,
     pub meta: MetaColorConfig,
@@ -295,10 +300,12 @@ pub(crate) fn gather_frame_inputs(app_state: &AppState) -> FrameInputs {
         }
     }
 
+    let spectrum_64 = app_state.latest_spectrum_64();
     FrameInputs {
         elapsed_secs,
         frame,
         audio,
+        spectrum_64,
         controls,
         script_uniforms,
         meta: meta_cfg,
@@ -499,6 +506,10 @@ pub fn render_scene_thumbnail(
 #[cfg(test)]
 #[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod tests {
+    //! Evidence: EV-RENDER-CONFORMANCE (T1) — verifies `FrameInputs` carries
+    //! live 64-band `spectrum_64` and packed `script_uniforms` across all
+    //! render paths, plus BPM override and MIDI Clock routing.
+
     use super::*;
 
     #[test]
@@ -706,5 +717,51 @@ mod tests {
         assert_eq!(resolved_off.beat_time, 0.0);
         assert_eq!(resolved_off.on_beat, 0.0);
         assert_eq!(resolved_off.bpm_sin, 0.0);
+    }
+
+    #[test]
+    fn gather_frame_inputs_carries_script_uniforms_and_live_spectrum_64() {
+        let app = AppState::new();
+
+        // Unbootstrapped shell has no live 64-band spectrum yet.
+        let initial = gather_frame_inputs(&app);
+        assert!(initial.spectrum_64.is_none());
+        assert!(initial.script_uniforms.names.is_empty());
+
+        // Install an inline script.js emitting both a ctrl override and a custom uniform.
+        {
+            let mut host = app.script_host.lock().unwrap();
+            host.set_inline_script(
+                "frame-inputs-test".into(),
+                r#"
+                function update(dt) {
+                    setUniform('ctrl_0', 0.75);
+                    setUniform('custom_pulse', 0.625);
+                }
+                "#
+                .into(),
+            );
+        }
+
+        // Install a live 64-band spectrum handle with a distinctive bin pattern.
+        let mut live_bins = [0.0_f32; 64];
+        live_bins[12] = 0.9;
+        live_bins[48] = 0.4;
+        let handle = std::sync::Arc::new(Mutex::new(Some(live_bins)));
+        app.install_audio_spectrum_64_handle(Some(handle));
+
+        let inputs = gather_frame_inputs(&app);
+        assert_eq!(inputs.spectrum_64, Some(live_bins));
+        assert_eq!(
+            inputs.script_uniforms.names,
+            vec!["custom_pulse".to_string()]
+        );
+        assert!((inputs.script_uniforms.values[0] - 0.625).abs() < 1e-4);
+        assert!((inputs.controls[0] - 0.75).abs() < 1e-4);
+
+        // Clearing the spectrum handle returns to None (8-band upsampling fallback).
+        app.install_audio_spectrum_64_handle(None);
+        let cleared = gather_frame_inputs(&app);
+        assert!(cleared.spectrum_64.is_none());
     }
 }

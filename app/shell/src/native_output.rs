@@ -466,6 +466,11 @@ fn run(
                     Err(p) => p.into_inner(),
                 };
                 lock_wait.push(wait_start.elapsed());
+                match inputs.spectrum_64 {
+                    Some(bins) => gpu.set_spectrum_64(bins),
+                    None => gpu.clear_spectrum_64(),
+                }
+                gpu.set_script_uniforms(inputs.script_uniforms.clone());
                 gpu.sync_media(media_seq, media_frame.as_deref())
                     .and_then(|()| {
                         gpu.render_frame_visit_with_clock(

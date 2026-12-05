@@ -163,6 +163,24 @@ pub fn set_broadcast_audio_delay(
     Ok(set_broadcast_audio_delay_impl(app_state.inner(), delay_ms))
 }
 
+/// Inner implementation for [`set_broadcast_mic_device`].
+pub fn set_broadcast_mic_device_impl(
+    app: &AppState,
+    device_name: Option<String>,
+) -> Result<Option<String>, String> {
+    app.broadcast_audio.attach_secondary_mic_device(device_name)
+}
+
+/// Attach or detach a dedicated secondary microphone capture stream feeding
+/// the broadcast mixer's `mic` bus alongside primary system audio.
+#[tauri::command]
+pub fn set_broadcast_mic_device(
+    app_state: State<'_, AppState>,
+    device_name: Option<String>,
+) -> Result<Option<String>, String> {
+    set_broadcast_mic_device_impl(app_state.inner(), device_name)
+}
+
 /// Return the live 4-bus broadcast audio mixer status and per-bus meters.
 #[tauri::command]
 pub fn get_broadcast_mixer_status(

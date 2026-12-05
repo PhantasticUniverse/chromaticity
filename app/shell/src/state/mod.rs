@@ -581,6 +581,9 @@ pub struct AppState {
     /// Swapped atomically during zero-restart audio input hot-swap so the
     /// scheduler thread reads from the newly spawned producer on the next tick.
     pub audio_snapshot_slot: Arc<Mutex<Arc<Mutex<AudioUniformSnapshot>>>>,
+    /// Indirect slot holding the active audio producer's live 64-band FFT
+    /// spectrum handle (`None` when unbootstrapped or stopped).
+    pub audio_spectrum_64_slot: Mutex<Option<AudioSpectrum64Handle>>,
     /// Phase 7a explicit single-mutex local recorder session (`Idle` / `Recording`).
     pub recorder_session: Mutex<crate::commands::recorder::RecorderSession>,
     /// Phase 7a keyframe-aligned rolling replay buffer ("save last 15–120 s").
@@ -634,6 +637,9 @@ pub struct AppState {
     /// Monotonic process-start timestamp for shader `chroma_Time.x`.
     pub started_at: Instant,
 }
+
+/// Shared handle to the live audio producer's 64-band log-spaced FFT spectrum.
+pub type AudioSpectrum64Handle = Arc<Mutex<Option<[f32; 64]>>>;
 
 /// Scheduler-side [`AudioPull`] adapter backed by a swappable snapshot slot so
 /// [`AppState::hot_swap_audio_input`] can replace the live audio producer thread
@@ -745,6 +751,7 @@ impl AppState {
             audio_snapshot_slot: Arc::new(Mutex::new(Arc::new(Mutex::new(
                 AudioUniformSnapshot::default(),
             )))),
+            audio_spectrum_64_slot: Mutex::new(None),
             recorder_session: Mutex::new(crate::commands::recorder::RecorderSession::default()),
             replay_buffer: Mutex::new(chromaticity_runtime::recorder::ReplayBuffer::default()),
             replay_jpeg_ring: Mutex::new(std::collections::VecDeque::new()),
@@ -815,6 +822,29 @@ impl AppState {
         }
     }
 
+    /// Point the live 64-band spectrum slot at `handle` (`None` clears it).
+    pub fn install_audio_spectrum_64_handle(&self, handle: Option<AudioSpectrum64Handle>) {
+        match self.audio_spectrum_64_slot.lock() {
+            Ok(mut guard) => *guard = handle,
+            Err(poisoned) => *poisoned.into_inner() = handle,
+        }
+    }
+
+    /// Read the latest live 64-band log-spaced FFT spectrum from the active
+    /// audio runtime, or `None` when unavailable (unbootstrapped, stopped, or
+    /// before the first live audio frame arrives).
+    #[must_use]
+    pub fn latest_spectrum_64(&self) -> Option<[f32; 64]> {
+        let handle = match self.audio_spectrum_64_slot.lock() {
+            Ok(guard) => guard.as_ref().map(Arc::clone),
+            Err(poisoned) => poisoned.into_inner().as_ref().map(Arc::clone),
+        }?;
+        match handle.lock() {
+            Ok(guard) => *guard,
+            Err(poisoned) => *poisoned.into_inner(),
+        }
+    }
+
     /// Hot-swap the live audio input device without restarting the scheduler
     /// thread or interrupting GPU stage output. Returns `Ok(true)` if a running
     /// audio runtime was replaced, or `Ok(false)` when the shell runtime is not
@@ -842,7 +872,9 @@ impl AppState {
                 .set_source_for_preference(preferred_input);
             let new_runtime = AudioRuntime::with_preferred_device(preferred_input, audio_config);
             let new_snapshot_handle = new_runtime.snapshot_handle();
+            let new_spectrum_64_handle = new_runtime.spectrum_64_handle();
             self.install_audio_snapshot_handle(new_snapshot_handle);
+            self.install_audio_spectrum_64_handle(Some(new_spectrum_64_handle));
             *audio = Some(new_runtime.spawn());
             Ok(true)
         } else {
@@ -926,6 +958,7 @@ impl AppState {
         if guard.is_running() {
             guard.shutdown();
         }
+        self.install_audio_spectrum_64_handle(Some(audio.spectrum_64_handle()));
         *guard = ShellRuntime::Running {
             scheduler_thread,
             broadcast_audio_thread,
@@ -936,6 +969,7 @@ impl AppState {
     /// Explicitly transition [`Self::runtime`] to [`ShellRuntime::Stopped`],
     /// tearing down `scheduler_thread` before `audio`.
     pub fn shutdown_runtime(&self) {
+        self.install_audio_spectrum_64_handle(None);
         let mut guard = match self.runtime.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),

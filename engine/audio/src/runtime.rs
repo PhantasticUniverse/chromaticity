@@ -116,6 +116,7 @@ use crate::ingest::{IngestBoundary, IngestStatus};
 use crate::ingest_negotiation::{IngestModeCriteria, IngestNegotiator, IngestSource};
 use crate::metering::apply_input_gain;
 use crate::silent::SilentSource;
+use crate::spectrum::{SPECTRUM_BANDS_64, compute_log_spectrum_64};
 use crate::uniforms::{
     AudioAnalysisWindow, AudioAxisAvailability, AudioUniformSnapshot, BPM_DEFAULT, FFT_WINDOW_SIZE,
     extract_live_metering_snapshot,
@@ -325,6 +326,7 @@ pub struct AudioRuntime {
     threshold: AudioThresholdHandle,
     pcm_tap: Option<crate::pcm_tap::PcmTap>,
     shared: Arc<Mutex<AudioUniformSnapshot>>,
+    shared_spectrum_64: Arc<Mutex<Option<[f32; SPECTRUM_BANDS_64]>>>,
 }
 
 impl core::fmt::Debug for AudioRuntime {
@@ -444,6 +446,7 @@ impl AudioRuntime {
             threshold: config.threshold,
             pcm_tap: config.pcm_tap,
             shared: Arc::new(Mutex::new(AudioUniformSnapshot::default())),
+            shared_spectrum_64: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -455,6 +458,23 @@ impl AudioRuntime {
     #[must_use]
     pub fn snapshot_handle(&self) -> Arc<Mutex<AudioUniformSnapshot>> {
         Arc::clone(&self.shared)
+    }
+
+    /// Borrow the shared live 64-band log-spaced FFT spectrum mutex without
+    /// spawning a thread.
+    #[must_use]
+    pub fn spectrum_64_handle(&self) -> Arc<Mutex<Option<[f32; SPECTRUM_BANDS_64]>>> {
+        Arc::clone(&self.shared_spectrum_64)
+    }
+
+    /// Read the most recent live 64-band log-spaced FFT spectrum, or `None`
+    /// before the first live audio frame has been analysed.
+    #[must_use]
+    pub fn latest_spectrum_64(&self) -> Option<[f32; SPECTRUM_BANDS_64]> {
+        match self.shared_spectrum_64.lock() {
+            Ok(guard) => *guard,
+            Err(poisoned) => *poisoned.into_inner(),
+        }
     }
 
     /// Clone the lock-free [`AudioChannelPairHandle`] bound to this runtime.
@@ -479,8 +499,10 @@ impl AudioRuntime {
             threshold,
             pcm_tap,
             shared,
+            shared_spectrum_64,
         } = self;
         let shared_for_thread = Arc::clone(&shared);
+        let shared_spectrum_64_for_thread = Arc::clone(&shared_spectrum_64);
         let channel_pair_for_thread = channel_pair.clone();
         let input_gain_for_thread = input_gain.clone();
         let (shutdown_tx, shutdown_rx) = bounded::<()>(1);
@@ -557,14 +579,23 @@ impl AudioRuntime {
                                 prev_bpm_ready = bpm_ready;
 
                                 let recent_frame = analysis_window.recent_frame(FFT_WINDOW_SIZE);
-                                let merged = apply_noise_gate(
-                                    extract_live_metering_snapshot(
-                                        &recent_frame,
-                                        cached_bpm,
-                                        bpm_availability,
-                                    ),
-                                    threshold.get(),
+                                let raw_snapshot = extract_live_metering_snapshot(
+                                    &recent_frame,
+                                    cached_bpm,
+                                    bpm_availability,
                                 );
+                                let gate_threshold = threshold.get();
+                                let gated =
+                                    gate_threshold > 0.0 && raw_snapshot.rms < gate_threshold;
+                                let merged = apply_noise_gate(raw_snapshot, gate_threshold);
+                                let spectrum_64 = if gated {
+                                    [0.0_f32; SPECTRUM_BANDS_64]
+                                } else {
+                                    compute_log_spectrum_64(
+                                        recent_frame.samples(),
+                                        recent_frame.sample_rate_hz() as f32,
+                                    )
+                                };
                                 match shared_for_thread.lock() {
                                     Ok(mut guard) => {
                                         *guard = merged;
@@ -578,6 +609,15 @@ impl AudioRuntime {
                                         // writing.
                                         let mut guard = poisoned.into_inner();
                                         *guard = merged;
+                                    }
+                                }
+                                match shared_spectrum_64_for_thread.lock() {
+                                    Ok(mut guard) => {
+                                        *guard = Some(spectrum_64);
+                                    }
+                                    Err(poisoned) => {
+                                        let mut guard = poisoned.into_inner();
+                                        *guard = Some(spectrum_64);
                                     }
                                 }
                                 if is_silent_primary
@@ -618,6 +658,7 @@ impl AudioRuntime {
 
         AudioRuntimeHandle {
             shared,
+            shared_spectrum_64,
             channel_pair,
             shutdown_tx: Some(shutdown_tx),
             join,
@@ -643,6 +684,7 @@ enum LoopStep {
 /// is provided for tests and graceful app exit paths.
 pub struct AudioRuntimeHandle {
     shared: Arc<Mutex<AudioUniformSnapshot>>,
+    shared_spectrum_64: Arc<Mutex<Option<[f32; SPECTRUM_BANDS_64]>>>,
     channel_pair: AudioChannelPairHandle,
     shutdown_tx: Option<Sender<()>>,
     join: Option<JoinHandle<()>>,
@@ -662,6 +704,22 @@ impl AudioRuntimeHandle {
     #[must_use]
     pub fn snapshot_handle(&self) -> Arc<Mutex<AudioUniformSnapshot>> {
         Arc::clone(&self.shared)
+    }
+
+    /// Shared live 64-band log-spaced FFT spectrum handle.
+    #[must_use]
+    pub fn spectrum_64_handle(&self) -> Arc<Mutex<Option<[f32; SPECTRUM_BANDS_64]>>> {
+        Arc::clone(&self.shared_spectrum_64)
+    }
+
+    /// Read the most recent live 64-band log-spaced FFT spectrum, or `None`
+    /// before the first live audio frame has been analysed.
+    #[must_use]
+    pub fn latest_spectrum_64(&self) -> Option<[f32; SPECTRUM_BANDS_64]> {
+        match self.shared_spectrum_64.lock() {
+            Ok(guard) => *guard,
+            Err(poisoned) => *poisoned.into_inner(),
+        }
     }
 
     /// Lock-free stereo channel-pair selector bound to this runtime.

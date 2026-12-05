@@ -255,25 +255,55 @@ impl RecordingQualityOptions {
 /// How long `stop_recording` waits for ffmpeg to finalise the file.
 const RECORDING_FINISH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Maps a clamped Constant Rate Factor (`14..=35`, lower = higher quality)
+/// inversely onto macOS VideoToolbox `-q:v` quality (`85..=35`, higher =
+/// higher quality).
+#[must_use]
+pub fn crf_to_videotoolbox_qv(crf: u8) -> u8 {
+    let clamped = crf.clamp(MIN_RECORDING_CRF, MAX_RECORDING_CRF);
+    let offset = u32::from(clamped - MIN_RECORDING_CRF);
+    let crf_span = u32::from(MAX_RECORDING_CRF - MIN_RECORDING_CRF);
+    // Linear inverse map: CRF 14 -> q:v 85, CRF 35 -> q:v 35 (span = 50).
+    let qv_drop = (offset * 50 + crf_span / 2) / crf_span;
+    85_u8.saturating_sub(qv_drop as u8)
+}
+
 /// ffmpeg codec / container arguments for a local recording to `path`:
 /// H.264 (VideoToolbox on macOS, libx264 elsewhere) and AAC in fragmented
 /// MP4, so a crash still leaves a playable file.
 fn recording_output_args(path: &Path, quality: &RecordingQualityOptions) -> Vec<String> {
-    let clamped = quality.clamped();
     let encoder = if cfg!(target_os = "macos") {
         "h264_videotoolbox"
     } else {
         "libx264"
     };
+    recording_output_args_for_encoder(path, quality, encoder)
+}
+
+/// Pure encoder-parameterized helper for [`recording_output_args`].
+///
+/// When `video_bitrate_kbps` is set, emits `-b:v <kbps>k`. Otherwise, when
+/// `crf` is set, emits `-q:v <qv>` for `h264_videotoolbox` (which ignores
+/// `-crf`) and `-crf <crf>` for `libx264`.
+fn recording_output_args_for_encoder(
+    path: &Path,
+    quality: &RecordingQualityOptions,
+    encoder: &str,
+) -> Vec<String> {
+    let clamped = quality.clamped();
     let mut args = vec!["-c:v".into(), encoder.into()];
 
     if let Some(bitrate_kbps) = clamped.video_bitrate_kbps {
         args.push("-b:v".into());
         args.push(format!("{bitrate_kbps}k"));
-    }
-    if let Some(crf) = clamped.crf {
-        args.push("-crf".into());
-        args.push(crf.to_string());
+    } else if let Some(crf) = clamped.crf {
+        if encoder == "h264_videotoolbox" {
+            args.push("-q:v".into());
+            args.push(crf_to_videotoolbox_qv(crf).to_string());
+        } else {
+            args.push("-crf".into());
+            args.push(crf.to_string());
+        }
     }
     match (clamped.width, clamped.height) {
         (Some(w), Some(h)) => {
@@ -1588,9 +1618,27 @@ mod tests {
     }
 
     #[test]
+    fn crf_to_videotoolbox_qv_maps_clamped_crf_inversely() {
+        assert_eq!(crf_to_videotoolbox_qv(1), 85);
+        assert_eq!(crf_to_videotoolbox_qv(MIN_RECORDING_CRF), 85);
+        assert_eq!(crf_to_videotoolbox_qv(20), 71);
+        assert_eq!(crf_to_videotoolbox_qv(MAX_RECORDING_CRF), 35);
+        assert_eq!(crf_to_videotoolbox_qv(99), 35);
+        // Monotonically non-increasing across the entire clamped CRF range.
+        for crf in MIN_RECORDING_CRF..MAX_RECORDING_CRF {
+            assert!(
+                crf_to_videotoolbox_qv(crf) >= crf_to_videotoolbox_qv(crf + 1),
+                "expected q:v to decrease as CRF increases ({crf} -> {})",
+                crf + 1
+            );
+        }
+    }
+
+    #[test]
     fn recording_output_args_applies_custom_crf_bitrate_resolution_and_fps() {
         let path = Path::new("/tmp/custom-recording.mp4");
-        let quality = RecordingQualityOptions {
+        // Bitrate-targeted mode emits `-b:v` and omits quality-only `-crf`/`-q:v`.
+        let bitrate_quality = RecordingQualityOptions {
             crf: Some(20),
             video_bitrate_kbps: Some(8_500),
             audio_bitrate_kbps: Some(256),
@@ -1598,9 +1646,9 @@ mod tests {
             height: Some(1080),
             fps: Some(60),
         };
-        let args = recording_output_args(path, &quality);
+        let args = recording_output_args(path, &bitrate_quality);
         assert!(args.windows(2).any(|w| w == ["-b:v", "8500k"]));
-        assert!(args.windows(2).any(|w| w == ["-crf", "20"]));
+        assert!(!args.iter().any(|a| a == "-crf" || a == "-q:v"));
         assert!(args.windows(2).any(|w| w == ["-vf", "scale=1920:1080"]));
         assert!(args.windows(2).any(|w| w == ["-r", "60"]));
         assert!(args.windows(2).any(|w| w == ["-b:a", "256k"]));
@@ -1608,7 +1656,25 @@ mod tests {
             args.last().map(String::as_str),
             Some("/tmp/custom-recording.mp4")
         );
-        assert_eq!(quality.effective_fps(), 60);
+        assert_eq!(bitrate_quality.effective_fps(), 60);
+
+        // Quality-based mode (`video_bitrate_kbps: None`) emits `-q:v` on VideoToolbox
+        // and `-crf` on libx264.
+        let crf_only = RecordingQualityOptions {
+            crf: Some(20),
+            video_bitrate_kbps: None,
+            audio_bitrate_kbps: Some(256),
+            width: Some(1920),
+            height: Some(1080),
+            fps: Some(60),
+        };
+        let vt_args = recording_output_args_for_encoder(path, &crf_only, "h264_videotoolbox");
+        assert!(vt_args.windows(2).any(|w| w == ["-q:v", "71"]));
+        assert!(!vt_args.iter().any(|a| a == "-crf" || a == "-b:v"));
+
+        let x264_args = recording_output_args_for_encoder(path, &crf_only, "libx264");
+        assert!(x264_args.windows(2).any(|w| w == ["-crf", "20"]));
+        assert!(!x264_args.iter().any(|a| a == "-q:v" || a == "-b:v"));
     }
 
     #[test]
@@ -1625,12 +1691,20 @@ mod tests {
             fps: Some(2),
         };
         let low_args = recording_output_args(path, &low);
-        assert!(low_args.windows(2).any(|w| w == ["-crf", "14"]));
         assert!(low_args.windows(2).any(|w| w == ["-b:v", "1000k"]));
         assert!(low_args.windows(2).any(|w| w == ["-b:a", "64k"]));
         assert!(low_args.windows(2).any(|w| w == ["-vf", "scale=1280:-2"]));
         assert!(low_args.windows(2).any(|w| w == ["-r", "15"]));
         assert_eq!(low.effective_fps(), 15);
+
+        let low_crf_only = RecordingQualityOptions {
+            video_bitrate_kbps: None,
+            ..low
+        };
+        let low_vt = recording_output_args_for_encoder(path, &low_crf_only, "h264_videotoolbox");
+        assert!(low_vt.windows(2).any(|w| w == ["-q:v", "85"]));
+        let low_x264 = recording_output_args_for_encoder(path, &low_crf_only, "libx264");
+        assert!(low_x264.windows(2).any(|w| w == ["-crf", "14"]));
 
         // Above-maximum values clamp to safe upper bounds.
         let high = RecordingQualityOptions {
@@ -1642,11 +1716,19 @@ mod tests {
             fps: Some(240),
         };
         let high_args = recording_output_args(path, &high);
-        assert!(high_args.windows(2).any(|w| w == ["-crf", "35"]));
         assert!(high_args.windows(2).any(|w| w == ["-b:v", "50000k"]));
         assert!(high_args.windows(2).any(|w| w == ["-b:a", "320k"]));
         assert!(high_args.windows(2).any(|w| w == ["-vf", "scale=-2:720"]));
         assert!(high_args.windows(2).any(|w| w == ["-r", "60"]));
         assert_eq!(high.effective_fps(), 60);
+
+        let high_crf_only = RecordingQualityOptions {
+            video_bitrate_kbps: None,
+            ..high
+        };
+        let high_vt = recording_output_args_for_encoder(path, &high_crf_only, "h264_videotoolbox");
+        assert!(high_vt.windows(2).any(|w| w == ["-q:v", "35"]));
+        let high_x264 = recording_output_args_for_encoder(path, &high_crf_only, "libx264");
+        assert!(high_x264.windows(2).any(|w| w == ["-crf", "35"]));
     }
 }

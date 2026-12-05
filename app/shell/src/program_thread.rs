@@ -1091,7 +1091,9 @@ impl ProgramWorker {
         now: Instant,
         elapsed_secs: f32,
         audio: &AudioUniformSnapshot,
+        spectrum_64: Option<[f32; 64]>,
         controls: crate::render::ShaderControls,
+        script_uniforms: &crate::render::ScriptUniformTable,
         bpm_override: &crate::render::BpmOverrideState,
         external_clock: Option<ExternalClockSample>,
         envelopes: &chromaticity_audio::SynAudioEnvelopes,
@@ -1159,7 +1161,9 @@ impl ProgramWorker {
                             elapsed_secs,
                             self.frame_counter,
                             audio,
+                            spectrum_64,
                             controls,
+                            script_uniforms,
                             bpm_override,
                             external_clock,
                             envelopes,
@@ -1425,7 +1429,9 @@ impl ProgramWorker {
         now: Instant,
         elapsed_secs: f32,
         audio: &AudioUniformSnapshot,
+        spectrum_64: Option<[f32; 64]>,
         controls: crate::render::ShaderControls,
+        script_uniforms: &crate::render::ScriptUniformTable,
         bpm_override: &crate::render::BpmOverrideState,
         external_clock: Option<ExternalClockSample>,
         mut resolve_scene: impl FnMut(&str) -> Option<PathBuf>,
@@ -1468,7 +1474,9 @@ impl ProgramWorker {
             now,
             elapsed_secs,
             audio,
+            spectrum_64,
             controls,
+            script_uniforms,
             bpm_override,
             external_clock,
             &envelopes,
@@ -1484,7 +1492,9 @@ impl ProgramWorker {
                 now,
                 elapsed_secs,
                 audio,
+                spectrum_64,
                 controls,
+                script_uniforms,
                 bpm_override,
                 external_clock,
                 &envelopes,
@@ -1770,7 +1780,9 @@ fn run_loop(
             tick_start,
             inputs.elapsed_secs,
             &inputs.audio,
+            inputs.spectrum_64,
             inputs.controls,
+            &inputs.script_uniforms,
             &inputs.bpm_override,
             inputs.external_clock,
             |scene_id| crate::commands::osc::resolve_scene_dir(&state, scene_id),
@@ -2003,6 +2015,7 @@ mod tests {
         }];
         let audio = AudioUniformSnapshot::default();
         let bpm = BpmOverrideState::default();
+        let script_uniforms = crate::render::ScriptUniformTable::default();
 
         // Fresh bridge frame draws red.
         let tex_fresh = worker
@@ -2014,7 +2027,9 @@ mod tests {
                 t0,
                 0.1,
                 &audio,
+                None,
                 [0.5; crate::render::MAX_SHADER_CONTROLS],
+                &script_uniforms,
                 &bpm,
                 None,
                 |_| None,
@@ -2034,7 +2049,9 @@ mod tests {
                 t_stale,
                 2.0,
                 &audio,
+                None,
                 [0.5; crate::render::MAX_SHADER_CONTROLS],
+                &script_uniforms,
                 &bpm,
                 None,
                 |_| None,
@@ -2053,7 +2070,9 @@ mod tests {
                 t_stale,
                 2.1,
                 &audio,
+                None,
                 [0.5; crate::render::MAX_SHADER_CONTROLS],
+                &script_uniforms,
                 &bpm,
                 None,
                 |_| None,
@@ -2097,6 +2116,7 @@ mod tests {
             .collect();
         let audio = AudioUniformSnapshot::default();
         let bpm = BpmOverrideState::default();
+        let script_uniforms = crate::render::ScriptUniformTable::default();
         let tex = worker
             .render_tick(
                 &layers,
@@ -2106,7 +2126,9 @@ mod tests {
                 Instant::now(),
                 1.0,
                 &audio,
+                None,
                 [0.5; crate::render::MAX_SHADER_CONTROLS],
+                &script_uniforms,
                 &bpm,
                 None,
                 |_| Some(scene_dir.clone()),
@@ -2138,6 +2160,7 @@ mod tests {
         }];
         let audio = AudioUniformSnapshot::default();
         let bpm = BpmOverrideState::default();
+        let script_uniforms = crate::render::ScriptUniformTable::default();
         let tex = worker
             .render_tick(
                 &layers,
@@ -2147,7 +2170,9 @@ mod tests {
                 t0,
                 0.2,
                 &audio,
+                None,
                 [0.5; crate::render::MAX_SHADER_CONTROLS],
+                &script_uniforms,
                 &bpm,
                 None,
                 |_| None,
@@ -2289,6 +2314,7 @@ mod tests {
         };
         let audio = AudioUniformSnapshot::default();
         let bpm = BpmOverrideState::default();
+        let script_uniforms = crate::render::ScriptUniformTable::default();
 
         // White + white at t=0.5 must stay bright white (>= 250), zero dark dip.
         let tex_white = worker
@@ -2300,7 +2326,9 @@ mod tests {
                 t0,
                 0.1,
                 &audio,
+                None,
                 [0.5; crate::render::MAX_SHADER_CONTROLS],
+                &script_uniforms,
                 &bpm,
                 None,
                 |_| None,
@@ -2332,7 +2360,9 @@ mod tests {
                 t0,
                 0.2,
                 &audio,
+                None,
                 [0.5; crate::render::MAX_SHADER_CONTROLS],
+                &script_uniforms,
                 &bpm,
                 None,
                 |_| None,

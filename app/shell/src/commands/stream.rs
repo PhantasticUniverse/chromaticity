@@ -531,6 +531,32 @@ impl StreamTransport {
     }
 }
 
+/// Validated broadcast target retained across [`StreamLifecycle::Live`] and
+/// [`StreamLifecycle::Reconnecting`] so the reconnect watchdog can respawn
+/// `ffmpeg` cleanly without re-prompting the UI for credentials.
+///
+/// Intentionally does **not** implement `Serialize`; [`StreamSecretKey`]'s
+/// [`core::fmt::Debug`] unconditionally emits `"[REDACTED]"`.
+#[derive(Debug, Clone)]
+pub struct ReconnectTarget {
+    /// Validated RTMP/RTMPS ingest base URL (without the stream key).
+    pub ingest_url: String,
+    /// Redacted stream key secret (never logged or serialized).
+    pub stream_key: StreamSecretKey,
+    /// Target steady-state video bitrate in kbps.
+    pub bitrate_kbps: u32,
+    /// Output video width in pixels.
+    pub width: u32,
+    /// Output video height in pixels.
+    pub height: u32,
+    /// Output video frame rate in FPS.
+    pub fps: u32,
+    /// `true` when streaming the paced program mix instead of direct stdin MJPEG.
+    pub program_mix: bool,
+    /// Optional validated audio capture device identifier for direct mode.
+    pub audio_device: Option<String>,
+}
+
 /// Explicit lifecycle state machine for the managed Twitch broadcast publisher.
 ///
 /// Guarantees that `state_name()` and `StreamStatusDto::is_live` can never
@@ -544,11 +570,13 @@ pub enum StreamLifecycle {
         streamer: BroadcastStreamer,
         transport: StreamTransport,
         frames_pushed: u64,
+        target: ReconnectTarget,
     },
     /// Broadcast transport failed and is awaiting an exponential-backoff retry.
     Reconnecting {
         streamer: BroadcastStreamer,
         watchdog: ReconnectWatchdog,
+        target: ReconnectTarget,
         attempt: u32,
         next_retry_at_ms: u64,
         last_error: String,
@@ -716,9 +744,19 @@ impl TwitchStreamProcess {
         };
     }
 
-    /// Polls the running child process (if any) and transitions state to
-    /// [`StreamLifecycle::Failed`] if it exited unexpectedly.
+    /// Polls the running child process (if any), transitioning [`StreamLifecycle::Live`]
+    /// to [`StreamLifecycle::Reconnecting`] on unexpected exit, and drives
+    /// [`StreamLifecycle::Reconnecting`] respawn attempts once the backoff timer elapses.
     pub fn poll_child_health(&mut self) {
+        self.poll_child_health_at(current_unix_ms(), spawn_transport_for_target);
+    }
+
+    /// Deterministic timestamp- and spawner-injected health/reconnect poll used by
+    /// [`Self::poll_child_health`] and unit tests.
+    fn poll_child_health_at<F>(&mut self, now_ms: u64, spawner: F)
+    where
+        F: FnOnce(&ReconnectTarget) -> Result<StreamTransport, String>,
+    {
         let failure_msg: Option<String> = match &mut self.lifecycle {
             StreamLifecycle::Live {
                 transport: StreamTransport::ProgramMixRunning(paced),
@@ -766,17 +804,56 @@ impl TwitchStreamProcess {
                     }
                 })
             }
+            StreamLifecycle::Reconnecting {
+                next_retry_at_ms, ..
+            } => {
+                if now_ms < *next_retry_at_ms {
+                    return;
+                }
+                let prev = std::mem::replace(
+                    &mut self.lifecycle,
+                    StreamLifecycle::Offline { last_error: None },
+                );
+                let StreamLifecycle::Reconnecting {
+                    mut streamer,
+                    watchdog,
+                    target,
+                    ..
+                } = prev
+                else {
+                    self.lifecycle = prev;
+                    return;
+                };
+                let _ = streamer.poll_reconnect(now_ms);
+                match spawner(&target) {
+                    Ok(transport) => {
+                        let _ = streamer.on_connected(now_ms);
+                        self.lifecycle = StreamLifecycle::Live {
+                            streamer,
+                            transport,
+                            frames_pushed: 0,
+                            target,
+                        };
+                    }
+                    Err(raw_err) => {
+                        let (next_lifecycle, _) = transition_after_transport_error(
+                            streamer, watchdog, target, now_ms, &raw_err,
+                        );
+                        self.lifecycle = next_lifecycle;
+                    }
+                }
+                return;
+            }
             StreamLifecycle::Live {
                 transport: StreamTransport::ProgramMixPending(_),
                 ..
             }
             | StreamLifecycle::Offline { .. }
-            | StreamLifecycle::Reconnecting { .. }
             | StreamLifecycle::Failed { .. } => None,
         };
 
         if let Some(raw_msg) = failure_msg {
-            let _ = self.fail_live(&raw_msg);
+            let _ = self.handle_transport_failure_at(now_ms, &raw_msg);
         }
     }
 
@@ -799,23 +876,25 @@ impl TwitchStreamProcess {
             StreamLifecycle::Live {
                 streamer,
                 transport,
+                target,
                 ..
             } => {
                 transport.shutdown();
                 let watchdog = ReconnectWatchdog::new(streamer.config().max_reconnect_attempts);
                 let (next_lifecycle, msg) =
-                    transition_after_transport_error(streamer, watchdog, now_ms, raw_msg);
+                    transition_after_transport_error(streamer, watchdog, target, now_ms, raw_msg);
                 self.lifecycle = next_lifecycle;
                 msg
             }
             StreamLifecycle::Reconnecting {
                 mut streamer,
                 watchdog,
+                target,
                 ..
             } => {
                 let _ = streamer.poll_reconnect(now_ms);
                 let (next_lifecycle, msg) =
-                    transition_after_transport_error(streamer, watchdog, now_ms, raw_msg);
+                    transition_after_transport_error(streamer, watchdog, target, now_ms, raw_msg);
                 self.lifecycle = next_lifecycle;
                 msg
             }
@@ -848,6 +927,7 @@ impl TwitchStreamProcess {
 fn transition_after_transport_error(
     mut streamer: BroadcastStreamer,
     mut watchdog: ReconnectWatchdog,
+    target: ReconnectTarget,
     now_ms: u64,
     raw_msg: &str,
 ) -> (StreamLifecycle, String) {
@@ -864,6 +944,7 @@ fn transition_after_transport_error(
             StreamLifecycle::Reconnecting {
                 streamer,
                 watchdog,
+                target,
                 attempt: plan.attempt,
                 next_retry_at_ms: plan.next_retry_ms,
                 last_error: actionable.clone(),
@@ -887,6 +968,153 @@ fn transition_after_transport_error(
             exhausted,
         )
     }
+}
+
+/// Spawns a fresh [`StreamTransport`] for `target`, used both on initial start
+/// and on [`StreamLifecycle::Reconnecting`] respawn attempts.
+fn spawn_transport_for_target(target: &ReconnectTarget) -> Result<StreamTransport, String> {
+    let ffmpeg_path = resolve_ffmpeg_binary().ok_or_else(|| {
+        "ffmpeg binary not found (checked /opt/homebrew/bin/ffmpeg, /usr/local/bin/ffmpeg, and PATH)"
+            .to_owned()
+    })?;
+
+    if target.program_mix {
+        let destination = format!(
+            "{}/{}",
+            target.ingest_url.trim().trim_end_matches('/'),
+            target.stream_key.expose_secret()
+        );
+        let output_args = program_mix_output_args(
+            &destination,
+            target.bitrate_kbps,
+            target.width,
+            target.height,
+            target.fps,
+        );
+        return Ok(StreamTransport::ProgramMixPending(PendingProgramMix {
+            ffmpeg: ffmpeg_path,
+            output_args,
+            fps: target.fps,
+        }));
+    }
+
+    let args = build_twitch_ffmpeg_args(
+        &target.ingest_url,
+        &target.stream_key,
+        target.bitrate_kbps,
+        target.width,
+        target.height,
+        target.fps,
+        target.audio_device.as_deref(),
+    )?;
+
+    let mut child = Command::new(&ffmpeg_path)
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            let msg = format!("failed to spawn ffmpeg ({}): {err}", ffmpeg_path.display());
+            target.stream_key.redact_in_text(&msg)
+        })?;
+
+    let mut stdin = child.stdin.take().ok_or_else(|| {
+        let _ = child.kill();
+        let _ = child.wait();
+        "failed to attach stdin pipe to ffmpeg child process".to_owned()
+    })?;
+
+    let stderr_tail = Arc::new(Mutex::new(String::new()));
+    if let Some(mut stderr) = child.stderr.take() {
+        let tail_for_thread = Arc::clone(&stderr_tail);
+        let secret_for_thread = target.stream_key.clone();
+        let _ = std::thread::Builder::new()
+            .name("chromaticity-ffmpeg-stderr".into())
+            .spawn(move || {
+                let push_and_cap = |text: &str| {
+                    let scrubbed = secret_for_thread.redact_in_text(text);
+                    let mut guard = match tail_for_thread.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    guard.push_str(&scrubbed);
+                    if guard.len() > MAX_STDERR_CAPTURE_BYTES {
+                        let mut drain_to = guard.len() - MAX_STDERR_CAPTURE_BYTES;
+                        while !guard.is_char_boundary(drain_to) && drain_to < guard.len() {
+                            drain_to += 1;
+                        }
+                        guard.drain(..drain_to);
+                    }
+                };
+                // Buffer complete lines locally so a concurrent reader can
+                // never observe an unredacted half-key straddling a read chunk.
+                let mut pending = String::new();
+                let mut buf = [0u8; 1024];
+                let overlap_keep = secret_for_thread.expose_secret().len().saturating_sub(1);
+                loop {
+                    match stderr.read(&mut buf) {
+                        Ok(0) | Err(_) => {
+                            if !pending.is_empty() {
+                                push_and_cap(&pending);
+                            }
+                            break;
+                        }
+                        Ok(n) => {
+                            pending.push_str(&String::from_utf8_lossy(&buf[..n]));
+                            if let Some(last_sep) = pending.rfind(['\n', '\r']) {
+                                let complete = pending.drain(..=last_sep).collect::<String>();
+                                push_and_cap(&complete);
+                            } else if pending.len() > MAX_STDERR_CAPTURE_BYTES {
+                                // Retain trailing `secret.len() - 1` bytes so a key
+                                // straddling the overflow boundary is still redacted.
+                                let mut cut = pending.len().saturating_sub(overlap_keep);
+                                while cut > 0 && !pending.is_char_boundary(cut) {
+                                    cut -= 1;
+                                }
+                                let flush = pending.drain(..cut).collect::<String>();
+                                push_and_cap(&flush);
+                            }
+                        }
+                    }
+                }
+            });
+    }
+
+    // Dedicated non-blocking writer thread prevents `stdin.write_all` from
+    // ever blocking the Tauri IPC thread or deadlocking `app.twitch_stream`.
+    let (frame_tx, frame_rx) = sync_channel::<Vec<u8>>(3);
+    let writer_error = Arc::new(Mutex::new(None::<String>));
+    let writer_error_bg = Arc::clone(&writer_error);
+    let secret_for_writer = target.stream_key.clone();
+    if let Err(err) = std::thread::Builder::new()
+        .name("chromaticity-ffmpeg-writer".into())
+        .spawn(move || {
+            for frame in frame_rx {
+                if let Err(write_err) = stdin.write_all(&frame) {
+                    let msg = secret_for_writer.redact_in_text(&write_err.to_string());
+                    let mut guard = match writer_error_bg.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    *guard = Some(msg);
+                    break;
+                }
+            }
+            drop(stdin);
+        })
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("failed to spawn ffmpeg writer thread: {err}"));
+    }
+
+    Ok(StreamTransport::Direct {
+        child,
+        frame_tx,
+        writer_error,
+        stderr_tail,
+    })
 }
 
 fn read_stderr_tail_buf(stderr_tail: &Arc<Mutex<String>>) -> String {
@@ -1000,14 +1228,26 @@ pub fn start_twitch_stream_impl(
             target_fps,
         );
     }
-    let args = build_twitch_ffmpeg_args(
-        &config.ingest_url,
-        &config.stream_key,
-        target_bitrate,
-        target_width,
-        target_height,
-        target_fps,
-        audio_device.as_deref(),
+    let target = ReconnectTarget {
+        ingest_url: config.ingest_url.clone(),
+        stream_key: config.stream_key.clone(),
+        bitrate_kbps: target_bitrate,
+        width: target_width,
+        height: target_height,
+        fps: target_fps,
+        program_mix: false,
+        audio_device,
+    };
+
+    // Validate audio device & args before touching running state or spawning ffmpeg.
+    let _ = build_twitch_ffmpeg_args(
+        &target.ingest_url,
+        &target.stream_key,
+        target.bitrate_kbps,
+        target.width,
+        target.height,
+        target.fps,
+        target.audio_device.as_deref(),
     )?;
 
     let mut streamer = BroadcastStreamer::new(config.clone())
@@ -1016,10 +1256,12 @@ pub fn start_twitch_stream_impl(
         .start()
         .map_err(|err| secret.redact_in_text(&err.to_string()))?;
 
-    let ffmpeg_path = resolve_ffmpeg_binary().ok_or_else(|| {
-        "ffmpeg binary not found (checked /opt/homebrew/bin/ffmpeg, /usr/local/bin/ffmpeg, and PATH)"
-            .to_owned()
-    })?;
+    if resolve_ffmpeg_binary().is_none() {
+        return Err(
+            "ffmpeg binary not found (checked /opt/homebrew/bin/ffmpeg, /usr/local/bin/ffmpeg, and PATH)"
+                .to_owned(),
+        );
+    }
 
     let mut proc_guard = match app.twitch_stream.lock() {
         Ok(g) => g,
@@ -1029,118 +1271,18 @@ pub fn start_twitch_stream_impl(
     // Always clean up any previous child process before spawning a new one.
     proc_guard.stop();
 
-    let mut child = Command::new(&ffmpeg_path)
-        .args(&args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| {
-            let msg = format!("failed to spawn ffmpeg ({}): {err}", ffmpeg_path.display());
-            let redacted = secret.redact_in_text(&msg);
+    let transport = match spawn_transport_for_target(&target) {
+        Ok(t) => t,
+        Err(err) => {
+            let redacted = secret.redact_in_text(&err);
             proc_guard.record_offline_error(redacted.clone());
-            redacted
-        })?;
-
-    let mut stdin = child.stdin.take().ok_or_else(|| {
-        let _ = child.kill();
-        let _ = child.wait();
-        let msg = "failed to attach stdin pipe to ffmpeg child process".to_owned();
-        proc_guard.record_offline_error(msg.clone());
-        msg
-    })?;
-
-    let stderr_tail = Arc::new(Mutex::new(String::new()));
-    if let Some(mut stderr) = child.stderr.take() {
-        let tail_for_thread = Arc::clone(&stderr_tail);
-        let secret_for_thread = secret.clone();
-        let _ = std::thread::Builder::new()
-            .name("chromaticity-ffmpeg-stderr".into())
-            .spawn(move || {
-                let push_and_cap = |text: &str| {
-                    let scrubbed = secret_for_thread.redact_in_text(text);
-                    let mut guard = match tail_for_thread.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                    guard.push_str(&scrubbed);
-                    if guard.len() > MAX_STDERR_CAPTURE_BYTES {
-                        let mut drain_to = guard.len() - MAX_STDERR_CAPTURE_BYTES;
-                        while !guard.is_char_boundary(drain_to) && drain_to < guard.len() {
-                            drain_to += 1;
-                        }
-                        guard.drain(..drain_to);
-                    }
-                };
-                // Buffer complete lines locally so a concurrent reader can
-                // never observe an unredacted half-key straddling a read chunk.
-                let mut pending = String::new();
-                let mut buf = [0u8; 1024];
-                let overlap_keep = secret_for_thread.expose_secret().len().saturating_sub(1);
-                loop {
-                    match stderr.read(&mut buf) {
-                        Ok(0) | Err(_) => {
-                            if !pending.is_empty() {
-                                push_and_cap(&pending);
-                            }
-                            break;
-                        }
-                        Ok(n) => {
-                            pending.push_str(&String::from_utf8_lossy(&buf[..n]));
-                            if let Some(last_sep) = pending.rfind(['\n', '\r']) {
-                                let complete = pending.drain(..=last_sep).collect::<String>();
-                                push_and_cap(&complete);
-                            } else if pending.len() > MAX_STDERR_CAPTURE_BYTES {
-                                // Retain trailing `secret.len() - 1` bytes so a key
-                                // straddling the overflow boundary is still redacted.
-                                let mut cut = pending.len().saturating_sub(overlap_keep);
-                                while cut > 0 && !pending.is_char_boundary(cut) {
-                                    cut -= 1;
-                                }
-                                let flush = pending.drain(..cut).collect::<String>();
-                                push_and_cap(&flush);
-                            }
-                        }
-                    }
-                }
-            });
-    }
+            return Err(redacted);
+        }
+    };
 
     if let Err(err) = streamer.on_connected(current_unix_ms()) {
-        drop(stdin);
-        let _ = child.kill();
-        let _ = child.wait();
+        transport.shutdown();
         return Err(secret.redact_in_text(&err.to_string()));
-    }
-
-    // Dedicated non-blocking writer thread prevents `stdin.write_all` from
-    // ever blocking the Tauri IPC thread or deadlocking `app.twitch_stream`.
-    let (frame_tx, frame_rx) = sync_channel::<Vec<u8>>(3);
-    let writer_error = Arc::new(Mutex::new(None::<String>));
-    let writer_error_bg = Arc::clone(&writer_error);
-    let secret_for_writer = secret.clone();
-    if let Err(err) = std::thread::Builder::new()
-        .name("chromaticity-ffmpeg-writer".into())
-        .spawn(move || {
-            for frame in frame_rx {
-                if let Err(write_err) = stdin.write_all(&frame) {
-                    let msg = secret_for_writer.redact_in_text(&write_err.to_string());
-                    let mut guard = match writer_error_bg.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                    *guard = Some(msg);
-                    break;
-                }
-            }
-            drop(stdin);
-        })
-    {
-        let _ = child.kill();
-        let _ = child.wait();
-        let msg = format!("failed to spawn ffmpeg writer thread: {err}");
-        proc_guard.record_offline_error(msg.clone());
-        return Err(msg);
     }
 
     proc_guard.protocol = config.protocol;
@@ -1152,13 +1294,9 @@ pub fn start_twitch_stream_impl(
     proc_guard.encoder = selected_video_encoder().to_owned();
     proc_guard.lifecycle = StreamLifecycle::Live {
         streamer,
-        transport: StreamTransport::Direct {
-            child,
-            frame_tx,
-            writer_error,
-            stderr_tail,
-        },
+        transport,
         frames_pushed: 0,
+        target,
     };
 
     Ok(proc_guard.status_dto())
@@ -1176,21 +1314,22 @@ fn start_program_mix_stream(
     height: u32,
     fps: u32,
 ) -> Result<StreamStatusDto, String> {
-    let destination = format!(
-        "{}/{}",
-        config.ingest_url.trim().trim_end_matches('/'),
-        config.stream_key.expose_secret()
-    );
-    let output_args = program_mix_output_args(&destination, bitrate_kbps, width, height, fps);
+    let target = ReconnectTarget {
+        ingest_url: config.ingest_url.clone(),
+        stream_key: config.stream_key.clone(),
+        bitrate_kbps,
+        width,
+        height,
+        fps,
+        program_mix: true,
+        audio_device: None,
+    };
     let mut streamer = BroadcastStreamer::new(config.clone())
         .map_err(|err| secret.redact_in_text(&err.to_string()))?;
     streamer
         .start()
         .map_err(|err| secret.redact_in_text(&err.to_string()))?;
-    let ffmpeg = resolve_ffmpeg_binary().ok_or_else(|| {
-        "ffmpeg binary not found (checked /opt/homebrew/bin/ffmpeg, /usr/local/bin/ffmpeg, and PATH)"
-            .to_owned()
-    })?;
+    let transport = spawn_transport_for_target(&target)?;
     let mut proc_guard = match app.twitch_stream.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
@@ -1208,12 +1347,9 @@ fn start_program_mix_stream(
     proc_guard.encoder = selected_video_encoder().to_owned();
     proc_guard.lifecycle = StreamLifecycle::Live {
         streamer,
-        transport: StreamTransport::ProgramMixPending(PendingProgramMix {
-            ffmpeg,
-            output_args,
-            fps,
-        }),
+        transport,
         frames_pushed: 0,
+        target,
     };
     Ok(proc_guard.status_dto())
 }
@@ -1266,6 +1402,7 @@ fn push_program_mix_frame(
         streamer,
         transport: StreamTransport::ProgramMixPending(pending),
         frames_pushed,
+        target,
     } = prev
     else {
         proc_guard.lifecycle = prev;
@@ -1286,14 +1423,20 @@ fn push_program_mix_frame(
                 streamer,
                 transport: StreamTransport::ProgramMixRunning(encoder),
                 frames_pushed: next_count,
+                target,
             };
             Ok(next_count)
         }
         Err(err) => {
             let raw_msg = format!("program-mix stream stopped: {err}");
             let watchdog = ReconnectWatchdog::new(streamer.config().max_reconnect_attempts);
-            let (next_lifecycle, msg) =
-                transition_after_transport_error(streamer, watchdog, current_unix_ms(), &raw_msg);
+            let (next_lifecycle, msg) = transition_after_transport_error(
+                streamer,
+                watchdog,
+                target,
+                current_unix_ms(),
+                &raw_msg,
+            );
             proc_guard.lifecycle = next_lifecycle;
             Err(msg)
         }
@@ -1748,6 +1891,16 @@ mod tests {
                 fps: 30,
             }),
             frames_pushed: 7,
+            target: ReconnectTarget {
+                ingest_url: config.ingest_url.clone(),
+                stream_key: config.stream_key.clone(),
+                bitrate_kbps: 6_000,
+                width: 1280,
+                height: 720,
+                fps: 30,
+                program_mix: true,
+                audio_device: None,
+            },
         };
         let live = proc.status_dto();
         assert_eq!(proc.state_name(), "live");
@@ -1819,6 +1972,16 @@ mod tests {
                     fps: 30,
                 }),
                 frames_pushed: 12,
+                target: ReconnectTarget {
+                    ingest_url: config.ingest_url.clone(),
+                    stream_key: config.stream_key.clone(),
+                    bitrate_kbps: 6_000,
+                    width: 1280,
+                    height: 720,
+                    fps: 30,
+                    program_mix: true,
+                    audio_device: None,
+                },
             };
             proc
         };
@@ -1897,5 +2060,125 @@ mod tests {
         assert_eq!(stopped_dto.state, "offline");
         assert!(!stopped_dto.is_live);
         assert!(stopped_dto.last_error.is_none());
+    }
+
+    #[test]
+    fn poll_child_health_respawns_reconnecting_to_live_and_fails_when_exhausted() {
+        let secret_raw = "live_respawn_secret_987";
+        let config = build_validated_endpoint_config(
+            "rtmps://live.twitch.tv/app",
+            StreamSecretKey::new(secret_raw),
+            6_000,
+        )
+        .unwrap();
+
+        let make_live = || {
+            let mut streamer = BroadcastStreamer::new(config.clone()).unwrap();
+            streamer.start().unwrap();
+            streamer.on_connected(1_000).unwrap();
+            let mut proc = TwitchStreamProcess::new();
+            proc.lifecycle = StreamLifecycle::Live {
+                streamer,
+                transport: StreamTransport::ProgramMixPending(PendingProgramMix {
+                    ffmpeg: PathBuf::from("/nonexistent/ffmpeg"),
+                    output_args: vec![],
+                    fps: 30,
+                }),
+                frames_pushed: 42,
+                target: ReconnectTarget {
+                    ingest_url: config.ingest_url.clone(),
+                    stream_key: config.stream_key.clone(),
+                    bitrate_kbps: 6_000,
+                    width: 1280,
+                    height: 720,
+                    fps: 30,
+                    program_mix: true,
+                    audio_device: None,
+                },
+            };
+            proc
+        };
+
+        // Case 1: Reconnecting -> Live once backoff timer elapses and spawner succeeds.
+        let mut proc = make_live();
+        let _ = proc.handle_transport_failure_at(10_000, "broken pipe");
+        assert_eq!(proc.state_name(), "reconnecting");
+
+        // Before next_retry_at_ms (11_000), spawner must not fire.
+        let mut spawn_calls = 0u32;
+        proc.poll_child_health_at(10_500, |_| {
+            spawn_calls += 1;
+            Err("should not be called early".to_owned())
+        });
+        assert_eq!(spawn_calls, 0);
+        assert_eq!(proc.state_name(), "reconnecting");
+
+        // At next_retry_at_ms (11_000), spawner fires and transitions Reconnecting -> Live.
+        proc.poll_child_health_at(11_000, |target| {
+            spawn_calls += 1;
+            assert_eq!(target.ingest_url, "rtmps://live.twitch.tv/app");
+            assert_eq!(target.bitrate_kbps, 6_000);
+            assert_eq!(target.width, 1280);
+            assert_eq!(target.height, 720);
+            assert_eq!(target.fps, 30);
+            assert!(target.program_mix);
+            // Debug output must never leak the stream key.
+            let dbg = format!("{target:?}");
+            assert!(!dbg.contains(secret_raw));
+            assert!(dbg.contains(REDACTED_SECRET_PLACEHOLDER));
+            Ok(StreamTransport::ProgramMixPending(PendingProgramMix {
+                ffmpeg: PathBuf::from("/respawned/ffmpeg"),
+                output_args: vec![],
+                fps: target.fps,
+            }))
+        });
+        assert_eq!(spawn_calls, 1);
+        let live_dto = proc.status_dto();
+        assert_eq!(proc.state_name(), "live");
+        assert_eq!(live_dto.state, "live");
+        assert!(live_dto.is_live);
+        assert!(proc.is_accepting_frames());
+        assert_eq!(live_dto.frames_pushed, 0);
+        assert!(live_dto.last_error.is_none());
+
+        // Case 2: Repeated respawn failures advance watchdog and transition Reconnecting -> Failed.
+        let mut proc_fail = make_live();
+        let _ = proc_fail.handle_transport_failure_at(10_000, "initial drop");
+        assert_eq!(proc_fail.state_name(), "reconnecting");
+
+        // Attempt 1 respawn at 11_000 fails -> schedules attempt 2 at 13_000.
+        proc_fail.poll_child_health_at(11_000, |_| {
+            Err(format!("rtmps://live.twitch.tv/app/{secret_raw}: refused"))
+        });
+        assert_eq!(proc_fail.state_name(), "reconnecting");
+        let err_after_1 = proc_fail.status_dto().last_error.unwrap();
+        assert!(!err_after_1.contains(secret_raw));
+        assert!(err_after_1.contains(REDACTED_SECRET_PLACEHOLDER));
+        assert!(err_after_1.contains("attempt 2/3"));
+
+        // Attempt 2 respawn at 13_000 fails -> schedules attempt 3 at 17_000.
+        proc_fail.poll_child_health_at(13_000, |_| Err("dns failure".to_owned()));
+        assert_eq!(proc_fail.state_name(), "reconnecting");
+        assert!(
+            proc_fail
+                .status_dto()
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("attempt 3/3"))
+        );
+
+        // Attempt 3 respawn at 17_000 fails -> retries exhausted -> Failed.
+        proc_fail.poll_child_health_at(17_000, |_| {
+            Err(format!("rtmps://live.twitch.tv/app/{secret_raw}: timeout"))
+        });
+        let failed_dto = proc_fail.status_dto();
+        assert_eq!(proc_fail.state_name(), "failed");
+        assert_eq!(failed_dto.state, "failed");
+        assert!(!failed_dto.is_live);
+        assert!(failed_dto.last_error.as_deref().is_some_and(|e| {
+            e.contains("exhausted 3 reconnect attempts")
+                && e.contains(REDACTED_SECRET_PLACEHOLDER)
+                && !e.contains(secret_raw)
+        }));
     }
 }

@@ -1689,14 +1689,18 @@ pub(crate) fn render_slot_visit<R>(
     elapsed_secs: f32,
     frame: u64,
     audio: &AudioUniformSnapshot,
+    spectrum_64: Option<[f32; 64]>,
     controls: ShaderControls,
+    script_uniforms: &ScriptUniformTable,
     bpm_override: &BpmOverrideState,
     external_clock: Option<ExternalClockSample>,
     envelopes: &SynAudioEnvelopes,
     visit: impl FnOnce(&chromaticity_render::wgpu::Texture) -> R,
 ) -> Result<R, String> {
     let mut no_meta = None;
-    renderer.upload_spectrum(&expand_fft8_to_spectrum64(&audio.fft_bands));
+    let spectrum_bins = spectrum_64.unwrap_or_else(|| expand_fft8_to_spectrum64(&audio.fft_bands));
+    renderer.upload_spectrum(&spectrum_bins);
+    renderer.upload_script_uniforms(&script_uniforms.values);
     render_slot(
         slot,
         renderer,
@@ -1707,7 +1711,7 @@ pub(crate) fn render_slot_visit<R>(
         frame,
         audio,
         controls,
-        &[],
+        &script_uniforms.names,
         bpm_override,
         external_clock,
         envelopes,
@@ -3902,6 +3906,159 @@ void main() {
             (98..=106).contains(&bytes[1]),
             "custom_glow*0.5=0.4 must render ~102 green channel, got {}",
             bytes[1]
+        );
+    }
+
+    #[test]
+    fn gpu_preview_engine_prefers_live_spectrum_64_over_fft8_upsampling_and_falls_back_on_clear() {
+        let shader = r#"
+#version 450
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 fragColor;
+
+layout(set = 0, binding = 0) uniform Uniforms {
+    vec4 chroma_Time;
+    vec4 chroma_Resolution;
+    vec4 chroma_BPM;
+    vec4 chroma_AudioRMS;
+    vec4 chroma_AudioPeak;
+    float chroma_AudioFFT[8];
+    vec4 chroma_Ctrl0;
+    vec4 chroma_Ctrl1;
+    vec4 chroma_Ctrl2;
+    vec4 chroma_Ctrl3;
+};
+
+void main() {
+    float bin48 = texture(chroma_Spectrum, vec2((48.0 + 0.5) / 64.0, 0.5)).r;
+    float bin4 = texture(chroma_Spectrum, vec2((4.0 + 0.5) / 64.0, 0.5)).r;
+    fragColor = vec4(bin48, bin4, 0.0, 1.0) + 0.0 * chroma_Time;
+}
+"#;
+        let mut engine = GpuPreviewEngine::new();
+        engine.set_inline_shader("spectrum-64-override-test".into(), shader.to_string());
+
+        // Non-zero 8-band FFT whose upsampled fallback would light up bin 4 (~1.0)
+        // and leave bin 48 dark (0.0).
+        let audio = AudioUniformSnapshot {
+            fft_bands: [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..AudioUniformSnapshot::default()
+        };
+
+        // Live 64-band spectrum has the opposite signature: bin 48 = 1.0, bin 4 = 0.0.
+        let mut live_bins = [0.0_f32; 64];
+        live_bins[48] = 1.0;
+        live_bins[4] = 0.0;
+        engine.set_spectrum_64(live_bins);
+
+        let with_live = engine
+            .render_frame(16, 16, 0.5, 1, &audio, [0.5; MAX_SHADER_CONTROLS])
+            .expect("live 64-band override must render on Metal");
+        assert!(
+            with_live[0] >= 250,
+            "live spectrum_64 bin 48 must win over fft_bands upsampling (expected ~255, got {})",
+            with_live[0]
+        );
+        assert!(
+            with_live[1] <= 5,
+            "live spectrum_64 bin 4 must stay dark despite fft_bands[0]=1.0 (expected ~0, got {})",
+            with_live[1]
+        );
+
+        // Clearing the live override restores fallback to expand_fft8_to_spectrum64(&audio.fft_bands).
+        engine.clear_spectrum_64();
+        let with_fallback = engine
+            .render_frame(16, 16, 0.6, 2, &audio, [0.5; MAX_SHADER_CONTROLS])
+            .expect("fft_bands fallback must render on Metal");
+        assert!(
+            with_fallback[0] <= 5,
+            "fallback bin 48 must be dark when fft_bands[6]=0 (got {})",
+            with_fallback[0]
+        );
+        assert!(
+            with_fallback[1] >= 250,
+            "fallback bin 4 must be bright when fft_bands[0..2]=1.0 (got {})",
+            with_fallback[1]
+        );
+    }
+
+    #[test]
+    fn render_slot_visit_uploads_live_spectrum_64_and_script_uniforms() {
+        let Ok(renderer) = MultipassRenderer::new() else {
+            return;
+        };
+        let shader = r#"
+#version 450
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 fragColor;
+
+layout(set = 0, binding = 0) uniform Uniforms {
+    vec4 chroma_Time;
+    vec4 chroma_Resolution;
+    vec4 chroma_BPM;
+    vec4 chroma_AudioRMS;
+    vec4 chroma_AudioPeak;
+    float chroma_AudioFFT[8];
+    vec4 chroma_Ctrl0;
+    vec4 chroma_Ctrl1;
+    vec4 chroma_Ctrl2;
+    vec4 chroma_Ctrl3;
+};
+
+uniform float layer_boost;
+
+void main() {
+    float bin52 = texture(chroma_Spectrum, vec2((52.0 + 0.5) / 64.0, 0.5)).r;
+    fragColor = vec4(layer_boost, bin52, 0.0, 1.0) + 0.0 * chroma_Time;
+}
+"#;
+        let mut slot = SceneSlot::with_state(GpuRenderState::Active {
+            scene_id: "slot-visit-script-spectrum".into(),
+            shader_path: PathBuf::from("<inline>"),
+            fragment_source: shader.to_string(),
+            extra_passes: Vec::new(),
+            frames_rendered: 0,
+            last_frame_ms: 0.0,
+        });
+        let mut emitted = HashMap::new();
+        emitted.insert("layer_boost".to_string(), 0.75);
+        let script_uniforms = pack_script_uniforms(&emitted);
+
+        let mut live_bins = [0.0_f32; 64];
+        live_bins[52] = 0.5;
+
+        let audio = AudioUniformSnapshot::default();
+        let bpm = BpmOverrideState::default();
+        let envelopes = SynAudioEnvelopes::default();
+
+        let rgba = render_slot_visit(
+            &mut slot,
+            &renderer,
+            None,
+            (16, 16),
+            0.25,
+            1,
+            &audio,
+            Some(live_bins),
+            [0.5; MAX_SHADER_CONTROLS],
+            &script_uniforms,
+            &bpm,
+            None,
+            &envelopes,
+            |tex| read_texture_rgba8(&renderer, tex),
+        )
+        .expect("render_slot_visit must render with script uniforms and live spectrum_64")
+        .expect("readback must succeed");
+
+        assert!(
+            (187..=195).contains(&rgba[0]),
+            "layer_boost=0.75 must render ~191 red channel, got {}",
+            rgba[0]
+        );
+        assert!(
+            (123..=132).contains(&rgba[1]),
+            "live spectrum_64 bin 52=0.5 must render ~128 green channel, got {}",
+            rgba[1]
         );
     }
 }

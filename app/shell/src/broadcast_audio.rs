@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use chromaticity_audio::cpal_source::SYSTEM_AUDIO_PREFERENCE;
 use chromaticity_audio::mixer::{BroadcastMixer, BusId};
 use chromaticity_audio::pcm_tap::{BROADCAST_RATE_HZ, PcmTap};
+use chromaticity_audio::runtime::{AudioRuntime, AudioRuntimeConfig, AudioRuntimeHandle};
 use tauri::{AppHandle, Manager};
 
 /// Frames per mixer block: 10 ms at [`BROADCAST_RATE_HZ`].
@@ -113,6 +114,41 @@ const SINK_FRAMES: usize = (BROADCAST_RATE_HZ / 2) as usize;
 const BUS_MASTER: u8 = 0;
 const BUS_MIC: u8 = 1;
 
+/// Explicit lifecycle state machine for the optional secondary microphone
+/// capture stream owned by [`BroadcastAudio`].
+#[derive(Debug, Default)]
+pub enum SecondaryMicCaptureState {
+    /// No secondary microphone capture stream is active.
+    #[default]
+    Idle,
+    /// Actively capturing secondary microphone audio into the `mic` bus tap via
+    /// a dedicated [`AudioRuntimeHandle`].
+    Capturing {
+        device_name: String,
+        _runtime: Box<AudioRuntimeHandle>,
+    },
+}
+
+impl SecondaryMicCaptureState {
+    /// Deterministic lowercase state label for diagnostics.
+    #[must_use]
+    pub const fn state_name(&self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Capturing { .. } => "capturing",
+        }
+    }
+
+    /// Active secondary microphone device name, if capturing.
+    #[must_use]
+    pub fn device_name(&self) -> Option<&str> {
+        match self {
+            Self::Idle => None,
+            Self::Capturing { device_name, .. } => Some(device_name.as_str()),
+        }
+    }
+}
+
 /// Shared broadcast-audio state held by `AppState`.
 #[derive(Debug)]
 pub struct BroadcastAudio {
@@ -121,6 +157,8 @@ pub struct BroadcastAudio {
     /// Optional secondary microphone PCM tap mixed simultaneously alongside
     /// the primary `MasterAudio` tap.
     mic_tap: Mutex<Option<PcmTap>>,
+    /// Explicit capture lifecycle owning the secondary microphone runtime.
+    mic_capture: Mutex<SecondaryMicCaptureState>,
     sinks: Mutex<Vec<(u64, PcmTap)>>,
     replay: Mutex<std::collections::VecDeque<ReplayBlock>>,
     drift: Mutex<DriftController>,
@@ -145,6 +183,7 @@ impl BroadcastAudio {
         Self {
             tap: PcmTap::new_steerable(TAP_FRAMES),
             mic_tap: Mutex::new(None),
+            mic_capture: Mutex::new(SecondaryMicCaptureState::Idle),
             sinks: Mutex::new(Vec::new()),
             replay: Mutex::new(std::collections::VecDeque::new()),
             drift: Mutex::new(DriftController::default()),
@@ -269,6 +308,87 @@ impl BroadcastAudio {
             Err(p) => p.into_inner(),
         };
         guard.clone()
+    }
+
+    /// Return the active secondary microphone device name, if capturing.
+    #[must_use]
+    pub fn secondary_mic_device(&self) -> Option<String> {
+        let guard = match self.mic_capture.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.device_name().map(str::to_owned)
+    }
+
+    /// Return the deterministic lowercase secondary microphone capture state
+    /// (`"idle"` or `"capturing"`).
+    #[must_use]
+    pub fn secondary_mic_state_name(&self) -> &'static str {
+        let guard = match self.mic_capture.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.state_name()
+    }
+
+    /// Attach a dedicated secondary microphone capture runtime feeding
+    /// [`Self::set_secondary_mic_tap`], or detach cleanly when `device_name`
+    /// is `None` (or whitespace-only).
+    ///
+    /// Any previous secondary microphone runtime is shut down and joined
+    /// outside the mutex lock so callers never block other audio threads.
+    pub fn attach_secondary_mic_device(
+        &self,
+        device_name: Option<String>,
+    ) -> Result<Option<String>, String> {
+        let normalized = device_name
+            .map(|raw| raw.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let Some(name) = normalized else {
+            self.clear_secondary_mic_tap();
+            let prev = {
+                let mut guard = match self.mic_capture.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                std::mem::replace(&mut *guard, SecondaryMicCaptureState::Idle)
+            };
+            drop(prev);
+            return Ok(None);
+        };
+
+        if name.chars().any(char::is_control) {
+            return Err(
+                "secondary microphone device name must not contain control characters".to_owned(),
+            );
+        }
+
+        let mic_tap = PcmTap::new(TAP_FRAMES);
+        let config = AudioRuntimeConfig {
+            pcm_tap: Some(mic_tap.clone()),
+            ..AudioRuntimeConfig::default()
+        };
+        let runtime = AudioRuntime::with_preferred_device(Some(&name), config);
+        let handle = runtime.spawn();
+
+        self.set_secondary_mic_tap(mic_tap);
+        let prev = {
+            let mut guard = match self.mic_capture.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            std::mem::replace(
+                &mut *guard,
+                SecondaryMicCaptureState::Capturing {
+                    device_name: name.clone(),
+                    _runtime: Box::new(handle),
+                },
+            )
+        };
+        drop(prev);
+
+        Ok(Some(name))
     }
 
     /// Turn clock-drift steering on or off (on by default).
@@ -937,5 +1057,61 @@ mod tests {
                 "expected master-only 0.20 after clear_secondary_mic_tap, got {sample}"
             );
         }
+    }
+
+    #[test]
+    fn attach_and_clear_secondary_mic_device_transitions_state_cleanly() {
+        let audio = BroadcastAudio::new();
+        assert_eq!(audio.secondary_mic_state_name(), "idle");
+        assert!(audio.secondary_mic_device().is_none());
+        assert!(audio.secondary_mic_tap().is_none());
+
+        // Control characters are rejected without mutating idle state.
+        let invalid_err = audio
+            .attach_secondary_mic_device(Some("bad\0mic".to_owned()))
+            .unwrap_err();
+        assert!(invalid_err.contains("control characters"));
+        assert_eq!(audio.secondary_mic_state_name(), "idle");
+        assert!(audio.secondary_mic_tap().is_none());
+
+        // Attaching a device transitions Idle -> Capturing and installs a live tap.
+        let attached = audio
+            .attach_secondary_mic_device(Some("  Test Studio Mic  ".to_owned()))
+            .expect("attach secondary mic");
+        assert_eq!(attached.as_deref(), Some("Test Studio Mic"));
+        assert_eq!(audio.secondary_mic_state_name(), "capturing");
+        assert_eq!(
+            audio.secondary_mic_device().as_deref(),
+            Some("Test Studio Mic")
+        );
+        assert!(audio.secondary_mic_tap().is_some());
+
+        // Re-attaching swaps cleanly to the new device name.
+        let replaced = audio
+            .attach_secondary_mic_device(Some("Backup USB Mic".to_owned()))
+            .expect("replace secondary mic");
+        assert_eq!(replaced.as_deref(), Some("Backup USB Mic"));
+        assert_eq!(audio.secondary_mic_state_name(), "capturing");
+        assert_eq!(
+            audio.secondary_mic_device().as_deref(),
+            Some("Backup USB Mic")
+        );
+        assert!(audio.secondary_mic_tap().is_some());
+
+        // Detaching with None transitions Capturing -> Idle and clears the tap.
+        let cleared = audio
+            .attach_secondary_mic_device(None)
+            .expect("detach secondary mic");
+        assert!(cleared.is_none());
+        assert_eq!(audio.secondary_mic_state_name(), "idle");
+        assert!(audio.secondary_mic_device().is_none());
+        assert!(audio.secondary_mic_tap().is_none());
+
+        // Whitespace-only input also detaches cleanly (idempotent when idle).
+        let blank = audio
+            .attach_secondary_mic_device(Some("   ".to_owned()))
+            .expect("detach whitespace mic");
+        assert!(blank.is_none());
+        assert_eq!(audio.secondary_mic_state_name(), "idle");
     }
 }
