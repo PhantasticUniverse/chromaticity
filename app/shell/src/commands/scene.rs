@@ -131,6 +131,13 @@ pub(crate) fn load_scene_impl(
         script_guard.set_scene(payload.id.clone(), &path_buf);
     }
 
+    // Clear the previous scene's in-memory preset bank so slots from Scene A
+    // never leak into Scene B even when no disk preset bank exists for Scene B.
+    match app.state.lock() {
+        Ok(mut state) => state.clear_all_presets(),
+        Err(poisoned) => poisoned.into_inner().clear_all_presets(),
+    }
+
     // Store the parsed scene + path on AppState behind the mutex.
     // Mutex poison-recovery follows the workspace pattern: read
     // through `match lock() { Ok(g) => g, Err(p) => p.into_inner() }`

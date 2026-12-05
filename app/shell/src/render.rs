@@ -423,6 +423,14 @@ impl BpmOverrideState {
     }
 }
 
+/// Active external clock reading (e.g. locked 24 PPQN MIDI Clock) injected
+/// into BPM uniform resolution when [`BpmOverrideMode::Auto`] is active.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExternalClockSample {
+    pub bpm: f32,
+    pub beat_phase: f32,
+}
+
 /// Resolved per-frame BPM and beat-phase uniform values packed into `chroma_BPM` (`vec4`).
 ///
 /// Layout in `chroma_BPM`:
@@ -457,8 +465,28 @@ pub fn resolve_bpm_uniforms(
     audio_bpm: f32,
     override_state: &BpmOverrideState,
 ) -> ResolvedBpmUniforms {
+    resolve_bpm_uniforms_with_clock(elapsed_secs, audio_bpm, override_state, None)
+}
+
+/// Compute the effective per-frame BPM, beat-time, beat-pulse, and beat-sine
+/// uniforms from elapsed shell time, live audio-detected BPM, the active
+/// [`BpmOverrideState`], and an optional locked external clock sample (such as
+/// 24 PPQN MIDI Clock from [`chromaticity_runtime::clock_sync::ClockSyncCoordinator`]).
+///
+/// Precedence:
+/// - [`BpmOverrideMode::Off`]: always zeroes all BPM uniforms.
+/// - [`BpmOverrideMode::Manual`]: always locks to the manual BPM and ignores external clock.
+/// - [`BpmOverrideMode::Auto`]: uses `external_clock` (BPM + beat phase) when present and valid,
+///   otherwise falls back to `audio_bpm`.
+#[must_use]
+pub fn resolve_bpm_uniforms_with_clock(
+    elapsed_secs: f32,
+    audio_bpm: f32,
+    override_state: &BpmOverrideState,
+    external_clock: Option<ExternalClockSample>,
+) -> ResolvedBpmUniforms {
     let sanitized = override_state.sanitized();
-    let effective_bpm = match sanitized.mode {
+    let (effective_bpm, external_phase) = match sanitized.mode {
         BpmOverrideMode::Off => {
             return ResolvedBpmUniforms {
                 bpm: 0.0,
@@ -468,13 +496,15 @@ pub fn resolve_bpm_uniforms(
             };
         }
         BpmOverrideMode::Auto => {
-            if audio_bpm.is_finite() && audio_bpm > 0.0 {
-                audio_bpm
+            if let Some(ext) = external_clock.filter(|c| c.bpm.is_finite() && c.bpm > 0.0) {
+                (ext.bpm, Some(ext.beat_phase))
+            } else if audio_bpm.is_finite() && audio_bpm > 0.0 {
+                (audio_bpm, None)
             } else {
-                0.0
+                (0.0, None)
             }
         }
-        BpmOverrideMode::Manual { bpm } => bpm,
+        BpmOverrideMode::Manual { bpm } => (bpm, None),
     };
 
     if effective_bpm <= 0.0 {
@@ -494,8 +524,19 @@ pub fn resolve_bpm_uniforms(
     let resync_secs = (sanitized.resync_epoch_ms as f64) / 1000.0;
     let dt_secs = (elapsed_s - resync_secs).max(0.0);
     let beats_per_sec = f64::from(effective_bpm) / 60.0;
-    let beat_time = (dt_secs * beats_per_sec) as f32 + sanitized.phase_offset_beats;
-    let phase = beat_time.rem_euclid(1.0);
+    let (beat_time, phase) = if let Some(ext_phase_raw) = external_phase {
+        let ext_phase = if ext_phase_raw.is_finite() {
+            ext_phase_raw
+        } else {
+            0.0
+        };
+        let phase = (ext_phase + sanitized.phase_offset_beats).rem_euclid(1.0);
+        let whole_beats = (dt_secs * beats_per_sec).floor() as f32;
+        (whole_beats + phase, phase)
+    } else {
+        let beat_time = (dt_secs * beats_per_sec) as f32 + sanitized.phase_offset_beats;
+        (beat_time, beat_time.rem_euclid(1.0))
+    };
     let on_beat = (-phase * ON_BEAT_DECAY_RATE).exp().clamp(0.0, 1.0);
     let bpm_sin = (0.5 + 0.5 * (phase * std::f32::consts::TAU).sin()).clamp(0.0, 1.0);
 
@@ -1042,6 +1083,34 @@ impl GpuPreviewEngine {
         bpm_override: &BpmOverrideState,
         meta: &MetaColorConfig,
     ) -> Result<Vec<u8>, String> {
+        self.render_frame_with_meta_and_clock(
+            width,
+            height,
+            elapsed_secs,
+            frame,
+            audio,
+            controls,
+            bpm_override,
+            None,
+            meta,
+        )
+    }
+
+    /// [`Self::render_frame_with_meta`] with an optional active external clock
+    /// reading (e.g. locked 24 PPQN MIDI Clock) applied in [`BpmOverrideMode::Auto`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_frame_with_meta_and_clock(
+        &mut self,
+        width: u32,
+        height: u32,
+        elapsed_secs: f32,
+        frame: u64,
+        audio: &AudioUniformSnapshot,
+        controls: ShaderControls,
+        bpm_override: &BpmOverrideState,
+        external_clock: Option<ExternalClockSample>,
+        meta: &MetaColorConfig,
+    ) -> Result<Vec<u8>, String> {
         self.render_inner(
             width,
             height,
@@ -1050,6 +1119,7 @@ impl GpuPreviewEngine {
             audio,
             controls,
             bpm_override,
+            external_clock,
             true,
             |target, renderer, meta_pass| {
                 if meta.is_identity() {
@@ -1077,6 +1147,34 @@ impl GpuPreviewEngine {
         bpm_override: &BpmOverrideState,
         visit: impl FnOnce(&MultipassRenderer, &chromaticity_render::wgpu::Texture) -> R,
     ) -> Result<R, String> {
+        self.render_frame_visit_with_clock(
+            width,
+            height,
+            elapsed_secs,
+            frame,
+            audio,
+            controls,
+            bpm_override,
+            None,
+            visit,
+        )
+    }
+
+    /// [`Self::render_frame_visit`] with an optional active external clock
+    /// reading (e.g. locked 24 PPQN MIDI Clock) applied in [`BpmOverrideMode::Auto`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_frame_visit_with_clock<R>(
+        &mut self,
+        width: u32,
+        height: u32,
+        elapsed_secs: f32,
+        frame: u64,
+        audio: &AudioUniformSnapshot,
+        controls: ShaderControls,
+        bpm_override: &BpmOverrideState,
+        external_clock: Option<ExternalClockSample>,
+        visit: impl FnOnce(&MultipassRenderer, &chromaticity_render::wgpu::Texture) -> R,
+    ) -> Result<R, String> {
         self.render_inner(
             width,
             height,
@@ -1085,6 +1183,7 @@ impl GpuPreviewEngine {
             audio,
             controls,
             bpm_override,
+            external_clock,
             false,
             |target, renderer, _| {
                 let tex = target.texture(renderer)?;
@@ -1110,6 +1209,7 @@ impl GpuPreviewEngine {
         audio: &AudioUniformSnapshot,
         controls: ShaderControls,
         bpm_override: &BpmOverrideState,
+        external_clock: Option<ExternalClockSample>,
         records_frame_time: bool,
         finish: impl FnOnce(
             RenderTarget<'_>,
@@ -1144,7 +1244,8 @@ impl GpuPreviewEngine {
         // envelopes faster whenever two requests land close together.
         let dt = (elapsed_secs - self.last_elapsed_secs).clamp(0.0, 0.1);
         self.last_elapsed_secs = elapsed_secs;
-        let resolved_bpm = resolve_bpm_uniforms(elapsed_secs, audio.bpm, bpm_override);
+        let resolved_bpm =
+            resolve_bpm_uniforms_with_clock(elapsed_secs, audio.bpm, bpm_override, external_clock);
         let envelopes = self.envelopes.advance(audio, dt, resolved_bpm.beat_time);
 
         // A fade that has run its course commits (time-based, so whichever
@@ -1184,6 +1285,7 @@ impl GpuPreviewEngine {
                 audio,
                 controls,
                 bpm_override,
+                external_clock,
                 &envelopes,
                 records_frame_time,
                 finish,
@@ -1211,6 +1313,7 @@ impl GpuPreviewEngine {
             audio,
             controls,
             bpm_override,
+            external_clock,
             &envelopes,
             false,
             |incoming_target, r, meta| {
@@ -1227,6 +1330,7 @@ impl GpuPreviewEngine {
                     audio,
                     frozen,
                     bpm_override,
+                    external_clock,
                     &envelopes,
                     false,
                     |outgoing_target, r2, _| {
@@ -1304,6 +1408,7 @@ impl GpuPreviewEngine {
                         audio,
                         controls,
                         bpm_override,
+                        external_clock,
                         &envelopes,
                         records_frame_time,
                         finish,
@@ -1329,6 +1434,7 @@ pub(crate) fn render_slot_visit<R>(
     audio: &AudioUniformSnapshot,
     controls: ShaderControls,
     bpm_override: &BpmOverrideState,
+    external_clock: Option<ExternalClockSample>,
     envelopes: &SynAudioEnvelopes,
     visit: impl FnOnce(&chromaticity_render::wgpu::Texture) -> R,
 ) -> Result<R, String> {
@@ -1344,6 +1450,7 @@ pub(crate) fn render_slot_visit<R>(
         audio,
         controls,
         bpm_override,
+        external_clock,
         envelopes,
         false,
         |target, r, _| {
@@ -1372,6 +1479,7 @@ fn render_slot<R>(
     audio: &AudioUniformSnapshot,
     controls: ShaderControls,
     bpm_override: &BpmOverrideState,
+    external_clock: Option<ExternalClockSample>,
     envelopes: &SynAudioEnvelopes,
     records_frame_time: bool,
     finish: impl FnOnce(
@@ -1395,13 +1503,14 @@ fn render_slot<R>(
         ),
     };
 
-    let mut uniforms = build_standard_uniforms_with_bpm(
+    let mut uniforms = build_standard_uniforms_with_clock(
         (w, h),
         elapsed_secs,
         frame,
         audio,
         controls,
         bpm_override,
+        external_clock,
     );
     let needs_envelopes = fragment_source.contains("chroma_AudioEnv0")
         || fragment_source.contains("uniform _ChromaSynBuiltins")
@@ -1724,10 +1833,36 @@ pub fn build_standard_uniforms_with_bpm(
     controls: ShaderControls,
     bpm_override: &BpmOverrideState,
 ) -> Vec<UniformInput> {
+    build_standard_uniforms_with_clock(
+        target_size,
+        elapsed_secs,
+        frame,
+        audio,
+        controls,
+        bpm_override,
+        None,
+    )
+}
+
+/// Construct the standard Chromaticity std140 uniform vector for a frame
+/// applying an explicit [`BpmOverrideState`] and optional [`ExternalClockSample`]
+/// (e.g. locked 24 PPQN MIDI Clock) to `chroma_BPM`
+/// (`[bpm, beat_time, on_beat, bpm_sin]`).
+#[must_use]
+pub fn build_standard_uniforms_with_clock(
+    target_size: (u32, u32),
+    elapsed_secs: f32,
+    frame: u64,
+    audio: &AudioUniformSnapshot,
+    controls: ShaderControls,
+    bpm_override: &BpmOverrideState,
+    external_clock: Option<ExternalClockSample>,
+) -> Vec<UniformInput> {
     let w = target_size.0 as f32;
     let h = target_size.1 as f32;
     let aspect = if h > 0.0 { w / h } else { 1.0 };
-    let resolved_bpm = resolve_bpm_uniforms(elapsed_secs, audio.bpm, bpm_override);
+    let resolved_bpm =
+        resolve_bpm_uniforms_with_clock(elapsed_secs, audio.bpm, bpm_override, external_clock);
 
     vec![
         UniformInput {

@@ -4,11 +4,12 @@
 //! Live GPU preview frame and telemetry Tauri commands.
 
 use crate::render::{
-    BpmOverrideMode, BpmOverrideState, DEFAULT_MANUAL_BPM, GpuPreviewEngine, GpuRenderStatus,
-    resolve_bpm_uniforms,
+    BpmOverrideMode, BpmOverrideState, DEFAULT_MANUAL_BPM, ExternalClockSample, GpuPreviewEngine,
+    GpuRenderStatus, resolve_bpm_uniforms_with_clock,
 };
 use crate::state::AppState;
 use chromaticity_audio::AudioUniformSnapshot;
+use chromaticity_runtime::clock_sync::ClockSourceKind;
 use chromaticity_runtime::{CommandBus, ControlId};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
@@ -74,7 +75,7 @@ pub fn render_gpu_frame(
         };
         gpu.sync_media(media_seq, media_frame.as_deref())?;
         // Meta Controls run on the GPU before the single readback.
-        let bytes = gpu.render_frame_with_meta(
+        let bytes = gpu.render_frame_with_meta_and_clock(
             width,
             height,
             inputs.elapsed_secs,
@@ -82,6 +83,7 @@ pub fn render_gpu_frame(
             &inputs.audio,
             inputs.controls,
             &inputs.bpm_override,
+            inputs.external_clock,
             &inputs.meta,
         )?;
         let last_frame_ms = gpu.status().last_frame_ms;
@@ -112,16 +114,45 @@ pub(crate) struct FrameInputs {
     pub controls: crate::render::ShaderControls,
     pub meta: MetaColorConfig,
     pub bpm_override: crate::render::BpmOverrideState,
+    pub external_clock: Option<ExternalClockSample>,
+}
+
+/// Snapshot the active external MIDI Clock tempo & beat phase from
+/// [`AppState::clock_sync`] at `now_ms`, returning `Some` only when
+/// `ClockSyncCoordinator` is actively locked to `MidiClock` with a positive BPM.
+pub(crate) fn resolve_external_clock_sample(
+    app_state: &AppState,
+    now_ms: u64,
+) -> Option<ExternalClockSample> {
+    let coord = match app_state.clock_sync.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let resolved = coord.resolve(now_ms);
+    if resolved.source == ClockSourceKind::MidiClock
+        && resolved.bpm.is_finite()
+        && resolved.bpm > 0.0
+    {
+        Some(ExternalClockSample {
+            bpm: resolved.bpm,
+            beat_phase: resolved.beat_phase,
+        })
+    } else {
+        None
+    }
 }
 
 /// Gather the inputs for the next frame: controls (with XY packing), Meta
-/// Controls, audio, BPM override, and one `script.js` tick whose control
-/// writes are committed back to canonical state. Shared by the webview
-/// preview (`render_gpu_frame`) and the native stage output so they never
-/// diverge.
+/// Controls, audio, BPM override, active MIDI Clock sample, and one `script.js`
+/// tick whose control writes are committed back to canonical state. Shared by
+/// the webview preview (`render_gpu_frame`), the native stage output, and the
+/// Mix program thread so they never diverge.
 pub(crate) fn gather_frame_inputs(app_state: &AppState) -> FrameInputs {
-    let elapsed_secs = app_state.started_at.elapsed().as_secs_f32();
+    let elapsed = app_state.started_at.elapsed();
+    let elapsed_secs = elapsed.as_secs_f32();
+    let now_ms = elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
     let bpm_override = app_state.current_bpm_override();
+    let external_clock = resolve_external_clock_sample(app_state, now_ms);
     let (frame, audio, mut controls, meta_cfg) = {
         let state_guard = match app_state.state.lock() {
             Ok(g) => g,
@@ -178,7 +209,8 @@ pub(crate) fn gather_frame_inputs(app_state: &AppState) -> FrameInputs {
         (frame, audio, controls, meta_cfg)
     };
 
-    let resolved_bpm = resolve_bpm_uniforms(elapsed_secs, audio.bpm, &bpm_override);
+    let resolved_bpm =
+        resolve_bpm_uniforms_with_clock(elapsed_secs, audio.bpm, &bpm_override, external_clock);
     let mut script_audio = audio;
     script_audio.bpm = resolved_bpm.bpm;
 
@@ -264,6 +296,7 @@ pub(crate) fn gather_frame_inputs(app_state: &AppState) -> FrameInputs {
         controls,
         meta: meta_cfg,
         bpm_override,
+        external_clock,
     }
 }
 
@@ -567,5 +600,104 @@ mod tests {
         // Horizontal mirror copies left pixel (40,80,120) to right, then invert maps it to (215,175,135).
         assert_eq!(&pixels[0..4], &[215, 175, 135, 255]);
         assert_eq!(&pixels[4..8], &[215, 175, 135, 255]);
+    }
+
+    #[test]
+    fn midi_clock_0xf8_drives_shader_bpm_in_auto_while_manual_and_off_take_precedence() {
+        use crate::commands::midi::route_midi_clock_to_coordinator;
+        use crate::render::{
+            MAX_SHADER_CONTROLS, build_standard_uniforms_with_clock,
+            resolve_bpm_uniforms_with_clock,
+        };
+        use chromaticity_midi_adapter::MidiMessage;
+        use chromaticity_render::UniformValue;
+
+        let app = AppState::new();
+        // Feed a steady 128 BPM 24-PPQN MIDI Clock stream (0xFA Start + 36x 0xF8).
+        // 128 BPM -> 60_000_000 / (128 * 24) = 19_531.25 us per pulse.
+        // 36 pulses = 1.5 beats -> beat_phase = 12 / 24 = 0.5.
+        assert!(route_midi_clock_to_coordinator(
+            &app,
+            &MidiMessage::Start,
+            0
+        ));
+        let mut t_us = 0_u64;
+        for _ in 0..36 {
+            assert!(route_midi_clock_to_coordinator(
+                &app,
+                &MidiMessage::MidiClock,
+                t_us
+            ));
+            t_us += 19_531;
+        }
+        let now_ms = t_us / 1_000;
+        let ext = super::resolve_external_clock_sample(&app, now_ms)
+            .expect("locked MIDI clock must produce an ExternalClockSample");
+        assert!(
+            (ext.bpm - 128.0).abs() < 0.5,
+            "expected ~128 BPM from 0xF8 stream, got {}",
+            ext.bpm
+        );
+        assert!(
+            (ext.beat_phase - 0.5).abs() < 1e-4,
+            "expected beat_phase 0.5 after 36 pulses, got {}",
+            ext.beat_phase
+        );
+
+        let audio = AudioUniformSnapshot {
+            bpm: 95.0,
+            ..AudioUniformSnapshot::default()
+        };
+
+        // 1. Auto mode: MIDI Clock BPM and beat phase override audio BPM in shader uniforms.
+        let auto = get_bpm_override_impl(&app).unwrap();
+        assert_eq!(auto.mode, BpmOverrideMode::Auto);
+        let uniforms_auto = build_standard_uniforms_with_clock(
+            (64, 64),
+            1.0,
+            60,
+            &audio,
+            [0.5; MAX_SHADER_CONTROLS],
+            &auto,
+            Some(ext),
+        );
+        let chroma_bpm_auto = uniforms_auto
+            .iter()
+            .find(|u| u.name == "chroma_BPM")
+            .expect("chroma_BPM uniform");
+        match chroma_bpm_auto.value {
+            UniformValue::Vec4([bpm, beat_time, _on_beat, _bpm_sin]) => {
+                assert!(
+                    (bpm - ext.bpm).abs() < 1e-4,
+                    "Auto mode must feed MIDI Clock BPM {}, got {bpm}",
+                    ext.bpm
+                );
+                assert!(
+                    (beat_time.rem_euclid(1.0) - ext.beat_phase).abs() < 1e-4,
+                    "Auto mode must feed MIDI Clock beat_phase {}, got {}",
+                    ext.beat_phase,
+                    beat_time.rem_euclid(1.0)
+                );
+            }
+            ref other => panic!("expected Vec4 for chroma_BPM, got {other:?}"),
+        }
+
+        // 2. Manual mode: takes precedence over MIDI Clock.
+        let manual =
+            set_bpm_override_impl(&app, "manual", Some(140.0), Some(0.0), Some(0), None).unwrap();
+        let resolved_manual = resolve_bpm_uniforms_with_clock(1.0, audio.bpm, &manual, Some(ext));
+        assert!(
+            (resolved_manual.bpm - 140.0).abs() < 1e-4,
+            "Manual override must win over MIDI Clock, got {}",
+            resolved_manual.bpm
+        );
+
+        // 3. Off mode: takes precedence over MIDI Clock and zeroes BPM uniforms.
+        let off = set_bpm_override_impl(&app, "off", None, Some(0.0), Some(0), None).unwrap();
+        let resolved_off = resolve_bpm_uniforms_with_clock(1.0, audio.bpm, &off, Some(ext));
+        assert_eq!(resolved_off.bpm, 0.0);
+        assert_eq!(resolved_off.beat_time, 0.0);
+        assert_eq!(resolved_off.on_beat, 0.0);
+        assert_eq!(resolved_off.bpm_sin, 0.0);
     }
 }

@@ -539,6 +539,7 @@ pub fn run() -> Result<(), tauri::Error> {
             commands::preset::save_preset,
             commands::preset::clear_preset,
             commands::preset::active_preset,
+            commands::preset::list_saved_presets,
             commands::playlist::advance_playlist,
             commands::playlist::playlist_position,
             commands::library::list_scene_packages,

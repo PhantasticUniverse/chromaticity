@@ -256,6 +256,13 @@ fn hydrate_bank_into_state(app: &AppState, bank: PresetBankDisk) {
 /// from `<data_dir>/presets.json` into canonical [`AppState::state`] on startup,
 /// isolating each preset so keys never leak across preset slots.
 pub fn hydrate_presets_from_disk(app: &AppState, data_dir: &Path) {
+    {
+        let mut state = match app.state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        state.clear_all_presets();
+    }
     let store = load_preset_store(&data_dir.join(PRESETS_FILENAME));
     if let Some(scene_key) = active_scene_key(app) {
         if let Some(scene_bank) = store.scenes.get(&scene_key) {
@@ -267,8 +274,16 @@ pub fn hydrate_presets_from_disk(app: &AppState, data_dir: &Path) {
 }
 
 /// Hydrate the scene-scoped preset bank for `scene_id` from `<data_dir>/presets.json`,
-/// falling back to the global bank when no scene-specific presets exist yet.
+/// clearing any previously loaded scene's in-memory presets first and falling back
+/// to the global bank when no scene-specific presets exist yet.
 pub fn hydrate_scene_presets_from_disk(app: &AppState, data_dir: &Path, scene_id: &str) {
+    {
+        let mut state = match app.state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        state.clear_all_presets();
+    }
     let store = load_preset_store(&data_dir.join(PRESETS_FILENAME));
     if let Some(scene_bank) = store.scenes.get(scene_id) {
         hydrate_bank_into_state(app, scene_bank.clone());
@@ -312,6 +327,32 @@ fn active_preset_impl(app: &AppState) -> Result<Option<u32>, String> {
     Ok(state.active_preset().map(|p| p.0))
 }
 
+pub(crate) fn list_saved_presets_impl(app: &AppState) -> Result<Vec<u32>, String> {
+    let state = app
+        .state
+        .lock()
+        .map_err(|err| format!("state mutex poisoned: {err}"))?;
+    Ok(state.saved_preset_ids().into_iter().map(|p| p.0).collect())
+}
+
+pub(crate) fn clear_preset_impl(
+    app: &AppState,
+    data_dir: Option<&Path>,
+    id: u32,
+) -> Result<bool, String> {
+    let removed_in_memory = {
+        let mut state = app
+            .state
+            .lock()
+            .map_err(|err| format!("state mutex poisoned: {err}"))?;
+        state.clear_preset(PresetId(id))
+    };
+    let removed_on_disk = data_dir
+        .map(|dir| clear_preset_snapshot(app, dir, id))
+        .unwrap_or(false);
+    Ok(removed_in_memory || removed_on_disk)
+}
+
 /// Recall the preset identified by `id` and apply the committed event
 /// to canonical state synchronously.
 #[tauri::command]
@@ -352,18 +393,24 @@ fn clear_preset_snapshot(app: &AppState, data_dir: &Path, id: u32) -> bool {
     removed
 }
 
-/// Remove a saved preset slot from the active scene's preset bank (or global
-/// bank when no scene is loaded) in `<app_data_dir>/presets.json`.
+/// Remove a saved preset slot from both canonical in-memory state (clearing
+/// `active_preset` when it matches) and the active scene's preset bank (or
+/// global bank when no scene is loaded) in `<app_data_dir>/presets.json`.
 #[tauri::command]
 pub fn clear_preset(
     app: tauri::AppHandle,
     app_state: State<'_, AppState>,
     id: u32,
 ) -> Result<bool, String> {
-    if let Ok(dir) = app.path().app_data_dir() {
-        return Ok(clear_preset_snapshot(app_state.inner(), &dir, id));
-    }
-    Ok(false)
+    let dir = app.path().app_data_dir().ok();
+    clear_preset_impl(app_state.inner(), dir.as_deref(), id)
+}
+
+/// Return the sorted list of occupied preset slot IDs for the active scene in
+/// canonical state.
+#[tauri::command]
+pub fn list_saved_presets(app_state: State<'_, AppState>) -> Result<Vec<u32>, String> {
+    list_saved_presets_impl(app_state.inner())
 }
 
 /// Return the active preset id, or `None` when no preset has been
@@ -376,12 +423,18 @@ pub fn active_preset(app_state: State<'_, AppState>) -> Result<Option<u32>, Stri
 #[cfg(test)]
 #[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod tests {
+    //! Evidence: EV-PRESET-PLAYLIST (T1) — Preset recall, save, clear,
+    //! scene-scoped hydration, and saved-slot listing shell handler glue.
+    //!
     //! Unit tests for the D4 preset round-trip handler glue. Pins the
     //! SHELL-side `dispatch_and_commit_into → readback` chain.
     //! `PresetId` is a transparent `u32` newtype with no validator, so
     //! there is no invalid-input test to write.
 
-    use super::{active_preset_impl, recall_preset_impl, save_preset_impl};
+    use super::{
+        active_preset_impl, clear_preset_impl, list_saved_presets_impl, recall_preset_impl,
+        save_preset_impl,
+    };
     use crate::state::AppState;
     use chromaticity_runtime::{Command, CommandBus, PresetId};
 
@@ -686,6 +739,196 @@ mod tests {
         let store = load_preset_store(&tmp_dir.join("presets.json"));
         assert!(!store.scenes["demo-kaleido"].contains_key(&1));
         assert!(store.scenes["demo-spectrum"].contains_key(&1));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn clear_preset_impl_removes_slot_in_memory_and_clears_active_preset() {
+        use super::{load_preset_store, persist_preset_snapshot};
+        use crate::state::LoadedSceneRecord;
+        use chromaticity_runtime::{ControlId, ControlValue};
+        use chromaticity_scene::loader::load_chroma_dir;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "chromaticity-preset-clear-mem-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        let scene_a_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../resources/scenes/library/demo-kaleido.chroma");
+        let app = AppState::new();
+        *app.loaded_scene.lock().unwrap() = Some(LoadedSceneRecord {
+            scene: load_chroma_dir(&scene_a_path).unwrap(),
+            path: scene_a_path,
+        });
+
+        // Save slot 2 with control 0 = 0.88.
+        {
+            let mut st = app.state.lock().unwrap();
+            app.bus
+                .dispatch_and_commit_into(
+                    Command::ControlSet {
+                        id: ControlId(0),
+                        value: ControlValue(0.88),
+                    },
+                    &mut st,
+                )
+                .unwrap();
+        }
+        save_preset_impl(&app, 2).unwrap();
+        persist_preset_snapshot(&app, &tmp_dir, 2);
+        assert_eq!(active_preset_impl(&app).unwrap(), Some(2));
+        assert_eq!(list_saved_presets_impl(&app).unwrap(), vec![2]);
+
+        // Mutate control 0 to 0.25, then clear slot 2.
+        {
+            let mut st = app.state.lock().unwrap();
+            app.bus
+                .dispatch_and_commit_into(
+                    Command::ControlSet {
+                        id: ControlId(0),
+                        value: ControlValue(0.25),
+                    },
+                    &mut st,
+                )
+                .unwrap();
+        }
+        assert!(clear_preset_impl(&app, Some(&tmp_dir), 2).unwrap());
+        assert_eq!(active_preset_impl(&app).unwrap(), None);
+        assert!(list_saved_presets_impl(&app).unwrap().is_empty());
+
+        // Disk bank must also have slot 2 removed.
+        let store = load_preset_store(&tmp_dir.join("presets.json"));
+        assert!(!store.scenes["demo-kaleido"].contains_key(&2));
+
+        // Recalling cleared slot 2 must NOT restore stale 0.88.
+        recall_preset_impl(&app, 2).unwrap();
+        let val = app
+            .state
+            .lock()
+            .unwrap()
+            .control_value(ControlId(0))
+            .unwrap()
+            .0;
+        assert!(
+            (val - 0.25).abs() < 1e-5,
+            "cleared preset must not restore old value 0.88, got {val}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn loading_scene_b_clears_scene_a_in_memory_presets() {
+        use super::{hydrate_scene_presets_from_disk, persist_preset_snapshot};
+        use crate::commands::scene::load_scene_impl;
+        use chromaticity_runtime::{ControlId, ControlValue};
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "chromaticity-preset-scene-switch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        let scene_a_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../resources/scenes/library/demo-kaleido.chroma");
+        let scene_b_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../resources/scenes/library/demo-spectrum.chroma");
+
+        let app = AppState::new();
+        load_scene_impl(&app, scene_a_path.to_string_lossy().into_owned(), None).unwrap();
+
+        // Save slots 1 and 4 on Scene A.
+        {
+            let mut st = app.state.lock().unwrap();
+            app.bus
+                .dispatch_and_commit_into(
+                    Command::ControlSet {
+                        id: ControlId(0),
+                        value: ControlValue(0.93),
+                    },
+                    &mut st,
+                )
+                .unwrap();
+        }
+        save_preset_impl(&app, 4).unwrap();
+        persist_preset_snapshot(&app, &tmp_dir, 4);
+        save_preset_impl(&app, 1).unwrap();
+        persist_preset_snapshot(&app, &tmp_dir, 1);
+        assert_eq!(list_saved_presets_impl(&app).unwrap(), vec![1, 4]);
+        assert_eq!(active_preset_impl(&app).unwrap(), Some(1));
+
+        // Switch to Scene B (which has NO saved presets on disk) and hydrate.
+        let payload_b =
+            load_scene_impl(&app, scene_b_path.to_string_lossy().into_owned(), None).unwrap();
+        hydrate_scene_presets_from_disk(&app, &tmp_dir, &payload_b.id);
+
+        assert!(
+            list_saved_presets_impl(&app).unwrap().is_empty(),
+            "Scene A presets must not leak into Scene B"
+        );
+        assert_eq!(active_preset_impl(&app).unwrap(), None);
+
+        // Save slot 3 on Scene B and verify Scene A's slots return on switch back.
+        save_preset_impl(&app, 3).unwrap();
+        persist_preset_snapshot(&app, &tmp_dir, 3);
+        assert_eq!(list_saved_presets_impl(&app).unwrap(), vec![3]);
+
+        let payload_a =
+            load_scene_impl(&app, scene_a_path.to_string_lossy().into_owned(), None).unwrap();
+        hydrate_scene_presets_from_disk(&app, &tmp_dir, &payload_a.id);
+        assert_eq!(list_saved_presets_impl(&app).unwrap(), vec![1, 4]);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn list_saved_presets_reflects_save_clear_and_scene_switch() {
+        use super::{hydrate_scene_presets_from_disk, persist_preset_snapshot};
+        use crate::commands::scene::load_scene_impl;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "chromaticity-preset-list-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        let scene_a_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../resources/scenes/library/demo-kaleido.chroma");
+        let scene_b_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../resources/scenes/library/demo-spectrum.chroma");
+
+        let app = AppState::new();
+        assert!(list_saved_presets_impl(&app).unwrap().is_empty());
+
+        load_scene_impl(&app, scene_a_path.to_string_lossy().into_owned(), None).unwrap();
+        save_preset_impl(&app, 5).unwrap();
+        persist_preset_snapshot(&app, &tmp_dir, 5);
+        save_preset_impl(&app, 2).unwrap();
+        persist_preset_snapshot(&app, &tmp_dir, 2);
+        save_preset_impl(&app, 7).unwrap();
+        persist_preset_snapshot(&app, &tmp_dir, 7);
+        assert_eq!(list_saved_presets_impl(&app).unwrap(), vec![2, 5, 7]);
+
+        assert!(clear_preset_impl(&app, Some(&tmp_dir), 5).unwrap());
+        assert_eq!(list_saved_presets_impl(&app).unwrap(), vec![2, 7]);
+
+        // Switch to Scene B, save slot 0, verify sorted list is [0].
+        let payload_b =
+            load_scene_impl(&app, scene_b_path.to_string_lossy().into_owned(), None).unwrap();
+        hydrate_scene_presets_from_disk(&app, &tmp_dir, &payload_b.id);
+        assert!(list_saved_presets_impl(&app).unwrap().is_empty());
+        save_preset_impl(&app, 0).unwrap();
+        persist_preset_snapshot(&app, &tmp_dir, 0);
+        assert_eq!(list_saved_presets_impl(&app).unwrap(), vec![0]);
+
+        // Switch back to Scene A -> must see [2, 7] (slot 5 stayed cleared).
+        let payload_a =
+            load_scene_impl(&app, scene_a_path.to_string_lossy().into_owned(), None).unwrap();
+        hydrate_scene_presets_from_disk(&app, &tmp_dir, &payload_a.id);
+        assert_eq!(list_saved_presets_impl(&app).unwrap(), vec![2, 7]);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

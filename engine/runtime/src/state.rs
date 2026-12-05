@@ -234,6 +234,35 @@ impl State {
         self.preset_store.active
     }
 
+    /// Return the sorted list of preset slot IDs currently saved in the
+    /// in-memory preset bank for the active scene.
+    #[must_use]
+    pub fn saved_preset_ids(&self) -> Vec<PresetId> {
+        let mut ids: Vec<PresetId> = self.preset_store.banks.keys().copied().collect();
+        ids.sort_by_key(|p| p.0);
+        ids
+    }
+
+    /// Remove a saved preset slot from the in-memory preset bank and clear
+    /// [`Self::active_preset`] to `None` when it pointed at `id`.
+    ///
+    /// Returns `true` when `id` was present in the in-memory bank.
+    pub fn clear_preset(&mut self, id: PresetId) -> bool {
+        let removed = self.preset_store.banks.remove(&id).is_some();
+        if self.preset_store.active == Some(id) {
+            self.preset_store.active = None;
+        }
+        removed
+    }
+
+    /// Clear all saved preset slots from the in-memory preset bank and reset
+    /// [`Self::active_preset`] to `None`. Used on scene switches before
+    /// hydrating the newly loaded scene's preset bank.
+    pub fn clear_all_presets(&mut self) {
+        self.preset_store.banks.clear();
+        self.preset_store.active = None;
+    }
+
     /// Read the current playlist cursor position.
     #[must_use]
     pub fn playlist_position(&self) -> i64 {
@@ -696,5 +725,50 @@ mod tests {
 
         assert!(!state.snap_slot_saved(snap));
         assert_eq!(state.active_snap_slot(), None);
+    }
+
+    #[test]
+    fn clear_preset_removes_bank_entry_and_clears_matching_active_preset() {
+        let bus = InMemoryBus::in_memory();
+        let mut state = State::default();
+
+        bus.dispatch(Command::PresetSave { id: PresetId(3) })
+            .expect("save 3");
+        bus.dispatch(Command::PresetSave { id: PresetId(1) })
+            .expect("save 1");
+        bus.commit_all_into(&mut state);
+
+        assert_eq!(state.saved_preset_ids(), vec![PresetId(1), PresetId(3)]);
+        assert_eq!(state.active_preset(), Some(PresetId(1)));
+
+        // Clearing an inactive slot preserves active_preset.
+        assert!(state.clear_preset(PresetId(3)));
+        assert!(!state.clear_preset(PresetId(3)));
+        assert_eq!(state.saved_preset_ids(), vec![PresetId(1)]);
+        assert_eq!(state.active_preset(), Some(PresetId(1)));
+
+        // Clearing the active slot removes it and resets active_preset to None.
+        assert!(state.clear_preset(PresetId(1)));
+        assert!(state.saved_preset_ids().is_empty());
+        assert_eq!(state.active_preset(), None);
+    }
+
+    #[test]
+    fn clear_all_presets_empties_bank_and_resets_active() {
+        let bus = InMemoryBus::in_memory();
+        let mut state = State::default();
+
+        bus.dispatch(Command::PresetSave { id: PresetId(0) })
+            .expect("save 0");
+        bus.dispatch(Command::PresetSave { id: PresetId(2) })
+            .expect("save 2");
+        bus.commit_all_into(&mut state);
+
+        assert_eq!(state.saved_preset_ids(), vec![PresetId(0), PresetId(2)]);
+        assert_eq!(state.active_preset(), Some(PresetId(2)));
+
+        state.clear_all_presets();
+        assert!(state.saved_preset_ids().is_empty());
+        assert_eq!(state.active_preset(), None);
     }
 }

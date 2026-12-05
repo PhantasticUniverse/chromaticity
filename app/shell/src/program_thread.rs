@@ -49,7 +49,9 @@ use tauri::{AppHandle, Manager};
 use crate::commands::render::gather_frame_inputs;
 use crate::frame_stats::{Durations, REPORT_EVERY};
 use crate::program_feed::decode_rgba;
-use crate::render::{SceneSlot, render_slot_visit, resolve_bpm_uniforms};
+use crate::render::{
+    ExternalClockSample, SceneSlot, render_slot_visit, resolve_bpm_uniforms_with_clock,
+};
 use crate::state::AppState;
 
 /// Default program render dimensions (matches broadcast 720p30 and 4b).
@@ -861,11 +863,13 @@ impl ProgramWorker {
         audio: &AudioUniformSnapshot,
         controls: crate::render::ShaderControls,
         bpm_override: &crate::render::BpmOverrideState,
+        external_clock: Option<ExternalClockSample>,
         mut resolve_scene: impl FnMut(&str) -> Option<PathBuf>,
     ) -> Result<Arc<wgpu::Texture>, String> {
         let dt = (elapsed_secs - self.last_elapsed_secs).clamp(0.0, 0.1);
         self.last_elapsed_secs = elapsed_secs;
-        let resolved_bpm = resolve_bpm_uniforms(elapsed_secs, audio.bpm, bpm_override);
+        let resolved_bpm =
+            resolve_bpm_uniforms_with_clock(elapsed_secs, audio.bpm, bpm_override, external_clock);
         let envelopes = self.envelopes.advance(audio, dt, resolved_bpm.beat_time);
         self.frame_counter = self.frame_counter.wrapping_add(1);
 
@@ -947,6 +951,7 @@ impl ProgramWorker {
                             audio,
                             controls,
                             bpm_override,
+                            external_clock,
                             &envelopes,
                             |src_tex| {
                                 // Ensure our destination texture matches the slot's rendered format
@@ -1463,6 +1468,7 @@ fn run_loop(
             &inputs.audio,
             inputs.controls,
             &inputs.bpm_override,
+            inputs.external_clock,
             |scene_id| crate::commands::osc::resolve_scene_dir(&state, scene_id),
         );
 
@@ -1702,6 +1708,7 @@ mod tests {
                 &audio,
                 [0.5; crate::render::MAX_SHADER_CONTROLS],
                 &bpm,
+                None,
                 |_| None,
             )
             .unwrap();
@@ -1720,6 +1727,7 @@ mod tests {
                 &audio,
                 [0.5; crate::render::MAX_SHADER_CONTROLS],
                 &bpm,
+                None,
                 |_| None,
             )
             .unwrap();
@@ -1737,6 +1745,7 @@ mod tests {
                 &audio,
                 [0.5; crate::render::MAX_SHADER_CONTROLS],
                 &bpm,
+                None,
                 |_| None,
             )
             .unwrap();
@@ -1788,6 +1797,7 @@ mod tests {
                 &audio,
                 [0.5; crate::render::MAX_SHADER_CONTROLS],
                 &bpm,
+                None,
                 |_| Some(scene_dir.clone()),
             )
             .unwrap();
@@ -1827,6 +1837,7 @@ mod tests {
                 &audio,
                 [0.5; crate::render::MAX_SHADER_CONTROLS],
                 &bpm,
+                None,
                 |_| None,
             )
             .unwrap();

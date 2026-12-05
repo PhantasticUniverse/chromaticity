@@ -468,7 +468,7 @@ fn run(
                 lock_wait.push(wait_start.elapsed());
                 gpu.sync_media(media_seq, media_frame.as_deref())
                     .and_then(|()| {
-                        gpu.render_frame_visit(
+                        gpu.render_frame_visit_with_clock(
                             rw,
                             rh,
                             inputs.elapsed_secs,
@@ -476,6 +476,7 @@ fn run(
                             &inputs.audio,
                             inputs.controls,
                             &inputs.bpm_override,
+                            inputs.external_clock,
                             |_, texture| presenter.draw_scene(&frame, texture, &inputs.meta),
                         )
                     })
