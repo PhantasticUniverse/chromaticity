@@ -246,13 +246,15 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     align-self: stretch;
     display: flex;
     align-items: center;
+    justify-content: center;
     padding: 0 var(--space-unit);
     margin-right: var(--space-unit);
-    border-right: 1px solid var(--color-line-1);
+    border-left: 1px solid var(--color-line-1);
     color: var(--color-text-3);
     font-size: var(--font-size-caps-sm);
     font-weight: var(--font-weight-label);
     letter-spacing: 0.2em;
+    line-height: 1;
     text-transform: uppercase;
   }
   .snap-slot {

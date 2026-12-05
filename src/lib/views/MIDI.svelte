@@ -2208,7 +2208,10 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     padding: 0;
   }
   .midi__bang-glyph {
-    font-size: 16px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    line-height: 0;
   }
   .midi__bang:focus-visible {
     outline: 2px solid var(--color-primary);
