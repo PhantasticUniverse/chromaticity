@@ -69,7 +69,9 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import { RENDERERS, type SceneKind, type SceneRendererControls } from './scene-renderers';
   import { pushRecorderJpegFrame } from '../ipc/recorder';
   import { fetchGpuFrame, fetchGpuRenderStatus, type GpuFrameConsumer } from '../ipc/render';
+  import { pushStreamFrame } from '../ipc/stream';
   import { audioSnapshotStore } from '../stores/audioSnapshot.svelte';
+  import { liveBroadcastStore } from '../stores/liveBroadcast.svelte';
   import { loadedSceneStore } from '../stores/loadedScene.svelte';
   import { stageOutputStatusStore } from '../stores/stageOutputStatus.svelte';
 
@@ -393,7 +395,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       }
       const now = performance.now();
       const recordingActive = untrack(() => stageOutputStatusStore.isRecording);
-      const minIntervalMs = recordingActive ? 33 : 100;
+      const streamingActive = untrack(() => liveBroadcastStore.isLive);
+      const minIntervalMs = recordingActive || streamingActive ? 33 : 100;
       if (now - lastRecPushAt < minIntervalMs) return;
       lastRecPushAt = now;
       recPushInFlight = true;
@@ -405,7 +408,14 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           }
           void blob
             .arrayBuffer()
-            .then((buf) => pushRecorderJpegFrame(new Uint8Array(buf)))
+            .then((buf) => {
+              const bytes = new Uint8Array(buf);
+              const pushes: Array<Promise<unknown>> = [pushRecorderJpegFrame(bytes)];
+              if (untrack(() => liveBroadcastStore.isLive)) {
+                pushes.push(pushStreamFrame(bytes));
+              }
+              return Promise.all(pushes);
+            })
             .finally(() => {
               recPushInFlight = false;
             });

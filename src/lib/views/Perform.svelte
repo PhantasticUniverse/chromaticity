@@ -1475,7 +1475,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   });
 
   function handlePerformControlHotkeys(event: KeyboardEvent): void {
-    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
     const target = event.target as HTMLElement | null;
     if (
       target &&
