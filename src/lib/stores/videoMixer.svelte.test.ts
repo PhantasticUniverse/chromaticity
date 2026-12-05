@@ -376,4 +376,40 @@ describe('videoMixerStore', () => {
     expect(videoMixerStore.transitionCount).toBe(initialTransitions + 1);
     expect(videoMixerStore.programLayers).toHaveLength(4);
   });
+
+  it('exposes unmangled outgoing/incoming layers and progress for true GPU A/B dissolve', () => {
+    videoMixerStore.setMixMode('studio');
+    videoMixerStore.addLayer('text', 'INCOMING');
+
+    // Idle (t = 0): not dissolving, outgoing empty, incoming equals Program.
+    expect(videoMixerStore.isDissolving).toBe(false);
+    expect(videoMixerStore.dissolveOutgoingLayers).toEqual([]);
+    expect(videoMixerStore.dissolveIncomingLayers).toHaveLength(3);
+    expect(videoMixerStore.programDissolveSpec.dissolveProgress).toBe(0);
+
+    // Mid-dissolve (t = 0.5): real unmangled IDs and original opacities preserved.
+    videoMixerStore.setTransitionProgress(0.5);
+    expect(videoMixerStore.isDissolving).toBe(true);
+    const spec = videoMixerStore.programDissolveSpec;
+    expect(spec.dissolveProgress).toBe(0.5);
+    expect(spec.dissolveOutgoingLayers).toHaveLength(3);
+    expect(spec.layers).toHaveLength(4);
+    for (const layer of [...spec.dissolveOutgoingLayers, ...spec.layers]) {
+      expect(layer.id.startsWith('out:')).toBe(false);
+      expect(layer.id.startsWith('in:')).toBe(false);
+    }
+    expect(spec.dissolveOutgoingLayers.map((l) => l.id)).toEqual(
+      videoMixerStore.programLayers.map((l) => l.id),
+    );
+    expect(spec.layers.map((l) => l.id)).toEqual(videoMixerStore.layers.map((l) => l.id));
+    // Original opacities are not pre-multiplied by (1 - t) or t.
+    expect(spec.dissolveOutgoingLayers[0]?.opacity).toBe(1);
+    expect(spec.layers[0]?.opacity).toBe(1);
+
+    // Completing transition resets dissolve state cleanly.
+    videoMixerStore.setTransitionProgress(1);
+    expect(videoMixerStore.isDissolving).toBe(false);
+    expect(videoMixerStore.dissolveOutgoingLayers).toEqual([]);
+    expect(videoMixerStore.programDissolveSpec.dissolveProgress).toBe(0);
+  });
 });

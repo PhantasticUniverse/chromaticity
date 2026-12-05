@@ -666,11 +666,51 @@ class VideoMixerStore {
     return this.transitionMix;
   }
 
+  /** Whether Studio Mode is actively mid-dissolve (`0 < transitionProgress < 1`). */
+  get isDissolving(): boolean {
+    return this.mixMode === 'studio' && this.transitionMix > 0.001 && this.transitionMix < 0.999;
+  }
+
   /**
-   * Effective Program layer stack fed to the GPU compositor.
+   * Unmangled outgoing Program (A) layer stack for true GPU A/B dissolve.
+   * Empty when not mid-dissolve; preserves real layer IDs and original opacities.
+   */
+  get dissolveOutgoingLayers(): readonly MixLayer[] {
+    return this.isDissolving ? this.programLayerList : [];
+  }
+
+  /**
+   * Unmangled active/incoming (B) layer stack for true GPU A/B dissolve.
+   * During Studio Mode dissolve returns the Preview stack with real layer IDs
+   * and original opacities; otherwise returns `programLayers`.
+   */
+  get dissolveIncomingLayers(): readonly MixLayer[] {
+    return this.isDissolving ? this.layerList : this.programLayers;
+  }
+
+  /**
+   * Structured A/B dissolve descriptor for `MixProgramSpec` (unmangled layer
+   * IDs + original opacities, ready for `ProgramCompositor::composite_dissolve`).
+   */
+  get programDissolveSpec(): {
+    readonly layers: readonly MixLayer[];
+    readonly dissolveOutgoingLayers: readonly MixLayer[];
+    readonly dissolveProgress: number;
+  } {
+    return {
+      layers: this.dissolveIncomingLayers,
+      dissolveOutgoingLayers: this.dissolveOutgoingLayers,
+      dissolveProgress: this.isDissolving ? this.transitionMix : 0,
+    };
+  }
+
+  /**
+   * 2D canvas fallback layer stack for the webview preview.
    * During a Studio Mode dissolve/T-bar scrub (`0 < transitionProgress < 1`),
    * composites the outgoing Program stack scaled by `(1 - t)` underneath the
-   * incoming Preview stack scaled by `t`.
+   * incoming Preview stack scaled by `t`. For GPU compositing, prefer
+   * `programDissolveSpec` (`dissolveOutgoingLayers` + `dissolveIncomingLayers`
+   * + `transitionProgress`) which avoids ID mangling and dark-background dips.
    */
   get blendedProgramLayers(): readonly MixLayer[] {
     if (this.mixMode !== 'studio' || this.transitionMix <= 0.001) {
@@ -1374,6 +1414,7 @@ class VideoMixerStore {
     this.programLayerList = createSeedLayers();
     this.activeLayerId = 'layer-webcam-1';
     this.transitionSeq = 0;
+    this.transitionMix = 0;
     this.audioChannelList = createSeedAudioChannels();
     this.collectionList = createDefaultCollections();
     this.currentCollectionId = 'col-main-stage';

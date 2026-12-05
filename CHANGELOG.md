@@ -150,6 +150,29 @@ development. Highlights since initial scaffolding:
   `Import.svelte` `ImportJobState` and sequenced license inspection,
   `SceneCanvas.svelte` generation-guarded GPU fetches, and `syphonStore`
   `SyphonOutputState`.
+- Round 7 P0 & P1 audit closures:
+  - In-memory `PresetStoreV2` clear & scene-switch isolation + `list_saved_presets`
+    IPC (**110** registered IPC commands) + Perform occupied-slot dots & Alt-click
+    clear status.
+  - Wired `AppState::clock_sync` (`0xF8` MIDI Clock BPM & beat phase) directly into
+    `render.rs` GPU shader uniforms in `Auto` mode and auto-started MIDI listening
+    in `AppShell` without requiring pre-existing CC/Note bindings.
+  - Fixed `SetupWizard` Step 6 recording probe to require `fragments_written > 0`
+    and modeled hardware probes as explicit discriminated unions with `runSeq`
+    teardown guards.
+  - Upgraded `playlistStore` beat quantization to real `clockSyncStore.beatPhase`,
+    mapped all 10 default cues to bundled `.chroma` scenes, and wired cue preset
+    recall; purged fake Ableton Link peers in Settings, `Math.random()` MIDI
+    injection & false MTC claim in MIDI, and disabled dead `+ route` in Patch.
+  - Dual-tap simultaneous `MasterAudio` + `Microphone` mixing in
+    `broadcast_audio.rs`, `ReconnectWatchdog` wired into `StreamLifecycle`
+    (`Reconnecting` variant), Mix Gate/Comp/Pan DSP controls + `Standby` bus
+    badges + `Shift+R` Replay Buffer hotkey.
+  - True GPU A/B render-target crossfade dissolve (`ProgramCompositor::composite_dissolve`)
+    wired end-to-end from `Mix.svelte` T-bar through `ProgramWorker` (zero dark
+    background dip, zero ID mangling), real `64×1` `chroma_Spectrum` GPU texture
+    (`textureSize == ivec2(64, 1)`), and 16-slot custom `script.js` `setUniform`
+    table (`chroma_ScriptUniform0..3`).
 - Milestone 5d operator workflows: live `auto advance`, beat-quantized cueing
   (`quantize to beat` aligned to `audioSnapshotStore` BPM), and `loop` toggles
   wired from `Playlist.svelte` to `playlistStore` (retiring `(planned)` stubs),

@@ -590,10 +590,23 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       streaming: liveBroadcastStore.isLive,
       studioMonitor: isStudioMode,
     };
-    const sourceLayers = videoMixerStore.blendedProgramLayers;
-    pruneBridgePushStates(sourceLayers);
-    const dtos = serializeMixProgramLayers(sourceLayers);
-    mixProgramStore.sync(consumers, dtos);
+    const dissolveSpec = videoMixerStore.programDissolveSpec;
+    pruneBridgePushStates(
+      dissolveSpec.dissolveOutgoingLayers.length > 0
+        ? [...dissolveSpec.layers, ...dissolveSpec.dissolveOutgoingLayers]
+        : dissolveSpec.layers,
+    );
+    const dtos = serializeMixProgramLayers(dissolveSpec.layers);
+    const dissolve =
+      dissolveSpec.dissolveProgress > 0 && dissolveSpec.dissolveProgress < 1
+        ? {
+            dissolve_outgoing_layers: serializeMixProgramLayers(
+              dissolveSpec.dissolveOutgoingLayers,
+            ),
+            dissolve_progress: dissolveSpec.dissolveProgress,
+          }
+        : undefined;
+    mixProgramStore.sync(consumers, dtos, dissolve);
   });
 
   // Milestone 4c-3: when Studio Mode is active and the shell GPU program thread
@@ -661,6 +674,34 @@ SPDX-FileCopyrightText: 2026 Chromaticity
    *  recordings and streams; loaded from the backend mixer on mount. */
   let audioDelayMs = $state(0);
 
+  interface AudioBusDspState {
+    readonly pan: number;
+    readonly gateEnabled: boolean;
+    readonly compressorEnabled: boolean;
+  }
+
+  const DEFAULT_BUS_DSP: AudioBusDspState = {
+    pan: 0,
+    gateEnabled: false,
+    compressorEnabled: false,
+  };
+
+  let busDspState = $state<Record<string, AudioBusDspState>>({
+    master: { ...DEFAULT_BUS_DSP },
+    mic: { ...DEFAULT_BUS_DSP },
+    media: { ...DEFAULT_BUS_DSP },
+    alerts: { ...DEFAULT_BUS_DSP },
+  });
+
+  function getBusDsp(channelId: string): AudioBusDspState {
+    return busDspState[channelId] ?? DEFAULT_BUS_DSP;
+  }
+
+  function isBusStandby(channelId: string): boolean {
+    if (channelId !== 'media' && channelId !== 'alerts') return false;
+    return (backendBusMeters?.[channelId] ?? 0) <= 0.0001;
+  }
+
   function applyAudioDelay(raw: string): void {
     const parsed = Number.parseFloat(raw);
     audioDelayMs = Number.isFinite(parsed) ? Math.max(0, Math.min(500, Math.round(parsed))) : 0;
@@ -673,9 +714,44 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     const ch = videoMixerStore.audioChannels.find((c) => c.id === channelId);
     if (!ch) return;
     const gainDb = ch.gain <= 0.0001 ? -60 : 20 * Math.log10(ch.gain);
-    void setBroadcastBusConfig(ch.id, gainDb, ch.muted, ch.solo).catch(() => {
+    const dsp = getBusDsp(ch.id);
+    void setBroadcastBusConfig(ch.id, gainDb, ch.muted, ch.solo, {
+      pan: dsp.pan,
+      gateEnabled: dsp.gateEnabled,
+      compressorEnabled: dsp.compressorEnabled,
+    }).catch(() => {
       // Browser preview without Tauri backend.
     });
+  }
+
+  function toggleBusGate(channelId: string): void {
+    const current = getBusDsp(channelId);
+    busDspState = {
+      ...busDspState,
+      [channelId]: { ...current, gateEnabled: !current.gateEnabled },
+    };
+    syncAudioBusToBackend(channelId);
+  }
+
+  function toggleBusCompressor(channelId: string): void {
+    const current = getBusDsp(channelId);
+    busDspState = {
+      ...busDspState,
+      [channelId]: { ...current, compressorEnabled: !current.compressorEnabled },
+    };
+    syncAudioBusToBackend(channelId);
+  }
+
+  function setBusPan(channelId: string, rawPan: number): void {
+    const clamped = Number.isFinite(rawPan)
+      ? Math.max(-1, Math.min(1, Math.round(rawPan * 100) / 100))
+      : 0;
+    const current = getBusDsp(channelId);
+    busDspState = {
+      ...busDspState,
+      [channelId]: { ...current, pan: clamped },
+    };
+    syncAudioBusToBackend(channelId);
   }
 
   function stopWebcam(): void {
@@ -1130,6 +1206,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     void getBroadcastMixerStatus()
       .then((status) => {
         audioDelayMs = status.audio_delay_ms;
+        const nextDsp: Record<string, AudioBusDspState> = { ...busDspState };
         for (const bus of status.buses) {
           if (
             bus.id === 'master' ||
@@ -1138,8 +1215,14 @@ SPDX-FileCopyrightText: 2026 Chromaticity
             bus.id === 'alerts'
           ) {
             videoMixerStore.applyBackendBus(bus.id, bus.gain_db, bus.muted, bus.solo);
+            nextDsp[bus.id] = {
+              pan: Number.isFinite(bus.pan) ? bus.pan : 0,
+              gateEnabled: Boolean(bus.gate_enabled),
+              compressorEnabled: Boolean(bus.compressor_enabled),
+            };
           }
         }
+        busDspState = nextDsp;
       })
       .catch(() => {
         // Browser preview without Tauri backend.
@@ -1771,6 +1854,25 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   onkeydown={(e) => {
     if (addMenuOpen && e.key === 'Escape') {
       addMenuOpen = false;
+      return;
+    }
+    const target = e.target as HTMLElement | null;
+    const tag = target?.tagName?.toUpperCase();
+    const isEditable =
+      tag === 'INPUT' ||
+      tag === 'TEXTAREA' ||
+      tag === 'SELECT' ||
+      Boolean(target?.isContentEditable);
+    if (
+      !isEditable &&
+      e.shiftKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      e.key.toLowerCase() === 'r'
+    ) {
+      e.preventDefault();
+      void handleSaveReplay();
     }
   }}
 />
@@ -2123,7 +2225,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
             class="mix__btn mix__btn--compact"
             data-testid="mix-save-replay"
             disabled={replayStatus === 'saving'}
-            title="Save rolling replay buffer to MP4"
+            title="Save rolling replay buffer to MP4 (Shift+R)"
             onclick={() => void handleSaveReplay()}
           >
             {replayStatus === 'saving' ? 'Saving…' : 'Save Replay'}
@@ -4107,7 +4209,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   <section class="mix__audio-strip" aria-label="Broadcast Audio Mixer">
     <div class="mix__audio-title">
       <span>Audio Mixer</span>
-      <span class="mix__audio-sub">4-Bus Live</span>
+      <span class="mix__audio-sub">4-Bus Mixer</span>
       <label
         class="mix__audio-delay"
         title="Delay program audio to line it up with the picture in recordings and streams (0–500 ms)"
@@ -4132,11 +4234,24 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       {#each videoMixerStore.audioChannels as channel (channel.id)}
         {@const meterPct = Math.round(liveChannelMeterLevel(channel) * 100)}
         {@const peakPct = Math.round(liveChannelPeakLevel(channel.id) * 100)}
-        <div class="mix__audio-ch" class:mix__audio-ch--muted={channel.muted}>
+        {@const dsp = getBusDsp(channel.id)}
+        {@const standby = isBusStandby(channel.id)}
+        <div
+          class="mix__audio-ch"
+          class:mix__audio-ch--muted={channel.muted}
+          class:mix__audio-ch--standby={standby}
+        >
           <div class="mix__audio-ch-head">
-            <label class="mix__audio-label" for={`mix-audio-${channel.id}`}>
-              {channel.label}
-            </label>
+            <div class="mix__audio-label-group">
+              <label class="mix__audio-label" for={`mix-audio-${channel.id}`}>
+                {channel.label}
+              </label>
+              {#if standby}
+                <span class="mix__audio-standby" data-testid={`mix-audio-standby-${channel.id}`}>
+                  Standby
+                </span>
+              {/if}
+            </div>
             <span class="mix__value-readout">{formatPercentDisplay(channel.gain)}</span>
           </div>
 
@@ -4195,6 +4310,45 @@ SPDX-FileCopyrightText: 2026 Chromaticity
             >
               S
             </button>
+          </div>
+
+          <div class="mix__audio-ch-dsp">
+            <button
+              type="button"
+              class="mix__dsp-btn"
+              class:mix__dsp-btn--active={dsp.gateEnabled}
+              data-testid={`mix-audio-gate-${channel.id}`}
+              aria-label="Noise gate {channel.label}"
+              aria-pressed={dsp.gateEnabled}
+              title="Toggle noise gate dynamics on {channel.label}"
+              onclick={() => toggleBusGate(channel.id)}
+            >
+              Gate
+            </button>
+            <button
+              type="button"
+              class="mix__dsp-btn"
+              class:mix__dsp-btn--active={dsp.compressorEnabled}
+              data-testid={`mix-audio-comp-${channel.id}`}
+              aria-label="Compressor {channel.label}"
+              aria-pressed={dsp.compressorEnabled}
+              title="Toggle soft-knee compressor dynamics on {channel.label}"
+              onclick={() => toggleBusCompressor(channel.id)}
+            >
+              Comp
+            </button>
+            <input
+              type="range"
+              class="mix__range mix__range--pan"
+              data-testid={`mix-audio-pan-${channel.id}`}
+              min="-1"
+              max="1"
+              step="0.05"
+              value={String(dsp.pan)}
+              aria-label="{channel.label} pan"
+              title="Stereo balance / pan (-1 left to +1 right)"
+              oninput={(e) => setBusPan(channel.id, parseNumericInput(e))}
+            />
           </div>
         </div>
       {/each}
@@ -5594,6 +5748,27 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     gap: var(--space-sm);
   }
 
+  .mix__audio-label-group {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .mix__audio-standby {
+    font-family: var(--font-family-mono);
+    font-size: 9px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    padding: 1px 5px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--color-line-2);
+    background: var(--color-bg-3);
+    color: var(--color-text-2);
+    flex-shrink: 0;
+  }
+
   .mix__audio-label {
     font-size: 11px;
     font-weight: var(--font-weight-label);
@@ -5641,9 +5816,46 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     min-width: 0;
   }
 
+  .mix__audio-ch-dsp {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .mix__dsp-btn {
+    padding: 1px 6px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--color-line-2);
+    background: var(--color-bg-3);
+    color: var(--color-text-2);
+    font-family: var(--font-family-mono);
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.4;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .mix__dsp-btn:hover {
+    color: var(--color-text-0);
+    border-color: var(--color-line-3, var(--color-line-2));
+  }
+
+  .mix__dsp-btn--active {
+    background: var(--color-primary);
+    border-color: var(--color-primary);
+    color: var(--color-bg-0);
+  }
+
   .mix__range--audio {
     flex: 1;
     min-width: 0;
+  }
+
+  .mix__range--pan {
+    flex: 1;
+    min-width: 44px;
   }
 
   @media (max-width: 1120px) {

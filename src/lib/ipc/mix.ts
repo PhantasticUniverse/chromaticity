@@ -166,6 +166,13 @@ export interface MixProgramLayerDto {
   readonly screen_active?: boolean;
 }
 
+/** Full Mix program specification including optional Studio Mode A/B dissolve state. */
+export interface MixProgramSpecDto {
+  readonly layers: readonly MixProgramLayerDto[];
+  readonly dissolve_outgoing_layers?: readonly MixProgramLayerDto[];
+  readonly dissolve_progress?: number;
+}
+
 /**
  * Pack a straight-alpha RGBA8 frame with the 12-byte `"RGBA"` header expected
  * by `push_mix_layer_frame`.
@@ -189,15 +196,35 @@ export function packRgbaBridgeFrame(
 
 /**
  * Push the active Mix program layer stack (top-to-bottom) to the shell GPU
- * program compositor thread. Returns the IDs of layers resolved as native
- * `.chroma` scenes, or `null` outside Tauri / on error.
+ * program compositor thread. Optionally includes Studio Mode A/B dissolve
+ * outgoing layers and crossfade progress (`0 < t < 1`) so the GPU performs
+ * a true A/B render-target crossfade without ID mangling. Returns the IDs of
+ * layers resolved as native `.chroma` scenes, or `null` outside Tauri / on error.
  */
 export async function setMixProgramSpec(
   layers: readonly MixProgramLayerDto[],
+  dissolve?: {
+    readonly dissolve_outgoing_layers?: readonly MixProgramLayerDto[];
+    readonly dissolve_progress?: number;
+  },
 ): Promise<string[] | null> {
   if (!isTauri()) return null;
   try {
-    return await invoke<string[]>('set_mix_program_spec', { layers });
+    const payload: Record<string, unknown> = { layers };
+    const outgoing = dissolve?.dissolve_outgoing_layers;
+    const progress = dissolve?.dissolve_progress;
+    if (
+      outgoing &&
+      outgoing.length > 0 &&
+      progress !== undefined &&
+      Number.isFinite(progress) &&
+      progress > 0 &&
+      progress < 1
+    ) {
+      payload.dissolveOutgoingLayers = outgoing;
+      payload.dissolveProgress = progress;
+    }
+    return await invoke<string[]>('set_mix_program_spec', payload);
   } catch {
     return null;
   }

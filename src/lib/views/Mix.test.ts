@@ -17,7 +17,11 @@ import {
   startTwitchStreamDetailed,
   stopTwitchStream,
 } from '../ipc/stream';
-import { getBroadcastMixerStatus, setBroadcastAudioDelay } from '../ipc/subsystems';
+import {
+  getBroadcastMixerStatus,
+  setBroadcastAudioDelay,
+  setBroadcastBusConfig,
+} from '../ipc/subsystems';
 import { liveBroadcastStore } from '../stores/liveBroadcast.svelte';
 import { liveMediaStore } from '../stores/liveMedia.svelte';
 import { videoMixerStore } from '../stores/videoMixer.svelte';
@@ -798,5 +802,94 @@ describe('Mix view', () => {
     });
     expect(container.querySelector('.mix__guide')).not.toBeNull();
     expect(() => unmount()).not.toThrow();
+  });
+
+  it('toggles broadcast audio Gate/Comp DSP and Pan via setBroadcastBusConfig and marks unfed Media/Alerts buses as Standby', async () => {
+    const mockSetBusConfig = vi.mocked(setBroadcastBusConfig);
+    mockSetBusConfig.mockClear();
+
+    const { getByTestId, queryByTestId } = render(Mix);
+
+    // Media and Alerts buses show an honest Standby badge when no PCM feeds them;
+    // Master and Mic do not.
+    expect(getByTestId('mix-audio-standby-media')).toHaveTextContent('Standby');
+    expect(getByTestId('mix-audio-standby-alerts')).toHaveTextContent('Standby');
+    expect(queryByTestId('mix-audio-standby-master')).not.toBeInTheDocument();
+    expect(queryByTestId('mix-audio-standby-mic')).not.toBeInTheDocument();
+
+    // Toggle Gate on Microphone bus -> forwards gateEnabled: true.
+    const micGateBtn = getByTestId('mix-audio-gate-mic');
+    expect(micGateBtn).toHaveAttribute('aria-pressed', 'false');
+    await fireEvent.click(micGateBtn);
+    expect(micGateBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(mockSetBusConfig).toHaveBeenLastCalledWith(
+      'mic',
+      expect.any(Number),
+      false,
+      false,
+      expect.objectContaining({
+        pan: 0,
+        gateEnabled: true,
+        compressorEnabled: false,
+      }),
+    );
+
+    // Toggle Comp on Microphone bus -> forwards both gateEnabled: true and compressorEnabled: true.
+    const micCompBtn = getByTestId('mix-audio-comp-mic');
+    expect(micCompBtn).toHaveAttribute('aria-pressed', 'false');
+    await fireEvent.click(micCompBtn);
+    expect(micCompBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(mockSetBusConfig).toHaveBeenLastCalledWith(
+      'mic',
+      expect.any(Number),
+      false,
+      false,
+      expect.objectContaining({
+        pan: 0,
+        gateEnabled: true,
+        compressorEnabled: true,
+      }),
+    );
+
+    // Adjust Pan on DJ / Master bus with strict ASCII negative value.
+    const masterPan = getByTestId('mix-audio-pan-master') as HTMLInputElement;
+    await fireEvent.input(masterPan, { target: { value: '-0.5' } });
+    expect(masterPan.value).toBe('-0.5');
+    expect(masterPan.value.includes('−')).toBe(false);
+    expect(mockSetBusConfig).toHaveBeenLastCalledWith(
+      'master',
+      expect.any(Number),
+      false,
+      false,
+      expect.objectContaining({
+        pan: -0.5,
+        gateEnabled: false,
+        compressorEnabled: false,
+      }),
+    );
+  });
+
+  it('triggers Save Replay on Shift+R while ignoring keystrokes inside editable inputs', async () => {
+    mockSaveReplayBuffer.mockResolvedValue({
+      path: '/recordings/replay-hotkey.mp4',
+      bytes_written: 512_000,
+      gop_count: 15,
+      packet_count: 450,
+      duration_90khz: 1_350_000,
+    });
+
+    const { getByLabelText, getByTestId } = render(Mix);
+
+    // Shift+R while focused in an <input> must NOT trigger replay save.
+    const delayInput = getByLabelText('Audio delay in milliseconds') as HTMLInputElement;
+    await fireEvent.keyDown(delayInput, { key: 'R', shiftKey: true });
+    expect(mockSaveReplayBuffer).not.toHaveBeenCalled();
+
+    // Shift+R on the window triggers Save Replay.
+    await fireEvent.keyDown(window, { key: 'R', shiftKey: true });
+    await waitFor(() => {
+      expect(mockSaveReplayBuffer).toHaveBeenCalledTimes(1);
+      expect(getByTestId('mix-replay-status')).toHaveTextContent('Replay Saved');
+    });
   });
 });

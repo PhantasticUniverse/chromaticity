@@ -138,7 +138,14 @@ class MixProgramStore {
    * and serialized layer stack. Deduplicates unchanged payloads and guards
    * against stale out-of-order IPC replies via `syncSeq`.
    */
-  sync(consumers: MixProgramConsumers, layers: readonly MixProgramLayerDto[]): void {
+  sync(
+    consumers: MixProgramConsumers,
+    layers: readonly MixProgramLayerDto[],
+    dissolve?: {
+      readonly dissolve_outgoing_layers?: readonly MixProgramLayerDto[];
+      readonly dissolve_progress?: number;
+    },
+  ): void {
     untrack(() => {
       if (!anyConsumerActive(consumers)) {
         if (this.machine.kind !== 'idle') {
@@ -147,7 +154,7 @@ class MixProgramStore {
         return;
       }
 
-      const serialized = JSON.stringify(layers);
+      const serialized = JSON.stringify(dissolve ? { layers, dissolve } : layers);
       if (serialized === this.lastSpecJson && this.machine.kind === 'active') {
         // Consumers may have changed (e.g. recording started while native output was live);
         // keep the active state and update consumer metadata without re-sending identical layers.
@@ -162,7 +169,7 @@ class MixProgramStore {
         this.machine = { kind: 'syncing', syncSeq: mySeq, consumers };
       }
 
-      void setMixProgramSpec(layers)
+      void setMixProgramSpec(layers, dissolve)
         .then((nativeIds) => {
           if (this.seq !== mySeq) return; // Superseded by a newer sync() or clear().
           if (nativeIds !== null) {
