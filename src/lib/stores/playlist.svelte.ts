@@ -12,7 +12,13 @@ import { fetchBundledSceneCards } from './library';
 import { loadedSceneStore } from './loadedScene.svelte';
 import { presetStore } from './preset.svelte';
 import { resolveSetlistRowToSceneId } from '../data/perform-setlist-resolver';
-import { FESTIVAL_SET_CUES, type CueFixture } from '../data/playlist-fixtures';
+import {
+  FESTIVAL_SET_CUES,
+  PLAYLISTS,
+  SCENE_OPTIONS,
+  type CueFixture,
+  type PlaylistFixture,
+} from '../data/playlist-fixtures';
 import { registerStateMachine } from '../state';
 
 /** Longest crossfade a cue can ask for (matches the shell's limit). */
@@ -31,6 +37,7 @@ export function cueFadeMs(cue: Pick<CueFixture, 'transition' | 'crossfade'>): nu
 }
 
 export const PLAYLIST_CUES_STORAGE_KEY = 'chromaticity.playlist.cues.v1';
+export const PLAYLIST_LIST_STORAGE_KEY = 'chromaticity.playlist.list.v1';
 
 export type PlaylistPlaybackState = 'stopped' | 'playing';
 
@@ -141,6 +148,49 @@ export function parseCueDurationMs(duration: string): number {
   return Math.max(MIN_CUE_DURATION_MS, totalSeconds * 1000);
 }
 
+function defaultPlaylists(): readonly PlaylistFixture[] {
+  return PLAYLISTS.map((p) => ({ ...p }));
+}
+
+function loadPersistedPlaylists(): readonly PlaylistFixture[] {
+  if (typeof localStorage === 'undefined') return defaultPlaylists();
+  try {
+    const raw = localStorage.getItem(PLAYLIST_LIST_STORAGE_KEY);
+    if (!raw) return defaultPlaylists();
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return defaultPlaylists();
+    const valid = parsed.filter(
+      (item): item is PlaylistFixture =>
+        typeof item === 'object' &&
+        item !== null &&
+        typeof (item as Record<string, unknown>).id === 'string' &&
+        typeof (item as Record<string, unknown>).name === 'string',
+    );
+    return valid.length > 0 ? valid : defaultPlaylists();
+  } catch {
+    return defaultPlaylists();
+  }
+}
+
+function slugifyPlaylistId(name: string, existingIds: ReadonlySet<string>): string {
+  const base =
+    name
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'playlist';
+  if (!existingIds.has(base)) return base;
+  let suffix = 2;
+  while (existingIds.has(`${base}-${suffix}`)) {
+    suffix += 1;
+  }
+  return `${base}-${suffix}`;
+}
+
+function reindexCues(cues: readonly CueFixture[]): readonly CueFixture[] {
+  return cues.map((cue, idx) => ({ ...cue, index: idx + 1 }));
+}
+
 function defaultCueMap(): CueMap {
   return {
     'festival-set-dusk': FESTIVAL_SET_CUES.map((c) => ({ ...c })),
@@ -191,6 +241,9 @@ class PlaylistStore {
   /** Whether playback wraps back to the first cue after the final cue completes. */
   loop: boolean = $state(true);
 
+  /** Persisted playlist directory. */
+  playlists: readonly PlaylistFixture[] = $state(loadPersistedPlaylists());
+
   /** Persisted cue lists keyed by playlist id. */
   cuesByPlaylist: CueMap = $state(loadPersistedCues());
 
@@ -199,6 +252,67 @@ class PlaylistStore {
 
   cuesFor(playlistId: string): readonly CueFixture[] {
     return this.cuesByPlaylist[playlistId] ?? [];
+  }
+
+  createPlaylist(name: string): string {
+    const trimmed = name.trim() || 'Untitled Playlist';
+    const existingIds = new Set<string>([
+      ...this.playlists.map((p) => p.id),
+      ...Object.keys(this.cuesByPlaylist),
+    ]);
+    const id = slugifyPlaylistId(trimmed, existingIds);
+    this.playlists = [...this.playlists, { id, name: trimmed }];
+    this.cuesByPlaylist = { ...this.cuesByPlaylist, [id]: [] };
+    this.#persist();
+    return id;
+  }
+
+  addCue(playlistId: string, sceneTitle: string): void {
+    const existing = this.cuesByPlaylist[playlistId] ?? [];
+    const resolvedScene = sceneTitle.trim() || SCENE_OPTIONS[0] || 'Kerr Holographic Orrery';
+    const nextCue: CueFixture = {
+      index: existing.length + 1,
+      name: resolvedScene,
+      scene: resolvedScene,
+      duration: '03:00',
+      crossfade: '04.0s',
+      transition: 'fade',
+      cp1: [0.25, 0.1],
+      cp2: [0.75, 0.9],
+      snap: '1',
+      controlPreset: 'default',
+      trigger: 'auto',
+    };
+    const updated = reindexCues([...existing, nextCue]);
+    this.cuesByPlaylist = { ...this.cuesByPlaylist, [playlistId]: updated };
+    this.#persist();
+  }
+
+  moveCue(playlistId: string, index: number, direction: 'up' | 'down'): void {
+    const existing = this.cuesByPlaylist[playlistId] ?? [];
+    const pos = existing.findIndex((cue) => cue.index === index);
+    if (pos < 0) return;
+    const targetPos = direction === 'up' ? pos - 1 : pos + 1;
+    if (targetPos < 0 || targetPos >= existing.length) return;
+
+    const swapped = [...existing];
+    const movingCue = swapped[pos];
+    const neighborCue = swapped[targetPos];
+    if (!movingCue || !neighborCue) return;
+    swapped[pos] = neighborCue;
+    swapped[targetPos] = movingCue;
+
+    const reindexed = reindexCues(swapped);
+    this.cuesByPlaylist = { ...this.cuesByPlaylist, [playlistId]: reindexed };
+
+    if (this.activePlaylistId === playlistId) {
+      if (this.activeCueIndex === movingCue.index) {
+        this.activeCueIndex = targetPos + 1;
+      } else if (this.activeCueIndex === neighborCue.index) {
+        this.activeCueIndex = pos + 1;
+      }
+    }
+    this.#persist();
   }
 
   saveCue(playlistId: string, index: number, patch: Partial<Omit<CueFixture, 'index'>>): void {
@@ -351,10 +465,12 @@ class PlaylistStore {
     this.autoAdvance = true;
     this.quantizeToBeat = false;
     this.loop = true;
+    this.playlists = defaultPlaylists();
     this.cuesByPlaylist = defaultCueMap();
     if (typeof localStorage !== 'undefined') {
       try {
         localStorage.removeItem(PLAYLIST_CUES_STORAGE_KEY);
+        localStorage.removeItem(PLAYLIST_LIST_STORAGE_KEY);
       } catch {
         // Ignore storage errors in restricted environments.
       }
@@ -430,6 +546,7 @@ class PlaylistStore {
     if (typeof localStorage === 'undefined') return;
     try {
       localStorage.setItem(PLAYLIST_CUES_STORAGE_KEY, JSON.stringify(this.cuesByPlaylist));
+      localStorage.setItem(PLAYLIST_LIST_STORAGE_KEY, JSON.stringify(this.playlists));
     } catch {
       // Ignore quota / private-mode errors.
     }
@@ -447,5 +564,5 @@ registerStateMachine('playlist', () => ({
   autoAdvance: playlistStore.autoAdvance,
   quantizeToBeat: playlistStore.quantizeToBeat,
   loop: playlistStore.loop,
-  playlistCount: Object.keys(playlistStore.cuesByPlaylist).length,
+  playlistCount: playlistStore.playlists.length,
 }));

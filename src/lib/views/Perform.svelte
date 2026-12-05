@@ -78,6 +78,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   //     the W10 Inputs Inspector view. Only the Perform-side markup leaves.
   import { onDestroy } from 'svelte';
 
+  import { BUNDLED_LIBRARY_CATALOG } from '../data/bundled-library-catalog';
   import {
     MEDIA_DEFAULT_ACTIVE_INDEX,
     MEDIA_TABS,
@@ -89,10 +90,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     type PerformControlSpec,
     type PerformMediaCard,
   } from '../data/perform-fixtures';
-  import { resolveSetlistRowToSceneId } from '../data/perform-setlist-resolver';
-  import { SETLIST_ACTIVE_INDEX, SETLIST_FIXTURE } from '../data/setlist-fixtures';
   import Icon from '../Icon.svelte';
-  import type { ControlSchemaPayload } from '../ipc/bindings';
+  import type { ControlSchemaPayload, SceneCard } from '../ipc/bindings';
   import { dispatchAndRead, dispatchXy } from '../stores/control';
   import { controlLockStore } from '../stores/controlLock.svelte';
   import { fetchBundledSceneCards } from '../stores/library';
@@ -124,15 +123,21 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     sceneSeedFromMetadata,
   } from '../widgets/scene-kind-from-metadata';
   import type { SceneKind } from '../widgets/scene-renderers';
-  import { isControlPreviewWired, SCENE_KINDS } from '../widgets/scene-renderers';
+  import { isControlPreviewWired } from '../widgets/scene-renderers';
   import SceneFeedbackBar from '../widgets/SceneFeedbackBar.svelte';
 
-  /** Best-effort SceneKind coercion for the setlist fixture's `kind`
-   * field (a free-form string). Falls back to `rings` when the fixture
-   * names a kind the bundle's `RENDERERS` map does not declare. */
-  function asSceneKind(k: string): SceneKind {
-    return (SCENE_KINDS as readonly string[]).includes(k) ? (k as SceneKind) : 'rings';
-  }
+  /** Explicit state machine for the Perform right-rail bundled scene catalog. */
+  type SceneListState =
+    | { readonly kind: 'fallback'; readonly cards: readonly SceneCard[]; readonly reqSeq: number }
+    | { readonly kind: 'loaded'; readonly cards: readonly SceneCard[]; readonly reqSeq: number };
+
+  let sceneListReqSeq = 0;
+  let sceneListState = $state<SceneListState>({
+    kind: 'fallback',
+    cards: BUNDLED_LIBRARY_CATALOG,
+    reqSeq: 0,
+  });
+  const bundledScenes = $derived(sceneListState.cards);
 
   /**
    * Real live & calibration inputs for the Perform Media strip.
@@ -242,33 +247,44 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   const unlicensed = false;
 
   /**
-   * Wave 2.4 Lane PERF.B — resolve a `SETLIST_FIXTURE` row to a real
-   * bundled `.chroma` package via {@link resolveSetlistRowToSceneId},
-   * then dispatch `load_scene` through `loadedSceneStore.load(path)`.
-   *
-   * Path resolution mirrors the Library view: bundled cards expose an
-   * absolute `path` field resolved server-side from Tauri's
-   * `<AppBundle>/Resources/scenes/` root. We look up the card whose
-   * `id` matches the resolver output, then hand its `path` to the
-   * loaded-scene store.
-   *
-   * In no-Tauri-context environments (vite dev / vitest jsdom) the
-   * `fetchBundledSceneCards()` dynamic-import / IPC call rejects; the
-   * promise resolves silently and no IPC fires. Rows whose title has
-   * no corpus equivalent (resolver returns `null`) stay display-only
-   * — the `each` block attaches no click handler in that case.
+   * Hydrate the Perform scene rail from Tauri's real bundled `.chroma`
+   * catalog (`fetchBundledSceneCards`), falling back cleanly to
+   * `BUNDLED_LIBRARY_CATALOG` outside Tauri / on first paint. Uses a
+   * monotonic `sceneListReqSeq` so stale async resolutions are ignored.
    */
-  async function loadScene(sceneId: string): Promise<void> {
+  async function hydrateBundledScenes(): Promise<void> {
+    const reqSeq = ++sceneListReqSeq;
     try {
       const cards = await fetchBundledSceneCards();
-      const card = cards.find((c) => c.id === sceneId);
-      if (card) {
-        await loadedSceneStore.load(card.path);
+      if (reqSeq !== sceneListReqSeq) return;
+      if (Array.isArray(cards) && cards.length > 0) {
+        sceneListState = { kind: 'loaded', cards, reqSeq };
       }
     } catch {
-      // Swallow — no Tauri runtime available, or the bundled-scenes
-      // IPC failed. The loaded-scene store stays unchanged and the
-      // active row marker stays where it was (likely null).
+      // Outside Tauri or bundled-scenes IPC failed: retain BUNDLED_LIBRARY_CATALOG fallback.
+    }
+  }
+
+  /**
+   * Load a bundled `.chroma` scene card via `loadedSceneStore.load(path)`.
+   * If the card still carries a browser-fallback `bundled://` URI, resolve
+   * its server-side filesystem path through `fetchBundledSceneCards()` first.
+   */
+  async function loadScene(card: SceneCard): Promise<void> {
+    try {
+      let targetPath = card.path;
+      if (targetPath.startsWith('bundled://')) {
+        const liveCards = await fetchBundledSceneCards();
+        if (Array.isArray(liveCards)) {
+          const match = liveCards.find((c) => c.id === card.id);
+          if (match) {
+            targetPath = match.path;
+          }
+        }
+      }
+      await loadedSceneStore.load(targetPath);
+    } catch {
+      // Swallow — no Tauri runtime available, or the load_scene IPC failed.
     }
   }
 
@@ -308,6 +324,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   // store hydrators swallow the rejection and the values stay at
   // their defaults (`null` / `0`).
   $effect(() => {
+    void hydrateBundledScenes();
     void loadedSceneStore.hydrate();
     void presetStore.refresh();
     void playlistStore.refresh();
@@ -316,14 +333,12 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   // Wave 2.1 Lane A.4 — preset + playlist IPC reactive surfaces. The
   // stores own the canonical state; this view reads `activeId` for
   // the preset-rail highlight and `position` for the cue caption
-  // (rendered as "Cue {N+1} of {SETLIST}"). The setlist count comes
-  // from the existing fixture pending live setlist persistence (a
-  // future-wave widening).
+  // (rendered as "Cue {N+1} of {setlistCount}").
   const activePresetId = $derived(presetStore.activeId);
   const savedPresetIds = $derived(presetStore.savedIds);
   const lastClearedPresetId = $derived(presetStore.lastClearedId);
   const playlistPosition = $derived(playlistStore.position);
-  const setlistCount = $derived(SETLIST_FIXTURE.length);
+  const setlistCount = $derived(bundledScenes.length);
 
   /**
    * Twelve preset slots — bundle parity is the same 4×3 rail
@@ -1787,7 +1802,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         </button>
       </div>
       <span class="panel__spacer" aria-hidden="true"></span>
-      <span class="panel__title">{SETLIST_FIXTURE.length} scenes</span>
+      <span class="panel__title">{setlistCount} scenes</span>
     </header>
 
     <!-- Wave 2.3 Lane Q.2 (G.13) — PERFORM/EDIT toggle styling. The
@@ -1862,9 +1877,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
          backward past the playlist start). -->
     <div class="scene-panel__cue" aria-label="Playlist cue position">
       <span class="mono">
-        Cue {playlistPosition === 0 && !loadedSceneStore.snapshot
-          ? SETLIST_ACTIVE_INDEX + 1
-          : playlistPosition + 1} of {setlistCount}
+        Cue {playlistPosition + 1} of {setlistCount}
       </span>
     </div>
 
@@ -1906,48 +1919,23 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       {/if}
     {:else}
       <ol class="scene-panel__list">
-        {#each SETLIST_FIXTURE as scene (scene.idx)}
-          {@const resolvedId = resolveSetlistRowToSceneId(scene)}
+        {#each bundledScenes as scene, idx (scene.id)}
           <li>
-            <!-- Shared-primitive backfill — `SceneRow` widget closes the
-                 W18 PR1 inline placeholder. The widget composes the W36
-                 `SceneStill` canvas thumbnail in place of the previous
-                 hue-rotating gradient surrogate. Kind is coerced from
-                 the fixture's free-form string against the bundle's
-                 16-name SceneKind family; unknown values fall back to
-                 `rings`.
-
-                 Wave 2.4 Lane PERF.B — `active` now reflects the
-                 engine's loaded scene (via `loadedSceneId`); the
-                 `onClick` is conditionally bound only for rows whose
-                 title resolves to a real `.chroma` package, so
-                 fixture-only rows (no corpus match) stay display-only
-                 (the no-op `() => undefined` keeps the SceneRow
-                 widget's button semantics intact under
-                 `exactOptionalPropertyTypes`). -->
-            {#if resolvedId !== null}
-              {@const id = resolvedId}
-              <SceneRow
-                idx={scene.idx + 1}
-                name={scene.name}
-                tag={scene.tag}
-                dur={scene.duration}
-                kind={asSceneKind(scene.kind)}
-                seed={scene.seed}
-                active={id === loadedSceneId}
-                onClick={() => void loadScene(id)}
-              />
-            {:else}
-              <SceneRow
-                idx={scene.idx + 1}
-                name={scene.name}
-                tag={scene.tag}
-                dur={scene.duration}
-                kind={asSceneKind(scene.kind)}
-                seed={scene.seed}
-                active={false}
-              />
-            {/if}
+            <SceneRow
+              idx={idx + 1}
+              name={scene.title}
+              tag="default"
+              dur="02:00"
+              kind={sceneKindFromMetadata({
+                id: scene.id,
+                title: scene.title,
+                tags: scene.tags,
+                categories: scene.categories,
+              })}
+              seed={sceneSeedFromMetadata({ id: scene.id, title: scene.title })}
+              active={scene.id === loadedSceneId}
+              onClick={() => void loadScene(scene)}
+            />
           </li>
         {/each}
       </ol>
@@ -2299,6 +2287,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     gap: var(--space-md);
     min-width: 0;
     min-height: 0;
+    overflow-y: auto;
   }
 
   .perform__col-middle {
@@ -2350,6 +2339,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     border-bottom: 1px solid var(--color-line-2);
     background: var(--color-bg-3);
     min-height: 32px;
+    flex-shrink: 0;
   }
 
   /* ---------------- Factory Preset Pill Strip ------------------------------ */
@@ -2362,6 +2352,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     border-bottom: 1px solid var(--color-line-2);
     background: var(--color-bg-2);
     min-width: 0;
+    flex-shrink: 0;
   }
   .preset-strip__label {
     font-family: var(--font-family-mono);
@@ -2523,22 +2514,25 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     padding: var(--space-md);
     min-width: 0;
     min-height: 0;
-    flex: 1 1 auto;
+    flex: 1 1 0%;
     overflow: auto;
   }
 
   /* Control-group wrapping strip: wrap cleanly into 1–2 dense rows with
    * zero horizontal scrollbar so operators don't have to scroll sideways
-   * to reach 5–6 control groups. */
+   * to reach 5–6 control groups, and scroll vertically without clipping
+   * bottom groups (e.g. LIMIT COLORS / GENERAL) at 1440×900. */
   .panel__body--row-scroll {
+    min-height: 0;
     overflow-x: hidden;
     overflow-y: auto;
+    scrollbar-gutter: stable;
     display: flex;
     flex-wrap: wrap;
     align-items: stretch;
     align-content: flex-start;
     gap: 6px;
-    padding: var(--space-sm);
+    padding: var(--space-sm) var(--space-sm) var(--space-md);
   }
 
   .cg-wrap {

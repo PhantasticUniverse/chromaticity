@@ -16,7 +16,11 @@ import { cleanup, fireEvent, render } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import Playlist from './Playlist.svelte';
-import { PLAYLIST_CUES_STORAGE_KEY, playlistStore } from '../stores/playlist.svelte';
+import {
+  PLAYLIST_CUES_STORAGE_KEY,
+  PLAYLIST_LIST_STORAGE_KEY,
+  playlistStore,
+} from '../stores/playlist.svelte';
 
 describe('Playlist view (W35 inspector edit-mode)', () => {
   beforeEach(() => {
@@ -230,5 +234,68 @@ describe('Playlist view (W35 inspector edit-mode)', () => {
     expect(playlistStore.activeCueIndex).toBe(4);
     expect((getByLabelText('Cue label') as HTMLInputElement).value).toBe('Peak');
     expect(rows[3]).toHaveAttribute('data-playing', 'true');
+  });
+
+  it('creates a new playlist via + New, selects it, and persists to localStorage', async () => {
+    const { getByLabelText, getByRole } = render(Playlist);
+
+    await fireEvent.click(getByRole('button', { name: '+ New' }));
+    const nameInput = getByLabelText('New playlist name') as HTMLInputElement;
+    await fireEvent.input(nameInput, { target: { value: 'Afterhours Set' } });
+    await fireEvent.click(getByRole('button', { name: 'Create' }));
+
+    expect(getByRole('button', { name: /Afterhours Set/ })).toBeInTheDocument();
+    expect(getByRole('heading', { name: 'Afterhours Set' })).toBeInTheDocument();
+    expect(localStorage.getItem(PLAYLIST_LIST_STORAGE_KEY)).toContain('Afterhours Set');
+  });
+
+  it('adds a bundled scene cue via + Add Cue and selects it in the inspector', async () => {
+    const { container, getByLabelText, getByRole } = render(Playlist);
+
+    // Switch to an empty playlist first and add a cue from the bundled catalog.
+    await fireEvent.click(getByRole('button', { name: /Ambient Pool/ }));
+    expect(container.querySelectorAll('.playlist-view__cue-table tbody tr').length).toBe(0);
+
+    await fireEvent.click(getByRole('button', { name: '+ Add Cue' }));
+    const sceneSelect = getByLabelText('Add cue scene') as HTMLSelectElement;
+    await fireEvent.change(sceneSelect, { target: { value: 'Dyson Prismatic Lotus' } });
+    await fireEvent.click(getByRole('button', { name: 'Add' }));
+
+    const rows = container.querySelectorAll('.playlist-view__cue-table tbody tr');
+    expect(rows.length).toBe(1);
+    expect(rows[0]?.textContent).toContain('Dyson Prismatic Lotus');
+    expect((getByLabelText('Cue label') as HTMLInputElement).value).toBe('Dyson Prismatic Lotus');
+    expect(localStorage.getItem(PLAYLIST_CUES_STORAGE_KEY)).toContain('Dyson Prismatic Lotus');
+  });
+
+  it('reorders cues with per-cue up/down buttons and keeps selection following the moved cue', async () => {
+    const { container, getByLabelText, getByRole } = render(Playlist);
+
+    // Default selected cue is index 3 ("First Drop"); cue 2 is "Warmup" (or row 2).
+    const initialRows = container.querySelectorAll('.playlist-view__cue-table tbody tr');
+    const row2NameBefore = initialRows[1]?.querySelector('.playlist-view__cue-name')?.textContent;
+    expect(initialRows[2]?.querySelector('.playlist-view__cue-name')?.textContent).toBe(
+      'First Drop',
+    );
+
+    // Move "First Drop" up one slot -> becomes row 2 (index 2).
+    await fireEvent.click(getByRole('button', { name: 'Move First Drop up' }));
+
+    const afterUpRows = container.querySelectorAll('.playlist-view__cue-table tbody tr');
+    expect(afterUpRows[1]?.querySelector('.playlist-view__cue-name')?.textContent).toBe(
+      'First Drop',
+    );
+    expect(afterUpRows[2]?.querySelector('.playlist-view__cue-name')?.textContent).toBe(
+      row2NameBefore,
+    );
+    // Selection follows "First Drop".
+    expect((getByLabelText('Cue label') as HTMLInputElement).value).toBe('First Drop');
+
+    // Move "First Drop" back down -> returns to row 3.
+    await fireEvent.click(getByRole('button', { name: 'Move First Drop down' }));
+    const afterDownRows = container.querySelectorAll('.playlist-view__cue-table tbody tr');
+    expect(afterDownRows[2]?.querySelector('.playlist-view__cue-name')?.textContent).toBe(
+      'First Drop',
+    );
   });
 });

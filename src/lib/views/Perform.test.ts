@@ -39,7 +39,7 @@
 import '@testing-library/jest-dom/vitest';
 import { within } from '@testing-library/dom';
 import { cleanup, fireEvent, render } from '@testing-library/svelte';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -59,9 +59,8 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 import Perform from './Perform.svelte';
+import { BUNDLED_LIBRARY_CATALOG } from '../data/bundled-library-catalog';
 import { MEDIA_DEFAULT_ACTIVE_INDEX, MEDIA_TABS } from '../data/perform-fixtures';
-import { resolveSetlistRowToSceneId } from '../data/perform-setlist-resolver';
-import { SETLIST_FIXTURE } from '../data/setlist-fixtures';
 import { clearCache as clearLibraryCache } from '../stores/library';
 import { loadedSceneStore } from '../stores/loadedScene.svelte';
 import { performVariantStore } from '../stores/performVariant.svelte';
@@ -287,14 +286,16 @@ describe('Perform view', () => {
     ).toBeInTheDocument();
   });
 
-  it('renders the Scenes panel with the full setlist row count tally', () => {
-    const { getByLabelText } = render(Perform);
+  it('renders the Scenes panel with the real bundled scene catalog count and zero fictional fixtures', () => {
+    const { container, getByLabelText } = render(Perform);
     const panel = getByLabelText('Scenes');
     expect(panel).toBeInTheDocument();
-    // Header echoes "{N} scenes" — the tally must match the 14-row
-    // SETLIST_FIXTURE length so future fixture changes surface here.
-    expect(within(panel).getByText(`${SETLIST_FIXTURE.length} scenes`)).toBeInTheDocument();
-    expect(SETLIST_FIXTURE.length).toBe(12);
+    // Immediate first-paint fallback shows all BUNDLED_LIBRARY_CATALOG scenes.
+    expect(within(panel).getByText(`${BUNDLED_LIBRARY_CATALOG.length} scenes`)).toBeInTheDocument();
+    expect(container.textContent).toContain(BUNDLED_LIBRARY_CATALOG[0]!.title);
+    expect(container.textContent).not.toContain('Quicksand');
+    expect(container.textContent).not.toContain('Ink Shot');
+    expect(container.textContent).not.toContain('Hex Array');
   });
 
   it('composes the expected widget primitives (CrossFader · VuStereo · AudioReactivity)', () => {
@@ -381,28 +382,22 @@ describe('Perform view', () => {
     await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith('clear_scene_media'));
   });
 
-  it('marks the setlist row whose resolved scene id matches the loaded snapshot', async () => {
-    // Wave 2.4 Lane PERF.B — the active row is now derived from
-    // `loadedSceneStore.snapshot?.id` rather than local state. Seed
-    // the store with a snapshot whose id matches the "Glassier" row's
-    // resolved scene (`demo-kaleido`) and assert aria-current lands on
-    // that row.
-    const targetIdx = SETLIST_FIXTURE.findIndex((s) => s.name === 'Glassier');
+  it('marks the bundled scene row whose id matches the loaded snapshot', async () => {
+    const targetIdx = BUNDLED_LIBRARY_CATALOG.findIndex((s) => s.id === 'gm-dyson-prismatic-lotus');
     expect(targetIdx).toBeGreaterThanOrEqual(0);
-    const resolved = resolveSetlistRowToSceneId(SETLIST_FIXTURE[targetIdx]!);
-    expect(resolved).toBe('demo-kaleido');
+    const targetCard = BUNDLED_LIBRARY_CATALOG[targetIdx]!;
     loadedSceneStore.snapshot = {
-      id: 'demo-kaleido',
-      path: '/fake/Resources/scenes/library/demo-kaleido.chroma',
-      name: 'Demo Kaleido',
-      credit: '',
-      description: '',
+      id: targetCard.id,
+      path: `/fake/Resources/scenes/library/${targetCard.id}.chroma`,
+      name: targetCard.title,
+      credit: targetCard.credit,
+      description: targetCard.description,
       controls: [],
       schema_version: 1,
     };
     const { container } = render(Perform);
     const rows = container.querySelectorAll('.scene-row');
-    expect(rows.length).toBe(SETLIST_FIXTURE.length);
+    expect(rows.length).toBe(BUNDLED_LIBRARY_CATALOG.length);
     const activeRow = rows[targetIdx];
     expect(activeRow).toBeDefined();
     expect(activeRow).toHaveAttribute('aria-current', 'true');
@@ -413,25 +408,32 @@ describe('Perform view', () => {
     expect(otherRow?.querySelector('.scene-row__pulse')).toBeNull();
   });
 
-  it('clicking a resolvable setlist row dispatches load_scene with the bundled card path', async () => {
-    // Wave 2.4 Lane PERF.B acceptance — the right-column scene list
-    // now loads scenes via `load_scene`. The handler fetches the
-    // bundled card list, finds the card whose id matches the row's
-    // resolved scene id, and dispatches `load_scene { path }` through
-    // `loadedSceneStore.load()`.
+  it('hydrates from fetchBundledSceneCards and clicking a scene row dispatches load_scene with its bundled path', async () => {
     const KALEIDO_PATH = '/fake/Resources/scenes/library/demo-kaleido.chroma';
+    const ORRERY_PATH = '/fake/Resources/scenes/library/gm-kerr-hologram-orrery.chroma';
     invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
       if (cmd === 'list_bundled_scene_packages') {
         return [
           {
+            id: 'gm-kerr-hologram-orrery',
+            title: 'Kerr Holographic Orrery',
+            credit: 'Chromaticity',
+            description: '',
+            tags: ['3d'],
+            categories: ['BUILT-IN'],
+            path: ORRERY_PATH,
+            format_tag: 'native-chroma-v1',
+            source: 'Bundled',
+          },
+          {
             id: 'demo-kaleido',
             title: 'Demo Kaleido',
-            credit: '',
+            credit: 'Chromaticity',
             description: '',
-            tags: [],
-            categories: [],
+            tags: ['kaleido'],
+            categories: ['BUILT-IN'],
             path: KALEIDO_PATH,
-            format_tag: 'Native',
+            format_tag: 'native-chroma-v1',
             source: 'Bundled',
           },
         ];
@@ -451,61 +453,34 @@ describe('Perform view', () => {
       return null;
     });
 
-    const { container } = render(Perform);
+    const { container, getByLabelText } = render(Perform);
     await flushMicrotasks();
-    invokeMock.mockClear();
-    // Re-arm the implementation (mockClear preserves the impl).
+    await flushMicrotasks();
+
+    const panel = getByLabelText('Scenes');
+    expect(within(panel).getByText('2 scenes')).toBeInTheDocument();
     const rows = container.querySelectorAll('.scene-row');
-    const glassierIdx = SETLIST_FIXTURE.findIndex((s) => s.name === 'Glassier');
-    expect(glassierIdx).toBeGreaterThanOrEqual(0);
-    const target = rows[glassierIdx] as HTMLButtonElement | undefined;
+    expect(rows.length).toBe(2);
+
+    invokeMock.mockClear();
+    const target = rows[1] as HTMLButtonElement | undefined;
     expect(target).toBeDefined();
     if (!target) return;
     await fireEvent.click(target);
-    // The click resolves through a multi-await chain
-    // (`fetchBundledSceneCards` dynamic-import + invoke + array
-    // search; `loadedSceneStore.load` dynamic-import + invoke). Drain
-    // microtasks twice to settle both legs.
     await flushMicrotasks();
     await flushMicrotasks();
-    expect(invokeMock).toHaveBeenCalledWith('list_bundled_scene_packages');
     expect(invokeMock).toHaveBeenCalledWith('load_scene', { path: KALEIDO_PATH });
   });
 
-  it('maps every resolvable setlist row to a bundled scene resource', () => {
+  it('every scene in BUNDLED_LIBRARY_CATALOG maps to a real shipped .chroma scene package', () => {
     const bundledIds = bundledSceneResourceIds();
-    const resolvedIds = new Set(
-      SETLIST_FIXTURE.map((scene) => resolveSetlistRowToSceneId(scene)).filter(
-        (id): id is string => id !== null,
-      ),
-    );
-    expect(resolvedIds.size).toBeGreaterThan(0);
-    expect(resolveSetlistRowToSceneId({ name: 'Sun_Set', kind: 'rings' })).toBe('welcome');
-    for (const id of resolvedIds) {
-      expect(bundledIds).toContain(id);
+    expect(BUNDLED_LIBRARY_CATALOG.length).toBeGreaterThan(0);
+    for (const card of BUNDLED_LIBRARY_CATALOG) {
+      const onDisk = existsSync(
+        join(process.cwd(), 'resources/scenes/library', `${card.id}.chroma`),
+      );
+      expect(onDisk || bundledIds.has(card.id)).toBe(true);
     }
-  });
-
-  it('omits the click handler for setlist rows with no corpus match', async () => {
-    // Rows whose title does not resolve to a bundled `.chroma`
-    // package (e.g. "Quicksand"/dunes — no dunes scene in the
-    // Wave 1d-β corpus) stay display-only: clicking dispatches no
-    // IPC. This guards against the resolver returning a stale id
-    // after a corpus shrink.
-    const { container } = render(Perform);
-    await flushMicrotasks();
-    invokeMock.mockClear();
-    const rows = container.querySelectorAll('.scene-row');
-    const quicksandIdx = SETLIST_FIXTURE.findIndex((s) => s.name === 'Quicksand');
-    expect(quicksandIdx).toBeGreaterThanOrEqual(0);
-    expect(resolveSetlistRowToSceneId(SETLIST_FIXTURE[quicksandIdx]!)).toBeNull();
-    const target = rows[quicksandIdx] as HTMLButtonElement | undefined;
-    expect(target).toBeDefined();
-    if (!target) return;
-    await fireEvent.click(target);
-    await flushMicrotasks();
-    expect(invokeMock).not.toHaveBeenCalledWith('load_scene', expect.anything());
-    expect(invokeMock).not.toHaveBeenCalledWith('list_bundled_scene_packages', expect.anything());
   });
 
   it('rail-mode buttons toggle aria-pressed (scenes / presets / edit / add)', async () => {
@@ -828,7 +803,7 @@ describe('Perform view', () => {
   it('renders the cue position caption bound to the playlist store', () => {
     const { getByLabelText } = render(Perform);
     const cue = getByLabelText('Playlist cue position');
-    expect(cue.textContent).toContain(`Cue 4 of ${SETLIST_FIXTURE.length}`);
+    expect(cue.textContent).toContain(`Cue 1 of ${BUNDLED_LIBRARY_CATALOG.length}`);
   });
 
   it('renders the Factory Preset pill strip and applies presets to active scene controls in 1 click', async () => {

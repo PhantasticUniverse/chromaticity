@@ -342,6 +342,87 @@ describe('playlistStore', () => {
     expect(snapshot?.['quantizeToBeat']).toBe(true);
     expect(snapshot?.['loop']).toBe(false);
   });
+
+  it('createPlaylist() creates unique persisted playlists and survives reload', async () => {
+    const { PLAYLIST_LIST_STORAGE_KEY, playlistStore } = await import('./playlist.svelte');
+    playlistStore.reset();
+
+    const firstId = playlistStore.createPlaylist('Late Night Club');
+    const secondId = playlistStore.createPlaylist('Late Night Club');
+
+    expect(firstId).toBe('late-night-club');
+    expect(secondId).toBe('late-night-club-2');
+    expect(
+      playlistStore.playlists.some((p) => p.id === firstId && p.name === 'Late Night Club'),
+    ).toBe(true);
+    expect(playlistStore.cuesFor(firstId)).toEqual([]);
+    expect(localStorage.getItem(PLAYLIST_LIST_STORAGE_KEY)).toContain('Late Night Club');
+
+    // Re-importing the module loads the persisted playlists from localStorage.
+    vi.resetModules();
+    const reloaded = await import('./playlist.svelte');
+    expect(reloaded.playlistStore.playlists.some((p) => p.id === firstId)).toBe(true);
+    expect(reloaded.playlistStore.playlists.some((p) => p.id === secondId)).toBe(true);
+    reloaded.playlistStore.reset();
+  });
+
+  it('addCue() appends real scene cues with clean 1-based indexing and persists', async () => {
+    const { PLAYLIST_CUES_STORAGE_KEY, playlistStore } = await import('./playlist.svelte');
+    playlistStore.reset();
+
+    const id = playlistStore.createPlaylist('Club Set');
+    playlistStore.addCue(id, 'Kerr Holographic Orrery');
+    playlistStore.addCue(id, 'Dyson Prismatic Lotus');
+
+    const cues = playlistStore.cuesFor(id);
+    expect(cues.length).toBe(2);
+    expect(cues[0]?.index).toBe(1);
+    expect(cues[0]?.scene).toBe('Kerr Holographic Orrery');
+    expect(cues[1]?.index).toBe(2);
+    expect(cues[1]?.scene).toBe('Dyson Prismatic Lotus');
+    expect(localStorage.getItem(PLAYLIST_CUES_STORAGE_KEY)).toContain('Dyson Prismatic Lotus');
+    playlistStore.reset();
+  });
+
+  it('moveCue() reorders cues up/down, re-indexes cleanly, preserves schedule state, and persists', async () => {
+    vi.useFakeTimers();
+    const { PLAYLIST_CUES_STORAGE_KEY, playlistStore } = await import('./playlist.svelte');
+    playlistStore.reset();
+
+    const id = playlistStore.createPlaylist('Order Test');
+    playlistStore.addCue(id, 'Kerr Holographic Orrery');
+    playlistStore.addCue(id, 'Dyson Prismatic Lotus');
+    playlistStore.addCue(id, 'Cyber Torus Knot');
+
+    // Start playback on cue 2 so schedule enters explicit `cue_timer` state.
+    playlistStore.play({ playlistId: id, cueIndex: 2, autoAdvance: true });
+    expect(playlistStore.schedule.kind).toBe('cue_timer');
+    expect(playlistStore.activeCueIndex).toBe(2);
+
+    // Move cue 2 up -> becomes index 1; activeCueIndex follows it; schedule preserved.
+    playlistStore.moveCue(id, 2, 'up');
+    expect(playlistStore.cuesFor(id).map((c) => [c.index, c.scene])).toEqual([
+      [1, 'Dyson Prismatic Lotus'],
+      [2, 'Kerr Holographic Orrery'],
+      [3, 'Cyber Torus Knot'],
+    ]);
+    expect(playlistStore.activeCueIndex).toBe(1);
+    expect(playlistStore.schedule.kind).toBe('cue_timer');
+
+    // Boundary no-op: moving index 1 up does nothing.
+    playlistStore.moveCue(id, 1, 'up');
+    expect(playlistStore.cuesFor(id)[0]?.scene).toBe('Dyson Prismatic Lotus');
+
+    // Move cue 2 down -> swaps with cue 3 and persists.
+    playlistStore.moveCue(id, 2, 'down');
+    expect(playlistStore.cuesFor(id).map((c) => [c.index, c.scene])).toEqual([
+      [1, 'Dyson Prismatic Lotus'],
+      [2, 'Cyber Torus Knot'],
+      [3, 'Kerr Holographic Orrery'],
+    ]);
+    expect(localStorage.getItem(PLAYLIST_CUES_STORAGE_KEY)).toContain('Cyber Torus Knot');
+    playlistStore.reset();
+  });
 });
 
 describe('computeBeatQuantizeWaitMs', () => {

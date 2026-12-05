@@ -42,10 +42,9 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   // edits, mirroring the bundle's uncontrolled-input semantics.
   import { untrack } from 'svelte';
 
+  import { BUNDLED_LIBRARY_CATALOG } from '../data/bundled-library-catalog';
   import { EMPTY_PLAYLIST_CUES } from '../data/empty-states';
   import {
-    PLAYLISTS,
-    SCENE_OPTIONS,
     CONTROL_PRESET_OPTIONS,
     CUE_TRIGGER_OPTIONS,
     type CueFixture,
@@ -54,6 +53,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   } from '../data/playlist-fixtures';
   import EmptyState from '../EmptyState.svelte';
   import Icon from '../Icon.svelte';
+  import { fetchBundledSceneCards } from '../stores/library';
   import { playlistStore } from '../stores/playlist.svelte';
   import { CueTransitionCurve, SceneStill } from '../widgets';
   import type { CueKind } from '../widgets/cue-transition-curve.math';
@@ -79,6 +79,18 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   let cueDraft = $state<CueDraft | null>(null);
   let confirmDelete = $state(false);
 
+  // Inline "+ New" playlist form state.
+  let creatingPlaylist = $state(false);
+  let newPlaylistName = $state('');
+
+  // Inline "+ Add Cue" picker state backed by real bundled `.chroma` scenes.
+  let sceneOptionsReqSeq = 0;
+  let bundledSceneTitles = $state<readonly string[]>(
+    BUNDLED_LIBRARY_CATALOG.map((card) => card.title),
+  );
+  let addingCue = $state(false);
+  let newCueScene = $state<string>(BUNDLED_LIBRARY_CATALOG[0]?.title ?? 'Kerr Holographic Orrery');
+
   const TRANSITION_TABS: ReadonlyArray<{ id: CueTransitionKind; label: string }> = [
     { id: 'cut', label: 'Cut' },
     { id: 'fade', label: 'Fade' },
@@ -86,6 +98,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     { id: 'beat-snap', label: 'Beat' },
   ];
 
+  const allPlaylists = $derived(playlistStore.playlists);
   const currentCues = $derived<readonly CueFixture[]>(playlistStore.cuesFor(selectedPlaylistId));
 
   const selectedCue = $derived<CueFixture | undefined>(
@@ -93,10 +106,32 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   );
 
   const activePlaylistName = $derived<string>(
-    PLAYLISTS.find((p) => p.id === selectedPlaylistId)?.name ?? '',
+    allPlaylists.find((p) => p.id === selectedPlaylistId)?.name ?? '',
   );
 
   const isPlaying = $derived<boolean>(playlistStore.playback === 'playing');
+
+  // Hydrate real bundled `.chroma` scene titles from Tauri IPC with monotonic
+  // sequence guard; outside Tauri, keep the immediate `BUNDLED_LIBRARY_CATALOG` fallback.
+  $effect(() => {
+    const reqSeq = ++sceneOptionsReqSeq;
+    void fetchBundledSceneCards()
+      .then((cards) => {
+        if (reqSeq !== sceneOptionsReqSeq) return;
+        if (Array.isArray(cards) && cards.length > 0) {
+          const titles = cards.map((card) => card.title);
+          untrack(() => {
+            bundledSceneTitles = titles;
+            if (!titles.includes(newCueScene) && titles[0]) {
+              newCueScene = titles[0];
+            }
+          });
+        }
+      })
+      .catch(() => {
+        // Outside Tauri: retain BUNDLED_LIBRARY_CATALOG fallback.
+      });
+  });
 
   // W35: keep `cueDraft` synced to the current selection. The effect reads
   // `selectedCue` (and therefore re-runs when its identity changes) and
@@ -140,11 +175,53 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 
   function selectPlaylist(id: string): void {
     selectedPlaylistId = id;
+    addingCue = false;
     const nextCues = playlistStore.cuesFor(id);
     if (id === 'festival-set-dusk' && nextCues.some((c) => c.index === 3)) {
       selectedCueIndex = 3;
     } else if (nextCues[0]) {
       selectedCueIndex = nextCues[0].index;
+    } else {
+      selectedCueIndex = -1;
+    }
+  }
+
+  function submitNewPlaylist(): void {
+    const createdId = playlistStore.createPlaylist(newPlaylistName);
+    newPlaylistName = '';
+    creatingPlaylist = false;
+    selectPlaylist(createdId);
+  }
+
+  function openAddCue(): void {
+    if (!bundledSceneTitles.includes(newCueScene) && bundledSceneTitles[0]) {
+      newCueScene = bundledSceneTitles[0];
+    }
+    addingCue = true;
+  }
+
+  function submitAddCue(): void {
+    playlistStore.addCue(selectedPlaylistId, newCueScene);
+    const updated = playlistStore.cuesFor(selectedPlaylistId);
+    const added = updated[updated.length - 1];
+    if (added) {
+      selectedCueIndex = added.index;
+    }
+    addingCue = false;
+  }
+
+  function moveCueRow(index: number, direction: 'up' | 'down'): void {
+    const pos = currentCues.findIndex((c) => c.index === index);
+    if (pos < 0) return;
+    const targetPos = direction === 'up' ? pos - 1 : pos + 1;
+    if (targetPos < 0 || targetPos >= currentCues.length) return;
+    const neighborIndex = currentCues[targetPos]?.index;
+
+    playlistStore.moveCue(selectedPlaylistId, index, direction);
+    if (selectedCueIndex === index) {
+      selectedCueIndex = targetPos + 1;
+    } else if (neighborIndex !== undefined && selectedCueIndex === neighborIndex) {
+      selectedCueIndex = pos + 1;
     }
   }
 
@@ -208,11 +285,55 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 <section class="playlist-view">
   <aside class="playlist-view__sidebar" aria-label="Playlists">
     <header class="playlist-view__sidebar-header">
-      <h2>playlists</h2>
-      <span class="playlist-view__sidebar-count">{PLAYLISTS.length}</span>
+      <div class="playlist-view__sidebar-title">
+        <h2>playlists</h2>
+        <span class="playlist-view__sidebar-count">{allPlaylists.length}</span>
+      </div>
+      <button
+        type="button"
+        class="playlist-view__new-btn"
+        aria-expanded={creatingPlaylist}
+        onclick={() => {
+          creatingPlaylist = !creatingPlaylist;
+          newPlaylistName = '';
+        }}
+      >
+        + New
+      </button>
     </header>
+    {#if creatingPlaylist}
+      <form
+        class="playlist-view__inline-form"
+        aria-label="Create playlist"
+        onsubmit={(e) => {
+          e.preventDefault();
+          submitNewPlaylist();
+        }}
+      >
+        <input
+          type="text"
+          class="playlist-view__field-input"
+          aria-label="New playlist name"
+          placeholder="Playlist name"
+          bind:value={newPlaylistName}
+        />
+        <div class="playlist-view__inline-actions">
+          <button type="submit" class="playlist-view__transport-btn active">Create</button>
+          <button
+            type="button"
+            class="playlist-view__transport-btn"
+            onclick={() => {
+              creatingPlaylist = false;
+              newPlaylistName = '';
+            }}
+          >
+            Cancel
+          </button>
+        </div>
+      </form>
+    {/if}
     <ul class="playlist-view__list">
-      {#each PLAYLISTS as playlist (playlist.id)}
+      {#each allPlaylists as playlist (playlist.id)}
         <li>
           <button
             type="button"
@@ -238,6 +359,20 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         <button
           type="button"
           class="playlist-view__transport-btn"
+          aria-expanded={addingCue}
+          onclick={() => {
+            if (addingCue) {
+              addingCue = false;
+            } else {
+              openAddCue();
+            }
+          }}
+        >
+          + Add Cue
+        </button>
+        <button
+          type="button"
+          class="playlist-view__transport-btn"
           class:active={isPlaying}
           aria-pressed={isPlaying}
           onclick={togglePlayback}
@@ -259,10 +394,41 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       </div>
     </header>
 
+    {#if addingCue}
+      <form
+        class="playlist-view__add-cue-bar"
+        aria-label="Add cue to playlist"
+        onsubmit={(e) => {
+          e.preventDefault();
+          submitAddCue();
+        }}
+      >
+        <select
+          class="playlist-view__field-select"
+          aria-label="Add cue scene"
+          bind:value={newCueScene}
+        >
+          {#each bundledSceneTitles as sceneTitle (sceneTitle)}
+            <option value={sceneTitle}>{sceneTitle}</option>
+          {/each}
+        </select>
+        <button type="submit" class="playlist-view__transport-btn active">Add</button>
+        <button
+          type="button"
+          class="playlist-view__transport-btn"
+          onclick={() => (addingCue = false)}
+        >
+          Cancel
+        </button>
+      </form>
+    {/if}
+
     {#if currentCues.length === 0}
       <EmptyState title={EMPTY_PLAYLIST_CUES.title} body={EMPTY_PLAYLIST_CUES.body}>
         {#snippet actions()}
-          <button type="button" disabled>{EMPTY_PLAYLIST_CUES.primaryAction?.label ?? ''}</button>
+          <button type="button" onclick={openAddCue}>
+            {EMPTY_PLAYLIST_CUES.primaryAction?.label ?? '+ Add Cue'}
+          </button>
           {#if EMPTY_PLAYLIST_CUES.secondaryAction}
             <button type="button" disabled>{EMPTY_PLAYLIST_CUES.secondaryAction.label}</button>
           {/if}
@@ -279,10 +445,11 @@ SPDX-FileCopyrightText: 2026 Chromaticity
             <th scope="col">dur</th>
             <th scope="col">crossfade</th>
             <th scope="col">preset</th>
+            <th scope="col" aria-label="reorder"></th>
           </tr>
         </thead>
         <tbody>
-          {#each currentCues as cue (cue.index)}
+          {#each currentCues as cue, rowIdx (cue.index)}
             <tr
               class:active={cue.index === selectedCueIndex}
               data-playing={isPlaying &&
@@ -312,6 +479,34 @@ SPDX-FileCopyrightText: 2026 Chromaticity
               <td class="playlist-view__cue-mono">{cue.duration}</td>
               <td class="playlist-view__cue-mono">{cue.crossfade}</td>
               <td class="playlist-view__cue-preset">{cue.controlPreset}</td>
+              <td class="playlist-view__cue-reorder">
+                <button
+                  type="button"
+                  class="playlist-view__reorder-btn"
+                  aria-label={`Move ${cue.name} up`}
+                  title="Move cue up"
+                  disabled={rowIdx === 0}
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    moveCueRow(cue.index, 'up');
+                  }}
+                >
+                  ↑
+                </button>
+                <button
+                  type="button"
+                  class="playlist-view__reorder-btn"
+                  aria-label={`Move ${cue.name} down`}
+                  title="Move cue down"
+                  disabled={rowIdx === currentCues.length - 1}
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    moveCueRow(cue.index, 'down');
+                  }}
+                >
+                  ↓
+                </button>
+              </td>
             </tr>
           {/each}
         </tbody>
@@ -351,7 +546,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
             bind:value={cueDraft.scene}
             aria-label="Cue scene"
           >
-            {#each SCENE_OPTIONS as scene (scene)}
+            {#each bundledSceneTitles as scene (scene)}
               <option value={scene}>{scene}</option>
             {/each}
           </select>
@@ -510,10 +705,57 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }
   .playlist-view__sidebar-header {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     justify-content: space-between;
-    gap: var(--space-sm);
+    gap: var(--space-xs);
     padding: 0 var(--space-xs);
+  }
+  .playlist-view__sidebar-title {
+    display: inline-flex;
+    align-items: baseline;
+    gap: var(--space-xs);
+  }
+  .playlist-view__new-btn {
+    background: var(--color-bg-3);
+    color: var(--color-text-1);
+    border: 1px solid var(--color-line-2);
+    border-radius: var(--radius-xs);
+    padding: 2px var(--space-xs);
+    font-family: var(--font-family-mono);
+    font-size: var(--font-size-caps-sm);
+    text-transform: uppercase;
+    letter-spacing: var(--letter-spacing-caps-sm);
+    cursor: pointer;
+  }
+  .playlist-view__new-btn:hover {
+    background: var(--color-bg-4);
+    color: var(--color-text-0);
+  }
+  .playlist-view__inline-form {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-xs);
+    padding: var(--space-xs);
+    background: var(--color-bg-1);
+    border: 1px solid var(--color-line-2);
+    border-radius: var(--radius-xs);
+  }
+  .playlist-view__inline-actions {
+    display: flex;
+    gap: var(--space-xs);
+  }
+  .playlist-view__add-cue-bar {
+    display: flex;
+    align-items: center;
+    gap: var(--space-xs);
+    padding: var(--space-xs) var(--space-sm);
+    background: var(--color-bg-1);
+    border: 1px solid var(--color-line-2);
+    border-radius: var(--radius-xs);
+  }
+  .playlist-view__add-cue-bar .playlist-view__field-select {
+    flex: 1;
+    min-width: 0;
   }
   .playlist-view__sidebar-header h2 {
     margin: 0;
@@ -724,6 +966,32 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   .playlist-view__cue-preset {
     font-family: var(--font-family-mono);
     color: var(--color-text-2);
+  }
+  .playlist-view__cue-reorder {
+    white-space: nowrap;
+    text-align: right;
+  }
+  .playlist-view__reorder-btn {
+    background: var(--color-bg-3);
+    color: var(--color-text-1);
+    border: 1px solid var(--color-line-2);
+    border-radius: var(--radius-xs);
+    padding: 1px 6px;
+    font-family: var(--font-family-mono);
+    font-size: var(--font-size-mono-sm);
+    line-height: 1.3;
+    cursor: pointer;
+  }
+  .playlist-view__reorder-btn + .playlist-view__reorder-btn {
+    margin-left: 2px;
+  }
+  .playlist-view__reorder-btn:hover:not(:disabled) {
+    background: var(--color-bg-4);
+    color: var(--color-text-0);
+  }
+  .playlist-view__reorder-btn:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
   }
 
   /* --- Right: cue inspector --------------------------------------------- */
