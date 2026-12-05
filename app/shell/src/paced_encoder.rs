@@ -76,6 +76,7 @@ type FrameSlot = Arc<Mutex<Arc<Vec<u8>>>>;
 pub struct PacedEncoder {
     latest: FrameSlot,
     stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     frames: Arc<AtomicU64>,
     feeder_error: Arc<Mutex<Option<String>>>,
     counters: Arc<FeedCounters>,
@@ -190,6 +191,7 @@ impl PacedEncoder {
         let (sink_id, sink) = audio.add_sink();
         let latest: FrameSlot = Arc::new(Mutex::new(Arc::new(first_frame)));
         let stop = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
         let frames = Arc::new(AtomicU64::new(0));
         let feeder_error = Arc::new(Mutex::new(None));
         let counters = Arc::new(FeedCounters::default());
@@ -221,6 +223,7 @@ impl PacedEncoder {
             fps,
             latest: Arc::clone(&latest),
             stop: Arc::clone(&stop),
+            paused: Arc::clone(&paused),
             frames: Arc::clone(&frames),
             error: Arc::clone(&feeder_error),
             sink: sink.clone(),
@@ -242,6 +245,7 @@ impl PacedEncoder {
         Ok(Self {
             latest,
             stop,
+            paused,
             frames,
             feeder_error,
             counters,
@@ -273,6 +277,20 @@ impl PacedEncoder {
     /// Replace the picture written from the next tick on.
     pub fn push_frame(&self, jpeg: Vec<u8>) {
         *lock(&self.latest) = Arc::new(jpeg);
+    }
+
+    /// Pause or resume video/audio advancement in the feeder thread without
+    /// closing the ffmpeg pipes. While paused, no duplicate frames or dead
+    /// silence blocks are written to ffmpeg, and the pacing clock shifts
+    /// forward on resume so there is no catch-up burst.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+    }
+
+    /// Returns `true` iff the feeder thread is currently paused.
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
     }
 
     /// Counters of this encoder's program-audio sink (underruns are ticks
@@ -568,6 +586,7 @@ struct Feeder {
     fps: u32,
     latest: FrameSlot,
     stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     frames: Arc<AtomicU64>,
     error: Arc<Mutex<Option<String>>>,
     counters: Arc<FeedCounters>,
@@ -627,7 +646,7 @@ impl Feeder {
     fn run(self, mut stdin: std::process::ChildStdin) {
         let video_period = Duration::from_secs_f64(1.0 / f64::from(self.fps));
         let audio_period = Duration::from_millis(10);
-        let start = Instant::now();
+        let mut start = Instant::now();
         let mut audio = vec![0.0_f32; BLOCK_FRAMES * 2];
 
         // The sink fills in the mixer's 10 ms blocks; the feeder drains it
@@ -639,6 +658,15 @@ impl Feeder {
         let mut audio_block: u32 = 0;
         let mut primed = false;
         while !self.stop.load(Ordering::Acquire) {
+            if self.paused.load(Ordering::Acquire) {
+                let pause_started = Instant::now();
+                while self.paused.load(Ordering::Acquire) && !self.stop.load(Ordering::Acquire) {
+                    let _ = self.sink.trim(trim_keep, trim_keep);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                start += pause_started.elapsed();
+                continue;
+            }
             let video_due = start + video_period * video_tick;
             let audio_due = start + audio_period * audio_block;
             let due = video_due.min(audio_due);

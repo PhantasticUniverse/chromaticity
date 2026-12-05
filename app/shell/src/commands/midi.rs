@@ -41,7 +41,9 @@
 //! closure section of `docs/EV-GATE-MODEL-AUDIT-checklist.md`.
 
 use crate::state::AppState;
-use chromaticity_midi_adapter::{MidiMessage, list_devices, start_input_listen};
+use chromaticity_midi_adapter::{
+    MidiMessage, list_devices, list_output_devices, send_output_message, start_input_listen,
+};
 use chromaticity_ui_bridge::{MidiDevicePayload, MidiLearnEventPayload};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -253,6 +255,32 @@ pub fn stop_midi_performance_listener(state: State<'_, AppState>) -> Result<(), 
     Ok(())
 }
 
+/// Enumerate the MIDI output port names currently visible to the host for
+/// controller LED feedback. Gracefully returns an empty vec if no MIDI
+/// outputs are connected or the host is headless.
+#[tauri::command]
+pub fn list_midi_output_devices() -> Result<Vec<String>, String> {
+    Ok(list_output_devices())
+}
+
+/// Send a 3-byte MIDI Out LED feedback message (`[status, data1, data2]`) to
+/// the matching `midir::MidiOutput` port (or the first available output port
+/// when `port_name` is `None`).
+///
+/// Validates MIDI byte ranges (`status >= 0x80`, `data1 <= 0x7F`,
+/// `data2 <= 0x7F`) before touching hardware. Returns `Ok(true)` if sent or
+/// `Ok(false)` if no matching output port exists (never panics or errors on
+/// missing hardware).
+#[tauri::command]
+pub fn send_midi_feedback(
+    port_name: Option<String>,
+    status: u8,
+    data1: u8,
+    data2: u8,
+) -> Result<bool, String> {
+    send_output_message(port_name.as_deref(), status, data1, data2)
+}
+
 /// Parse the `"input-<n>"` form [`MidiDevicePayload::id`] uses back
 /// into the midir port-index space.
 ///
@@ -377,5 +405,35 @@ mod tests {
             "expected ~120 BPM from 24 PPQN clock, got {}",
             resolved.bpm
         );
+    }
+
+    #[test]
+    fn list_midi_output_devices_does_not_error_on_any_host() {
+        let outputs = list_midi_output_devices().expect("list_midi_output_devices must not error");
+        for name in &outputs {
+            assert!(!name.is_empty(), "midir output port name must not be empty");
+        }
+    }
+
+    #[test]
+    fn send_midi_feedback_validates_bytes_and_handles_missing_port_gracefully() {
+        // Invalid status byte (< 0x80) must error.
+        assert!(send_midi_feedback(None, 0x7F, 0x3C, 0x7F).is_err());
+        assert!(send_midi_feedback(None, 0x00, 0x00, 0x00).is_err());
+        // Invalid data1 (> 0x7F) must error.
+        assert!(send_midi_feedback(None, 0x90, 0x80, 0x7F).is_err());
+        // Invalid data2 (> 0x7F) must error.
+        assert!(send_midi_feedback(None, 0xB0, 0x01, 0xFF).is_err());
+
+        // Valid MIDI bytes targeting a non-existent output port must return Ok(false)
+        // without panicking or erroring.
+        let sent = send_midi_feedback(
+            Some("__chromaticity_nonexistent_midi_out_port__".to_owned()),
+            0x90,
+            0x3C,
+            0x7F,
+        )
+        .expect("missing MIDI output port must return Ok(false), not Err");
+        assert!(!sent);
     }
 }

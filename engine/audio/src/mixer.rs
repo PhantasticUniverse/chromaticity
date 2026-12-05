@@ -31,6 +31,15 @@ pub const MAX_BUS_GAIN_DB: f32 = 24.0;
 /// Maximum allowed per-bus A/V sync offset in milliseconds.
 pub const MAX_SYNC_OFFSET_MS: u32 = 500;
 
+/// Default DJ talk-over music attenuation in dB (`-12.0 dB` ≈ `0.2512x`).
+pub const DEFAULT_TALKOVER_DUCK_DB: f32 = -12.0;
+
+/// Minimum allowed DJ talk-over attenuation in dB (`-30.0 dB`).
+pub const MIN_TALKOVER_DUCK_DB: f32 = -30.0;
+
+/// Maximum allowed DJ talk-over attenuation in dB (`-3.0 dB`).
+pub const MAX_TALKOVER_DUCK_DB: f32 = -3.0;
+
 /// Master brickwall limiter ceiling in dBFS (`-0.1 dBFS`).
 pub const BRICKWALL_CEILING_DB: f32 = -0.1;
 
@@ -431,6 +440,8 @@ pub struct BroadcastMixer {
     sample_rate_hz: u32,
     max_delay_frames: usize,
     buses: Vec<BusSlot>,
+    talkover_active: bool,
+    talkover_duck_db: f32,
     master_limiter_gain: f32,
     master_meter: BusMeter,
 }
@@ -463,6 +474,8 @@ impl BroadcastMixer {
             sample_rate_hz: sr,
             max_delay_frames,
             buses,
+            talkover_active: false,
+            talkover_duck_db: DEFAULT_TALKOVER_DUCK_DB,
             master_limiter_gain: 1.0,
             master_meter: BusMeter::default(),
         }
@@ -472,6 +485,36 @@ impl BroadcastMixer {
     #[must_use]
     pub fn sample_rate_hz(&self) -> u32 {
         self.sample_rate_hz
+    }
+
+    /// Enable or disable one-click DJ talk-over ducking on [`BusId::MasterAudio`]
+    /// without mutating the operator's stored `MasterAudio` fader gain.
+    ///
+    /// When `duck_db` is `Some`, it is sanitized and clamped to
+    /// [`MIN_TALKOVER_DUCK_DB`]..=[`MAX_TALKOVER_DUCK_DB`] (`-30.0..=-3.0` dB).
+    pub fn set_talkover(&mut self, active: bool, duck_db: Option<f32>) {
+        self.talkover_active = active;
+        if let Some(db) = duck_db {
+            self.talkover_duck_db = sanitize_clamped(
+                db,
+                MIN_TALKOVER_DUCK_DB,
+                MAX_TALKOVER_DUCK_DB,
+                DEFAULT_TALKOVER_DUCK_DB,
+            );
+        }
+    }
+
+    /// Return whether DJ talk-over music ducking is currently active.
+    #[must_use]
+    pub fn talkover_active(&self) -> bool {
+        self.talkover_active
+    }
+
+    /// Return the configured DJ talk-over ducking attenuation in dB
+    /// (`-30.0..=-3.0`, default `-12.0`).
+    #[must_use]
+    pub fn talkover_duck_db(&self) -> f32 {
+        self.talkover_duck_db
     }
 
     /// Configure an existing bus or register and pre-allocate a new
@@ -541,6 +584,11 @@ impl BroadcastMixer {
         }
 
         let any_solo = self.buses.iter().any(|slot| slot.config.solo);
+        let talkover_master_gain = if self.talkover_active {
+            db_to_linear(self.talkover_duck_db)
+        } else {
+            1.0
+        };
         let sr = self.sample_rate_hz;
         let sr_f = sr as f32;
 
@@ -559,11 +607,14 @@ impl BroadcastMixer {
             };
 
             let delay_frames = ms_to_samples(slot.config.sync_offset_ms, sr);
-            let fader_gain = if slot.config.gain_db <= MIN_BUS_GAIN_DB {
+            let mut fader_gain = if slot.config.gain_db <= MIN_BUS_GAIN_DB {
                 0.0
             } else {
                 db_to_linear(slot.config.gain_db)
             };
+            if slot.id == BusId::MasterAudio {
+                fader_gain *= talkover_master_gain;
+            }
 
             let is_mono = matches!(input_slice, Some(data) if data.len() == frames);
             let (pan_l, pan_r) = if is_mono {
@@ -1054,5 +1105,99 @@ mod tests {
         }
         assert!((out[6] - 0.5).abs() < 1e-6);
         assert!(out[7].abs() < 1e-6);
+    }
+
+    #[test]
+    fn dj_talkover_ducks_master_without_mutating_fader_or_mic() {
+        let mut mixer = BroadcastMixer::new(48_000);
+        assert!(!mixer.talkover_active());
+        assert!((mixer.talkover_duck_db() - (-12.0)).abs() < 1e-6);
+
+        // Set a non-default operator fader on MasterAudio (-3 dB) to verify
+        // talk-over preserves and restores the exact stored gain.
+        let master_fader_db = -3.0_f32;
+        mixer.configure_bus(
+            BusId::MasterAudio,
+            BusConfig {
+                gain_db: master_fader_db,
+                ..BusConfig::default()
+            },
+        );
+
+        let frames = 32;
+        let master_in = vec![0.40_f32; frames * 2];
+        let mic_in = vec![0.20_f32; frames * 2];
+        let mut baseline_out = vec![0.0_f32; frames * 2];
+        let mut ducked_out = vec![0.0_f32; frames * 2];
+        let mut restored_out = vec![0.0_f32; frames * 2];
+
+        mixer.mix_stereo_block(
+            &[
+                (BusId::MasterAudio, &master_in),
+                (BusId::Microphone, &mic_in),
+            ],
+            &mut baseline_out,
+        );
+        let master_pre_gain = 0.40 * db_to_linear(master_fader_db);
+        let expected_baseline = master_pre_gain + 0.20;
+        assert!((baseline_out[0] - expected_baseline).abs() < 1e-5);
+
+        // Enable default -12 dB talk-over.
+        mixer.set_talkover(true, None);
+        assert!(mixer.talkover_active());
+        assert!((mixer.talkover_duck_db() - (-12.0)).abs() < 1e-6);
+        // Stored operator fader must remain untouched.
+        assert!(
+            (mixer
+                .bus_config(BusId::MasterAudio)
+                .map_or(0.0, |c| c.gain_db)
+                - master_fader_db)
+                .abs()
+                < 1e-6
+        );
+
+        mixer.mix_stereo_block(
+            &[
+                (BusId::MasterAudio, &master_in),
+                (BusId::Microphone, &mic_in),
+            ],
+            &mut ducked_out,
+        );
+        let duck_factor = db_to_linear(-12.0);
+        assert!((duck_factor - 0.251_188_64).abs() < 1e-4);
+        let expected_ducked = master_pre_gain * duck_factor + 0.20;
+        assert!(
+            (ducked_out[0] - expected_ducked).abs() < 1e-5,
+            "expected ducked sample {expected_ducked}, got {}",
+            ducked_out[0]
+        );
+        // Microphone bus meter must be completely unaffected by talk-over.
+        let mic_meter = mixer.bus_meter(BusId::Microphone).unwrap_or_default();
+        assert!((mic_meter.left_peak - 0.20).abs() < 1e-5);
+
+        // Toggle off -> exact pre-duck level immediately restored.
+        mixer.set_talkover(false, None);
+        assert!(!mixer.talkover_active());
+        mixer.mix_stereo_block(
+            &[
+                (BusId::MasterAudio, &master_in),
+                (BusId::Microphone, &mic_in),
+            ],
+            &mut restored_out,
+        );
+        for (a, b) in baseline_out.iter().zip(restored_out.iter()) {
+            assert!(
+                (a - b).abs() < 1e-6,
+                "expected exact restore after talk-over off: {a} vs {b}"
+            );
+        }
+
+        // Duck dB clamping to -30.0..=-3.0 and NaN fallback.
+        mixer.set_talkover(true, Some(-99.0));
+        assert!((mixer.talkover_duck_db() - (-30.0)).abs() < 1e-6);
+        mixer.set_talkover(true, Some(6.0));
+        assert!((mixer.talkover_duck_db() - (-3.0)).abs() < 1e-6);
+        mixer.set_talkover(true, Some(f32::NAN));
+        assert!((mixer.talkover_duck_db() - (-12.0)).abs() < 1e-6);
     }
 }

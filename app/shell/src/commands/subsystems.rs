@@ -41,6 +41,10 @@ pub struct BroadcastMixerStatusDto {
     /// Delay applied to every bus to line program audio up with the
     /// picture in recordings and streams (ms, 0 = none).
     pub audio_delay_ms: u32,
+    /// Whether one-click DJ talk-over ducking is active on `MasterAudio`.
+    pub talkover_active: bool,
+    /// Configured DJ talk-over attenuation in dB (`-30.0..=-3.0`, default `-12.0`).
+    pub talkover_duck_db: f32,
 }
 
 /// Serializable snapshot of [`chromaticity_runtime::clock_sync::ClockSyncCoordinator`].
@@ -125,6 +129,8 @@ fn build_mixer_status(app: &AppState) -> BroadcastMixerStatusDto {
         audio_delay_ms: mixer
             .bus_config(BusId::MasterAudio)
             .map_or(0, |c| c.sync_offset_ms),
+        talkover_active: mixer.talkover_active(),
+        talkover_duck_db: mixer.talkover_duck_db(),
     }
 }
 
@@ -161,6 +167,38 @@ pub fn set_broadcast_audio_delay(
     delay_ms: u32,
 ) -> Result<BroadcastMixerStatusDto, String> {
     Ok(set_broadcast_audio_delay_impl(app_state.inner(), delay_ms))
+}
+
+/// Inner implementation for [`set_broadcast_talkover`]: toggles DJ talk-over
+/// music ducking on `MasterAudio` without mutating its stored fader gain.
+pub fn set_broadcast_talkover_impl(
+    app: &AppState,
+    active: bool,
+    duck_db: Option<f32>,
+) -> BroadcastMixerStatusDto {
+    {
+        let mut mixer = match app.broadcast_mixer.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        mixer.set_talkover(active, duck_db);
+    }
+    build_mixer_status(app)
+}
+
+/// Toggle one-click DJ talk-over ducking on `MasterAudio` (`-12 dB` default,
+/// clamped `-30.0..=-3.0` dB) while keeping the stored master fader intact.
+#[tauri::command]
+pub fn set_broadcast_talkover(
+    app_state: State<'_, AppState>,
+    active: bool,
+    duck_db: Option<f32>,
+) -> Result<BroadcastMixerStatusDto, String> {
+    Ok(set_broadcast_talkover_impl(
+        app_state.inner(),
+        active,
+        duck_db,
+    ))
 }
 
 /// Inner implementation for [`set_broadcast_mic_device`].
@@ -434,5 +472,27 @@ mod tests {
             assert!(!dmx.set_channel(0, 128));
             assert_eq!(dmx.get_channel(1), Some(255));
         }
+    }
+
+    #[test]
+    fn broadcast_talkover_ipc_impl_preserves_master_fader_and_clamps_duck_db() {
+        let app = AppState::new();
+        let initial = build_mixer_status(&app);
+        assert!(!initial.talkover_active);
+        assert!((initial.talkover_duck_db - (-12.0)).abs() < 1e-6);
+
+        let active = set_broadcast_talkover_impl(&app, true, None);
+        assert!(active.talkover_active);
+        assert!((active.talkover_duck_db - (-12.0)).abs() < 1e-6);
+        let master = active.buses.iter().find(|b| b.id == "master").unwrap();
+        assert!((master.gain_db - 0.0).abs() < 1e-6);
+
+        let custom = set_broadcast_talkover_impl(&app, true, Some(-50.0));
+        assert!(custom.talkover_active);
+        assert!((custom.talkover_duck_db - (-30.0)).abs() < 1e-6);
+
+        let off = set_broadcast_talkover_impl(&app, false, Some(-12.0));
+        assert!(!off.talkover_active);
+        assert!((off.talkover_duck_db - (-12.0)).abs() < 1e-6);
     }
 }

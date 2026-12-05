@@ -41,6 +41,7 @@ pub mod defaults;
 pub mod messages;
 
 pub use adapter::{
-    MidiDeviceDescriptor, MidiDeviceKind, MidiListenHandle, list_devices, start_input_listen,
+    MidiDeviceDescriptor, MidiDeviceKind, MidiListenHandle, list_devices, list_output_devices,
+    send_output_message, start_input_listen, validate_midi_feedback_bytes,
 };
 pub use messages::MidiMessage;

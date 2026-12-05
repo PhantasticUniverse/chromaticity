@@ -1,25 +1,28 @@
 // SPDX-License-Identifier: LicenseRef-Chromaticity-Proprietary
 // SPDX-FileCopyrightText: 2026 Chromaticity
 
-//! Live Twitch RTMPS/RTMP broadcast publisher IPC handlers.
+//! Live RTMPS/RTMP/SRT broadcast publisher IPC handlers with optional
+//! single-encode multi-destination simulcast (`-f tee`).
 //!
-//! Exposes [`start_twitch_stream`], [`stop_twitch_stream`], [`get_stream_status`],
-//! and [`push_stream_frame`] backed by [`chromaticity_runtime::broadcast_stream`]
-//! (`StreamProtocol`, `StreamSecretKey`, `StreamEndpointConfig`,
-//! `BroadcastStreamer`, `StreamState`) and an external `ffmpeg` child process
-//! managed on [`AppState`] via [`TwitchStreamProcess`].
+//! Exposes [`start_twitch_stream`], [`start_twitch_stream_detailed`],
+//! [`stop_twitch_stream`], [`get_stream_status`], and [`push_stream_frame`]
+//! backed by [`chromaticity_runtime::broadcast_stream`] (`StreamProtocol`,
+//! `StreamSecretKey`, `StreamEndpointConfig`, `BroadcastStreamer`,
+//! `StreamState`) and an external `ffmpeg` child process managed on
+//! [`AppState`] via [`TwitchStreamProcess`].
 //!
 //! On macOS, hardware-accelerated `h264_videotoolbox` is selected; non-macOS
 //! targets fall back to `libx264`. No GPL libraries are linked into the Rust
-//! binary. Every error message surfaced to callers is scrubbed through
-//! [`StreamSecretKey::redact_in_text`] so the stream key can never leak.
+//! binary. Every error message, log line, and status DTO is scrubbed through
+//! [`StreamSecretKey::redact_in_text`] and [`redact_url_secrets`] so stream
+//! keys, SRT passphrases, and SRT stream IDs can never leak.
 
 #![forbid(unsafe_code)]
 
 use crate::state::AppState;
 use chromaticity_runtime::broadcast_stream::{
-    BroadcastStreamer, MIN_ALLOWED_BITRATE_KBPS, ReconnectWatchdog, StreamEndpointConfig,
-    StreamProtocol, StreamSecretKey,
+    BroadcastStreamer, MIN_ALLOWED_BITRATE_KBPS, REDACTED_SECRET_PLACEHOLDER, ReconnectWatchdog,
+    StreamEndpointConfig, StreamProtocol, StreamSecretKey,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -60,10 +63,435 @@ const MAX_STDERR_CAPTURE_BYTES: usize = 4_096;
 /// Maximum permitted length for an optional `avfoundation` audio device identifier.
 const MAX_AUDIO_DEVICE_LEN: usize = 64;
 
+/// Maximum number of additional simulcast destinations permitted alongside the primary target.
+pub const MAX_SIMULCAST_TARGETS: usize = 3;
+
+/// Supported ingest transport protocols for live streaming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngestProtocol {
+    /// TLS-encrypted RTMP (`rtmps://`, FLV muxer).
+    Rtmps,
+    /// Plain RTMP (`rtmp://`, FLV muxer).
+    Rtmp,
+    /// Secure Reliable Transport (`srt://`, MPEG-TS muxer).
+    Srt,
+}
+
+impl IngestProtocol {
+    /// Stable lowercase protocol label exposed in [`StreamStatusDto::protocol`].
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Rtmps => "rtmps",
+            Self::Rtmp => "rtmp",
+            Self::Srt => "srt",
+        }
+    }
+
+    /// `ffmpeg` output container muxer required for this protocol.
+    #[must_use]
+    pub const fn ffmpeg_muxer(self) -> &'static str {
+        match self {
+            Self::Rtmps | Self::Rtmp => "flv",
+            Self::Srt => "mpegts",
+        }
+    }
+
+    /// Canonical URL scheme prefix for this protocol.
+    #[must_use]
+    pub const fn scheme_prefix(self) -> &'static str {
+        match self {
+            Self::Rtmps => "rtmps://",
+            Self::Rtmp => "rtmp://",
+            Self::Srt => "srt://",
+        }
+    }
+}
+
+/// Validated broadcast destination (primary or simulcast target).
+///
+/// Intentionally omits `Serialize` and redacts credentials in [`core::fmt::Debug`]
+/// so stream keys, SRT passphrases, and SRT stream IDs never leak into logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StreamDestination {
+    /// Validated ingest protocol (`rtmps`, `rtmp`, or `srt`).
+    pub protocol: IngestProtocol,
+    /// Full validated destination URL (including credentials for `ffmpeg`).
+    pub url: String,
+}
+
+impl StreamDestination {
+    /// Returns the `ffmpeg` muxer name (`"flv"` or `"mpegts"`) for this destination.
+    #[must_use]
+    pub const fn ffmpeg_muxer(&self) -> &'static str {
+        self.protocol.ffmpeg_muxer()
+    }
+
+    /// Returns a credential-redacted representation of this destination URL.
+    #[must_use]
+    pub fn redacted_url(&self) -> String {
+        let mut redacted = redact_url_secrets(&self.url);
+        if matches!(self.protocol, IngestProtocol::Rtmp | IngestProtocol::Rtmps) {
+            if let Some(token) = extract_rtmp_trailing_key(&self.url) {
+                redacted = redacted.replace(token, REDACTED_SECRET_PLACEHOLDER);
+            }
+        }
+        redacted
+    }
+}
+
+impl core::fmt::Debug for StreamDestination {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StreamDestination")
+            .field("protocol", &self.protocol)
+            .field("url", &self.redacted_url())
+            .finish()
+    }
+}
+
+/// Characters forbidden in stream URLs and stream keys to prevent shell
+/// metacharacter injection and `ffmpeg` `-f tee` delimiter/option injection.
+fn is_forbidden_stream_char(ch: char) -> bool {
+    ch.is_whitespace()
+        || ch.is_control()
+        || matches!(
+            ch,
+            '|' | ';' | '`' | '$' | '(' | ')' | '<' | '>' | '\\' | '"' | '\'' | '[' | ']'
+        )
+}
+
+/// Strictly validates an ingest or simulcast URL.
+///
+/// Accepts only `rtmps://`, `rtmp://`, and `srt://` with a non-empty host
+/// (and valid non-zero port if `:port` is present) and rejects whitespace,
+/// ASCII control characters, and shell/`tee` metacharacters.
+pub fn validate_stream_url(raw: &str) -> Result<(IngestProtocol, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("broadcast ingest URL must not be empty".to_owned());
+    }
+    if trimmed.chars().any(is_forbidden_stream_char) {
+        return Err(
+            "broadcast ingest URL contains forbidden whitespace, control, or shell characters"
+                .to_owned(),
+        );
+    }
+
+    let (protocol, after_scheme) = if let Some(rest) = trimmed.strip_prefix("rtmps://") {
+        (IngestProtocol::Rtmps, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("rtmp://") {
+        (IngestProtocol::Rtmp, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("srt://") {
+        (IngestProtocol::Srt, rest)
+    } else {
+        return Err(
+            "unsupported stream URL scheme (expected rtmps://, rtmp://, or srt://)".to_owned(),
+        );
+    };
+
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    let (host, port_opt) = match host_port.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (host_port, None),
+    };
+    if host.is_empty() {
+        return Err("broadcast ingest URL must include a non-empty host".to_owned());
+    }
+    if let Some(port_str) = port_opt {
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| "broadcast ingest URL contains an invalid port number".to_owned())?;
+        if port == 0 {
+            return Err("broadcast ingest URL port must be non-zero".to_owned());
+        }
+    }
+
+    Ok((protocol, trimmed.to_owned()))
+}
+
+/// Sensitive query parameter keys redacted in SRT/RTMP URLs and diagnostics.
+const SENSITIVE_QUERY_KEYS: &[&str] = &[
+    "passphrase",
+    "streamid",
+    "key",
+    "token",
+    "secret",
+    "password",
+    "auth",
+];
+
+/// Scrubs sensitive URL credentials (SRT `passphrase=...`, `streamid=...`,
+/// `token=...`, `secret=...`, `key=...`, `password=...`, `auth=...`, and
+/// `scheme://user:pass@host` userinfo) from arbitrary text or URLs.
+#[must_use]
+pub fn redact_url_secrets(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // Redact `scheme://userinfo@host` credentials when present.
+        let scheme_len = if text[i..].starts_with("rtmps://") {
+            Some(8)
+        } else if text[i..].starts_with("rtmp://") {
+            Some(7)
+        } else if text[i..].starts_with("srt://") {
+            Some(6)
+        } else {
+            None
+        };
+        if let Some(slen) = scheme_len {
+            let after = i + slen;
+            let auth_end = text[after..]
+                .find(|c: char| {
+                    matches!(c, '/' | '?' | '#' | '|' | '"' | '\'') || c.is_whitespace()
+                })
+                .map_or(bytes.len(), |offset| after + offset);
+            if let Some(at_rel) = text[after..auth_end].rfind('@') {
+                out.push_str(&text[i..after]);
+                out.push_str(REDACTED_SECRET_PLACEHOLDER);
+                out.push('@');
+                i = after + at_rel + 1;
+                continue;
+            }
+        }
+
+        // Redact sensitive query parameter values after `?` or `&`.
+        if matches!(bytes[i], b'?' | b'&') {
+            out.push(bytes[i] as char);
+            i += 1;
+            let rest = &text[i..];
+            let mut matched_key_len: Option<usize> = None;
+            for key in SENSITIVE_QUERY_KEYS {
+                let klen = key.len();
+                if rest.len() > klen
+                    && rest.is_char_boundary(klen)
+                    && rest[..klen].eq_ignore_ascii_case(key)
+                    && rest.as_bytes()[klen] == b'='
+                {
+                    matched_key_len = Some(klen + 1);
+                    break;
+                }
+            }
+            if let Some(kv_prefix_len) = matched_key_len {
+                out.push_str(&rest[..kv_prefix_len]);
+                i += kv_prefix_len;
+                let val_start = i;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if matches!(b, b'&' | b'|' | b'"' | b'\'' | b')' | b']')
+                        || b.is_ascii_whitespace()
+                    {
+                        break;
+                    }
+                    // Stop before `": "` diagnostic suffix (e.g. `url: I/O error`).
+                    if b == b':' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_whitespace() {
+                        break;
+                    }
+                    i += 1;
+                }
+                if i > val_start {
+                    out.push_str(REDACTED_SECRET_PLACEHOLDER);
+                }
+                continue;
+            }
+            continue;
+        }
+
+        if let Some(ch) = text[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+/// Extracts raw sensitive query parameter values (e.g. `passphrase`, `streamid`)
+/// from a URL so they can also be scrubbed verbatim if echoed without their key.
+fn extract_query_secret_values(url: &str) -> Vec<StreamSecretKey> {
+    let mut secrets = Vec::new();
+    let Some((_, query)) = url.split_once('?') else {
+        return secrets;
+    };
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if !v.is_empty()
+                && SENSITIVE_QUERY_KEYS
+                    .iter()
+                    .any(|sensitive| k.eq_ignore_ascii_case(sensitive))
+            {
+                secrets.push(StreamSecretKey::new(v));
+            }
+        }
+    }
+    secrets
+}
+
+/// Extracts the trailing stream-key path segment from a full RTMP/RTMPS URL
+/// (e.g. `rtmps://a.rtmp.youtube.com/live2/<key>` -> `Some("<key>")`).
+fn extract_rtmp_trailing_key(url: &str) -> Option<&str> {
+    let after_scheme = url
+        .strip_prefix("rtmps://")
+        .or_else(|| url.strip_prefix("rtmp://"))?;
+    let without_query = after_scheme.split('?').next().unwrap_or(after_scheme);
+    let (_, path) = without_query.split_once('/')?;
+    let mut segments = path.split('/').filter(|s| !s.is_empty());
+    let first = segments.next()?;
+    let last = segments.last().unwrap_or(first);
+    // Only treat as a stream key if there are at least 2 path segments (`app/key`).
+    if path.split('/').filter(|s| !s.is_empty()).count() >= 2 {
+        Some(last)
+    } else {
+        None
+    }
+}
+
+/// Collects all redactable secrets from the primary ingest URL, primary stream
+/// key, and any simulcast destination URLs.
+fn collect_redaction_secrets(
+    primary_ingest_url: &str,
+    primary_secret: &StreamSecretKey,
+    simulcast_targets: &[StreamDestination],
+) -> Vec<StreamSecretKey> {
+    let mut secrets = Vec::new();
+    if !primary_secret.is_blank() {
+        secrets.push(primary_secret.clone());
+    }
+    secrets.extend(extract_query_secret_values(primary_ingest_url));
+    for dest in simulcast_targets {
+        secrets.extend(extract_query_secret_values(&dest.url));
+        if matches!(dest.protocol, IngestProtocol::Rtmp | IngestProtocol::Rtmps) {
+            if let Some(key) = extract_rtmp_trailing_key(&dest.url) {
+                secrets.push(StreamSecretKey::new(key));
+            }
+        }
+    }
+    secrets
+}
+
+/// Scrubs all known secrets and URL credential patterns from `text`.
+#[must_use]
+fn redact_with_secrets(text: &str, secrets: &[StreamSecretKey]) -> String {
+    let mut scrubbed = text.to_owned();
+    for secret in secrets {
+        scrubbed = secret.redact_in_text(&scrubbed);
+    }
+    redact_url_secrets(&scrubbed)
+}
+
+/// Validates optional additional simulcast targets (up to [`MAX_SIMULCAST_TARGETS`]).
+pub fn validate_simulcast_targets(
+    targets: Option<&[String]>,
+) -> Result<Vec<StreamDestination>, String> {
+    let Some(raw_targets) = targets else {
+        return Ok(Vec::new());
+    };
+    if raw_targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    if raw_targets.len() > MAX_SIMULCAST_TARGETS {
+        return Err(format!(
+            "simulcast supports at most {MAX_SIMULCAST_TARGETS} additional targets (got {})",
+            raw_targets.len()
+        ));
+    }
+    let mut validated = Vec::with_capacity(raw_targets.len());
+    for (idx, raw) in raw_targets.iter().enumerate() {
+        let (protocol, url) = validate_stream_url(raw).map_err(|err| {
+            let safe_err = redact_url_secrets(&err);
+            format!("invalid simulcast target #{}: {safe_err}", idx + 1)
+        })?;
+        validated.push(StreamDestination { protocol, url });
+    }
+    Ok(validated)
+}
+
+/// Builds the primary [`StreamDestination`] from a validated ingest URL and key.
+///
+/// For `rtmp://` and `rtmps://`, appends `/{stream_key}` to the trimmed base URL.
+/// For `srt://`, uses the validated SRT URL directly (SRT carries credentials in
+/// query parameters such as `passphrase=` and `streamid=`).
+pub fn build_primary_destination(
+    ingest_url: &str,
+    stream_key: &StreamSecretKey,
+) -> Result<StreamDestination, String> {
+    let (protocol, trimmed_url) = validate_stream_url(ingest_url)?;
+    let key_raw = stream_key.expose_secret();
+    if key_raw.chars().any(is_forbidden_stream_char) {
+        return Err(
+            "broadcast stream key contains forbidden whitespace, control, or shell characters"
+                .to_owned(),
+        );
+    }
+
+    match protocol {
+        IngestProtocol::Rtmp | IngestProtocol::Rtmps => {
+            if stream_key.is_blank() {
+                return Err("broadcast stream key must not be empty".to_owned());
+            }
+            let base = trimmed_url.trim_end_matches('/');
+            Ok(StreamDestination {
+                protocol,
+                url: format!("{base}/{key_raw}"),
+            })
+        }
+        IngestProtocol::Srt => Ok(StreamDestination {
+            protocol,
+            url: trimmed_url,
+        }),
+    }
+}
+
+/// Builds the `ffmpeg` output muxer arguments for single-destination streaming
+/// (`-f flv` for RTMP/RTMPS, `-f mpegts` for SRT) or single-encode
+/// multi-destination simulcast (`-flags +global_header -f tee ...`).
+#[must_use]
+pub fn build_ffmpeg_output_args(
+    primary: &StreamDestination,
+    simulcast_targets: &[StreamDestination],
+) -> Vec<String> {
+    if simulcast_targets.is_empty() {
+        return vec![
+            "-f".to_owned(),
+            primary.ffmpeg_muxer().to_owned(),
+            primary.url.clone(),
+        ];
+    }
+
+    let mut entries = Vec::with_capacity(1 + simulcast_targets.len());
+    entries.push(format!(
+        "[f={}:onfail=ignore]{}",
+        primary.ffmpeg_muxer(),
+        primary.url
+    ));
+    for target in simulcast_targets {
+        entries.push(format!(
+            "[f={}:onfail=ignore]{}",
+            target.ffmpeg_muxer(),
+            target.url
+        ));
+    }
+
+    vec![
+        "-flags".to_owned(),
+        "+global_header".to_owned(),
+        "-f".to_owned(),
+        "tee".to_owned(),
+        entries.join("|"),
+    ]
+}
+
 /// Serializable live broadcast status snapshot returned across IPC.
 ///
-/// Intentionally omits the stream key so credentials can never cross the IPC
-/// boundary back to the UI or diagnostics.
+/// Intentionally omits stream keys and SRT passphrases/stream IDs so credentials
+/// can never cross the IPC boundary back to the UI or diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamStatusDto {
     /// Explicit lifecycle state label (`"offline"`, `"connecting"`, `"live"`,
@@ -71,9 +499,10 @@ pub struct StreamStatusDto {
     pub state: String,
     /// `true` iff the stream is actively live and accepting frames.
     pub is_live: bool,
-    /// Active or configured ingest protocol label (`"rtmps"`, `"rtmp"`, etc.).
+    /// Active or configured ingest protocol label (`"rtmps"`, `"rtmp"`, or `"srt"`).
+    #[serde(default)]
     pub protocol: String,
-    /// Configured ingest base URL (without the stream key).
+    /// Configured ingest base URL (without the stream key or SRT secrets).
     pub ingest_url: String,
     /// Target video bitrate in kbps.
     pub bitrate_kbps: u32,
@@ -89,6 +518,9 @@ pub struct StreamStatusDto {
     pub encoder: String,
     /// Most recent secret-redacted error message, if any.
     pub last_error: Option<String>,
+    /// Number of active additional simulcast targets (`0` for single-destination streams).
+    #[serde(default)]
+    pub simulcast_count: usize,
 }
 
 /// Returns the platform-appropriate H.264 video encoder name for `ffmpeg`.
@@ -317,12 +749,37 @@ fn video_codec_args(bitrate_kbps: u32, fps: u32) -> Vec<String> {
 }
 
 /// Codec and output arguments for a program-mix stream to `destination`
-/// (FLV): scale / pad to `width`×`height`, the shared H.264 settings, AAC
-/// 160k at 44.1 kHz stereo (resampled by ffmpeg from the 48 kHz mix). The
-/// inputs come from [`crate::paced_encoder::input_args`].
+/// (FLV for RTMP/RTMPS, MPEG-TS for SRT): scale / pad to `width`×`height`, the
+/// shared H.264 settings, AAC 160k at 44.1 kHz stereo (resampled by ffmpeg from
+/// the 48 kHz mix). The inputs come from [`crate::paced_encoder::input_args`].
 #[must_use]
 pub fn program_mix_output_args(
     destination: &str,
+    bitrate_kbps: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> Vec<String> {
+    let protocol = if destination.trim_start().starts_with("srt://") {
+        IngestProtocol::Srt
+    } else if destination.trim_start().starts_with("rtmp://") {
+        IngestProtocol::Rtmp
+    } else {
+        IngestProtocol::Rtmps
+    };
+    let primary = StreamDestination {
+        protocol,
+        url: destination.to_owned(),
+    };
+    program_mix_output_args_for_destinations(&primary, &[], bitrate_kbps, width, height, fps)
+}
+
+/// Codec and output arguments for a program-mix stream supporting single-target
+/// (FLV or MPEG-TS) or multi-destination `-f tee` simulcast output.
+#[must_use]
+pub fn program_mix_output_args_for_destinations(
+    primary: &StreamDestination,
+    simulcast_targets: &[StreamDestination],
     bitrate_kbps: u32,
     width: u32,
     height: u32,
@@ -336,13 +793,11 @@ pub fn program_mix_output_args(
     ];
     args.extend(video_codec_args(bitrate_kbps, fps));
     args.extend(
-        [
-            "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2", "-f", "flv",
-        ]
-        .iter()
-        .map(|a| (*a).to_owned()),
+        ["-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2"]
+            .iter()
+            .map(|a| (*a).to_owned()),
     );
-    args.push(destination.to_owned());
+    args.extend(build_ffmpeg_output_args(primary, simulcast_targets));
     args
 }
 
@@ -355,14 +810,15 @@ pub struct PendingProgramMix {
     fps: u32,
 }
 
-/// Builds the `ffmpeg` argument list for live Twitch RTMPS/RTMP FLV publishing.
+/// Builds the `ffmpeg` argument list for live RTMPS/RTMP/SRT publishing
+/// (single destination).
 ///
 /// Configures MJPEG `image2pipe` video on `pipe:0`, either a validated macOS
 /// `avfoundation` audio capture input when `audio_device` is supplied on macOS
-/// or a silent 44.1 kHz stereo `anullsrc` AAC audio track (required by Twitch
-/// ingest), hardware `h264_videotoolbox` on macOS (falling back to `libx264` on
-/// non-macOS), target `width`×`height` scaling/padding for even `yuv420p`
-/// dimensions, and FLV output targeting `{trimmed_ingest}/{stream_key}`.
+/// or a silent 44.1 kHz stereo `anullsrc` AAC audio track, hardware
+/// `h264_videotoolbox` on macOS (falling back to `libx264` on non-macOS),
+/// target `width`×`height` scaling/padding for even `yuv420p` dimensions, and
+/// `-f flv` (RTMP/RTMPS) or `-f mpegts` (SRT) output.
 pub fn build_twitch_ffmpeg_args(
     ingest_url: &str,
     stream_key: &StreamSecretKey,
@@ -372,13 +828,43 @@ pub fn build_twitch_ffmpeg_args(
     fps: u32,
     audio_device: Option<&str>,
 ) -> Result<Vec<String>, String> {
+    build_stream_ffmpeg_args(
+        ingest_url,
+        stream_key,
+        bitrate_kbps,
+        width,
+        height,
+        fps,
+        audio_device,
+        None,
+    )
+}
+
+/// Builds the `ffmpeg` argument list for live RTMPS/RTMP/SRT publishing with
+/// optional single-encode multi-destination simulcast (`-f tee`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_stream_ffmpeg_args(
+    ingest_url: &str,
+    stream_key: &StreamSecretKey,
+    bitrate_kbps: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+    audio_device: Option<&str>,
+    simulcast_targets: Option<&[String]>,
+) -> Result<Vec<String>, String> {
+    let primary = build_primary_destination(ingest_url, stream_key)
+        .map_err(|err| redact_with_secrets(&err, std::slice::from_ref(stream_key)))?;
+    let simulcast = validate_simulcast_targets(simulcast_targets)
+        .map_err(|err| redact_with_secrets(&err, std::slice::from_ref(stream_key)))?;
+    let all_secrets = collect_redaction_secrets(ingest_url, stream_key, &simulcast);
     let validated_audio = match audio_device {
-        Some(raw) => validate_audio_device(raw).map_err(|err| stream_key.redact_in_text(&err))?,
+        Some(raw) => {
+            validate_audio_device(raw).map_err(|err| redact_with_secrets(&err, &all_secrets))?
+        }
         None => None,
     };
 
-    let trimmed_ingest = ingest_url.trim().trim_end_matches('/');
-    let destination = format!("{trimmed_ingest}/{}", stream_key.expose_secret());
     let scale_filter = format!(
         "scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
     );
@@ -458,12 +944,8 @@ pub fn build_twitch_ffmpeg_args(
     if using_live_audio {
         args.extend(["-af".to_owned(), "aresample=async=1:first_pts=0".to_owned()]);
     }
-    args.extend([
-        "-shortest".to_owned(),
-        "-f".to_owned(),
-        "flv".to_owned(),
-        destination,
-    ]);
+    args.push("-shortest".to_owned());
+    args.extend(build_ffmpeg_output_args(&primary, &simulcast));
 
     Ok(args)
 }
@@ -533,16 +1015,21 @@ impl StreamTransport {
 
 /// Validated broadcast target retained across [`StreamLifecycle::Live`] and
 /// [`StreamLifecycle::Reconnecting`] so the reconnect watchdog can respawn
-/// `ffmpeg` cleanly without re-prompting the UI for credentials.
+/// `ffmpeg` cleanly with identical protocol and simulcast settings without
+/// re-prompting the UI for credentials.
 ///
-/// Intentionally does **not** implement `Serialize`; [`StreamSecretKey`]'s
-/// [`core::fmt::Debug`] unconditionally emits `"[REDACTED]"`.
-#[derive(Debug, Clone)]
+/// Intentionally does **not** implement `Serialize`; [`core::fmt::Debug`]
+/// redacts the stream key, SRT query secrets, and simulcast target credentials.
+#[derive(Clone)]
 pub struct ReconnectTarget {
-    /// Validated RTMP/RTMPS ingest base URL (without the stream key).
+    /// Validated primary ingest protocol (`rtmps`, `rtmp`, or `srt`).
+    pub protocol: IngestProtocol,
+    /// Validated RTMP/RTMPS/SRT ingest URL (raw for ffmpeg; redacted in Debug/DTO).
     pub ingest_url: String,
     /// Redacted stream key secret (never logged or serialized).
     pub stream_key: StreamSecretKey,
+    /// Validated additional simulcast destinations (0..=3).
+    pub simulcast_targets: Vec<StreamDestination>,
     /// Target steady-state video bitrate in kbps.
     pub bitrate_kbps: u32,
     /// Output video width in pixels.
@@ -555,6 +1042,39 @@ pub struct ReconnectTarget {
     pub program_mix: bool,
     /// Optional validated audio capture device identifier for direct mode.
     pub audio_device: Option<String>,
+}
+
+impl ReconnectTarget {
+    /// Collects all redactable credentials associated with this broadcast target.
+    #[must_use]
+    fn redaction_secrets(&self) -> Vec<StreamSecretKey> {
+        collect_redaction_secrets(&self.ingest_url, &self.stream_key, &self.simulcast_targets)
+    }
+
+    /// Scrubs all stream keys, SRT passphrases/stream IDs, and simulcast
+    /// credentials from `text`.
+    #[must_use]
+    pub fn redact_text(&self, text: &str) -> String {
+        let secrets = self.redaction_secrets();
+        redact_with_secrets(text, &secrets)
+    }
+}
+
+impl core::fmt::Debug for ReconnectTarget {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ReconnectTarget")
+            .field("protocol", &self.protocol)
+            .field("ingest_url", &redact_url_secrets(&self.ingest_url))
+            .field("stream_key", &self.stream_key)
+            .field("simulcast_targets", &self.simulcast_targets)
+            .field("bitrate_kbps", &self.bitrate_kbps)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("fps", &self.fps)
+            .field("program_mix", &self.program_mix)
+            .field("audio_device", &self.audio_device)
+            .finish()
+    }
 }
 
 /// Explicit lifecycle state machine for the managed Twitch broadcast publisher.
@@ -634,13 +1154,14 @@ impl StreamLifecycle {
 /// survive app exit.
 pub struct TwitchStreamProcess {
     lifecycle: StreamLifecycle,
-    protocol: StreamProtocol,
+    protocol: IngestProtocol,
     ingest_url: String,
     bitrate_kbps: u32,
     width: u32,
     height: u32,
     fps: u32,
     encoder: String,
+    simulcast_count: usize,
 }
 
 impl core::fmt::Debug for TwitchStreamProcess {
@@ -663,6 +1184,7 @@ impl core::fmt::Debug for TwitchStreamProcess {
             .field("fps", &self.fps)
             .field("frames_pushed", &self.lifecycle.frames_pushed())
             .field("encoder", &self.encoder)
+            .field("simulcast_count", &self.simulcast_count)
             .field("child_active", &child_active)
             .field("program_mix", &program_mix)
             .field("last_error", &self.lifecycle.last_error())
@@ -682,13 +1204,14 @@ impl TwitchStreamProcess {
     pub fn new() -> Self {
         Self {
             lifecycle: StreamLifecycle::Offline { last_error: None },
-            protocol: StreamProtocol::Rtmps,
+            protocol: IngestProtocol::Rtmps,
             ingest_url: DEFAULT_TWITCH_INGEST_URL.to_owned(),
             bitrate_kbps: DEFAULT_STREAM_BITRATE_KBPS,
             width: DEFAULT_STREAM_WIDTH,
             height: DEFAULT_STREAM_HEIGHT,
             fps: DEFAULT_STREAM_FPS,
             encoder: selected_video_encoder().to_owned(),
+            simulcast_count: 0,
         }
     }
 
@@ -715,6 +1238,7 @@ impl TwitchStreamProcess {
 
     /// Stops any active stream and returns the state machine to `offline`.
     pub fn stop(&mut self) {
+        self.simulcast_count = 0;
         let prev = std::mem::replace(
             &mut self.lifecycle,
             StreamLifecycle::Offline { last_error: None },
@@ -905,14 +1429,14 @@ impl TwitchStreamProcess {
         }
     }
 
-    /// Builds a serializable [`StreamStatusDto`] snapshot (never includes the stream key).
+    /// Builds a serializable [`StreamStatusDto`] snapshot (never includes credentials).
     #[must_use]
     pub fn status_dto(&self) -> StreamStatusDto {
         StreamStatusDto {
             state: self.lifecycle.state_name().to_owned(),
             is_live: self.lifecycle.is_live(),
             protocol: self.protocol.label().to_owned(),
-            ingest_url: self.ingest_url.clone(),
+            ingest_url: redact_url_secrets(&self.ingest_url),
             bitrate_kbps: self.bitrate_kbps,
             width: self.width,
             height: self.height,
@@ -920,6 +1444,7 @@ impl TwitchStreamProcess {
             frames_pushed: self.lifecycle.frames_pushed(),
             encoder: self.encoder.clone(),
             last_error: self.lifecycle.last_error().map(str::to_owned),
+            simulcast_count: self.simulcast_count,
         }
     }
 }
@@ -931,7 +1456,7 @@ fn transition_after_transport_error(
     now_ms: u64,
     raw_msg: &str,
 ) -> (StreamLifecycle, String) {
-    let redacted = streamer.config().stream_key.redact_in_text(raw_msg);
+    let redacted = target.redact_text(raw_msg);
     let _ = streamer.on_transport_error(now_ms, &redacted);
     if let Some(plan) = watchdog.schedule_retry(now_ms) {
         let retry_secs = (plan.delay_ms / 1_000).max(1);
@@ -978,14 +1503,13 @@ fn spawn_transport_for_target(target: &ReconnectTarget) -> Result<StreamTranspor
             .to_owned()
     })?;
 
+    let primary = build_primary_destination(&target.ingest_url, &target.stream_key)
+        .map_err(|err| target.redact_text(&err))?;
+
     if target.program_mix {
-        let destination = format!(
-            "{}/{}",
-            target.ingest_url.trim().trim_end_matches('/'),
-            target.stream_key.expose_secret()
-        );
-        let output_args = program_mix_output_args(
-            &destination,
+        let output_args = program_mix_output_args_for_destinations(
+            &primary,
+            &target.simulcast_targets,
             target.bitrate_kbps,
             target.width,
             target.height,
@@ -998,7 +1522,17 @@ fn spawn_transport_for_target(target: &ReconnectTarget) -> Result<StreamTranspor
         }));
     }
 
-    let args = build_twitch_ffmpeg_args(
+    let simulcast_urls: Vec<String> = target
+        .simulcast_targets
+        .iter()
+        .map(|dest| dest.url.clone())
+        .collect();
+    let simulcast_slice = if simulcast_urls.is_empty() {
+        None
+    } else {
+        Some(simulcast_urls.as_slice())
+    };
+    let args = build_stream_ffmpeg_args(
         &target.ingest_url,
         &target.stream_key,
         target.bitrate_kbps,
@@ -1006,6 +1540,7 @@ fn spawn_transport_for_target(target: &ReconnectTarget) -> Result<StreamTranspor
         target.height,
         target.fps,
         target.audio_device.as_deref(),
+        simulcast_slice,
     )?;
 
     let mut child = Command::new(&ffmpeg_path)
@@ -1016,7 +1551,7 @@ fn spawn_transport_for_target(target: &ReconnectTarget) -> Result<StreamTranspor
         .spawn()
         .map_err(|err| {
             let msg = format!("failed to spawn ffmpeg ({}): {err}", ffmpeg_path.display());
-            target.stream_key.redact_in_text(&msg)
+            target.redact_text(&msg)
         })?;
 
     let mut stdin = child.stdin.take().ok_or_else(|| {
@@ -1028,12 +1563,12 @@ fn spawn_transport_for_target(target: &ReconnectTarget) -> Result<StreamTranspor
     let stderr_tail = Arc::new(Mutex::new(String::new()));
     if let Some(mut stderr) = child.stderr.take() {
         let tail_for_thread = Arc::clone(&stderr_tail);
-        let secret_for_thread = target.stream_key.clone();
+        let secrets_for_thread = target.redaction_secrets();
         let _ = std::thread::Builder::new()
             .name("chromaticity-ffmpeg-stderr".into())
             .spawn(move || {
                 let push_and_cap = |text: &str| {
-                    let scrubbed = secret_for_thread.redact_in_text(text);
+                    let scrubbed = redact_with_secrets(text, &secrets_for_thread);
                     let mut guard = match tail_for_thread.lock() {
                         Ok(g) => g,
                         Err(p) => p.into_inner(),
@@ -1051,7 +1586,12 @@ fn spawn_transport_for_target(target: &ReconnectTarget) -> Result<StreamTranspor
                 // never observe an unredacted half-key straddling a read chunk.
                 let mut pending = String::new();
                 let mut buf = [0u8; 1024];
-                let overlap_keep = secret_for_thread.expose_secret().len().saturating_sub(1);
+                let overlap_keep = secrets_for_thread
+                    .iter()
+                    .map(|s| s.expose_secret().len())
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_sub(1);
                 loop {
                     match stderr.read(&mut buf) {
                         Ok(0) | Err(_) => {
@@ -1066,7 +1606,7 @@ fn spawn_transport_for_target(target: &ReconnectTarget) -> Result<StreamTranspor
                                 let complete = pending.drain(..=last_sep).collect::<String>();
                                 push_and_cap(&complete);
                             } else if pending.len() > MAX_STDERR_CAPTURE_BYTES {
-                                // Retain trailing `secret.len() - 1` bytes so a key
+                                // Retain trailing `max_secret.len() - 1` bytes so a key
                                 // straddling the overflow boundary is still redacted.
                                 let mut cut = pending.len().saturating_sub(overlap_keep);
                                 while cut > 0 && !pending.is_char_boundary(cut) {
@@ -1086,13 +1626,13 @@ fn spawn_transport_for_target(target: &ReconnectTarget) -> Result<StreamTranspor
     let (frame_tx, frame_rx) = sync_channel::<Vec<u8>>(3);
     let writer_error = Arc::new(Mutex::new(None::<String>));
     let writer_error_bg = Arc::clone(&writer_error);
-    let secret_for_writer = target.stream_key.clone();
+    let secrets_for_writer = target.redaction_secrets();
     if let Err(err) = std::thread::Builder::new()
         .name("chromaticity-ffmpeg-writer".into())
         .spawn(move || {
             for frame in frame_rx {
                 if let Err(write_err) = stdin.write_all(&frame) {
-                    let msg = secret_for_writer.redact_in_text(&write_err.to_string());
+                    let msg = redact_with_secrets(&write_err.to_string(), &secrets_for_writer);
                     let mut guard = match writer_error_bg.lock() {
                         Ok(g) => g,
                         Err(p) => p.into_inner(),
@@ -1138,14 +1678,6 @@ fn current_unix_ms() -> u64 {
     }
 }
 
-fn infer_protocol(ingest_url: &str) -> StreamProtocol {
-    if ingest_url.starts_with("rtmp://") {
-        StreamProtocol::Rtmp
-    } else {
-        StreamProtocol::Rtmps
-    }
-}
-
 fn validate_stream_dimensions(width: u32, height: u32, fps: u32) -> Result<(), String> {
     if width == 0 || width > MAX_STREAM_WIDTH {
         return Err(format!(
@@ -1170,32 +1702,64 @@ fn validate_stream_dimensions(width: u32, height: u32, fps: u32) -> Result<(), S
     Ok(())
 }
 
-/// Validates and builds a [`StreamEndpointConfig`] for a Twitch RTMPS/RTMP stream.
+/// Validates and builds a [`StreamEndpointConfig`] for an RTMPS/RTMP/SRT stream.
+///
+/// For `srt://` endpoints (where `chromaticity_runtime::broadcast_stream::StreamProtocol`
+/// only models RTMP/RTMPS/WHIP), returns a validated control-plane [`StreamEndpointConfig`]
+/// carrying the same bitrate bounds and reconnect policy while [`IngestProtocol::Srt`]
+/// drives the actual `ffmpeg` `-f mpegts` transport and [`StreamStatusDto::protocol`].
 pub fn build_validated_endpoint_config(
     ingest_url: &str,
     stream_key: StreamSecretKey,
     bitrate_kbps: u32,
 ) -> Result<StreamEndpointConfig, String> {
-    let trimmed_url = ingest_url.trim();
-    let protocol = infer_protocol(trimmed_url);
+    let (protocol, trimmed_url) = validate_stream_url(ingest_url)
+        .map_err(|err| redact_with_secrets(&err, std::slice::from_ref(&stream_key)))?;
     let min_bitrate_kbps = (bitrate_kbps / 4)
         .max(MIN_ALLOWED_BITRATE_KBPS)
         .min(bitrate_kbps);
+
+    let (runtime_protocol, runtime_url, runtime_key) = match protocol {
+        IngestProtocol::Rtmp => (StreamProtocol::Rtmp, trimmed_url, stream_key.clone()),
+        IngestProtocol::Rtmps => (StreamProtocol::Rtmps, trimmed_url, stream_key.clone()),
+        IngestProtocol::Srt => {
+            let after_scheme = trimmed_url.strip_prefix("srt://").unwrap_or_default();
+            let authority = after_scheme
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or("localhost");
+            let host = authority
+                .rsplit('@')
+                .next()
+                .unwrap_or("localhost")
+                .split(':')
+                .next()
+                .unwrap_or("localhost");
+            let key = if stream_key.is_blank() {
+                StreamSecretKey::new("srt-session")
+            } else {
+                stream_key.clone()
+            };
+            (StreamProtocol::Rtmps, format!("rtmps://{host}"), key)
+        }
+    };
+
     let config = StreamEndpointConfig {
-        protocol,
-        ingest_url: trimmed_url.to_owned(),
-        stream_key: stream_key.clone(),
+        protocol: runtime_protocol,
+        ingest_url: runtime_url,
+        stream_key: runtime_key,
         target_bitrate_kbps: bitrate_kbps,
         min_bitrate_kbps,
         max_reconnect_attempts: 3,
     };
     config
         .validate()
-        .map_err(|err| stream_key.redact_in_text(&err.to_string()))?;
+        .map_err(|err| redact_with_secrets(&err.to_string(), std::slice::from_ref(&stream_key)))?;
     Ok(config)
 }
 
-/// Inner implementation for [`start_twitch_stream`].
+/// Inner implementation for [`start_twitch_stream`] without simulcast targets
+/// (preserved for backward compatibility with existing Rust callers).
 #[allow(clippy::too_many_arguments)]
 pub fn start_twitch_stream_impl(
     app: &AppState,
@@ -1207,21 +1771,59 @@ pub fn start_twitch_stream_impl(
     fps: Option<u32>,
     audio_device: Option<String>,
 ) -> Result<StreamStatusDto, String> {
+    start_twitch_stream_detailed_impl(
+        app,
+        ingest_url,
+        stream_key,
+        bitrate_kbps,
+        width,
+        height,
+        fps,
+        audio_device,
+        None,
+    )
+}
+
+/// Full inner implementation for [`start_twitch_stream`] and
+/// [`start_twitch_stream_detailed`], supporting RTMPS, RTMP, SRT (`-f mpegts`),
+/// and optional single-encode multi-destination simulcast (`-f tee`).
+#[allow(clippy::too_many_arguments)]
+pub fn start_twitch_stream_detailed_impl(
+    app: &AppState,
+    ingest_url: String,
+    stream_key: String,
+    bitrate_kbps: Option<u32>,
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: Option<u32>,
+    audio_device: Option<String>,
+    simulcast_targets: Option<Vec<String>>,
+) -> Result<StreamStatusDto, String> {
     let target_bitrate = bitrate_kbps.unwrap_or(DEFAULT_STREAM_BITRATE_KBPS);
     let target_width = width.unwrap_or(DEFAULT_STREAM_WIDTH);
     let target_height = height.unwrap_or(DEFAULT_STREAM_HEIGHT);
     let target_fps = fps.unwrap_or(DEFAULT_STREAM_FPS);
 
     let secret = StreamSecretKey::new(stream_key.trim());
-    validate_stream_dimensions(target_width, target_height, target_fps)
-        .map_err(|err| secret.redact_in_text(&err))?;
+    let (protocol, trimmed_ingest) = validate_stream_url(&ingest_url)
+        .map_err(|err| redact_with_secrets(&err, std::slice::from_ref(&secret)))?;
+    let validated_simulcast = validate_simulcast_targets(simulcast_targets.as_deref())
+        .map_err(|err| redact_with_secrets(&err, std::slice::from_ref(&secret)))?;
+    let all_secrets = collect_redaction_secrets(&trimmed_ingest, &secret, &validated_simulcast);
 
-    let config = build_validated_endpoint_config(&ingest_url, secret.clone(), target_bitrate)?;
+    validate_stream_dimensions(target_width, target_height, target_fps)
+        .map_err(|err| redact_with_secrets(&err, &all_secrets))?;
+
+    let config = build_validated_endpoint_config(&trimmed_ingest, secret.clone(), target_bitrate)
+        .map_err(|err| redact_with_secrets(&err, &all_secrets))?;
     if is_program_mix_audio(audio_device.as_deref()) {
         return start_program_mix_stream(
             app,
+            protocol,
+            trimmed_ingest,
             config,
             &secret,
+            validated_simulcast,
             target_bitrate,
             target_width,
             target_height,
@@ -1229,8 +1831,10 @@ pub fn start_twitch_stream_impl(
         );
     }
     let target = ReconnectTarget {
-        ingest_url: config.ingest_url.clone(),
-        stream_key: config.stream_key.clone(),
+        protocol,
+        ingest_url: trimmed_ingest.clone(),
+        stream_key: secret.clone(),
+        simulcast_targets: validated_simulcast.clone(),
         bitrate_kbps: target_bitrate,
         width: target_width,
         height: target_height,
@@ -1240,7 +1844,7 @@ pub fn start_twitch_stream_impl(
     };
 
     // Validate audio device & args before touching running state or spawning ffmpeg.
-    let _ = build_twitch_ffmpeg_args(
+    let _ = build_stream_ffmpeg_args(
         &target.ingest_url,
         &target.stream_key,
         target.bitrate_kbps,
@@ -1248,13 +1852,14 @@ pub fn start_twitch_stream_impl(
         target.height,
         target.fps,
         target.audio_device.as_deref(),
+        simulcast_targets.as_deref(),
     )?;
 
-    let mut streamer = BroadcastStreamer::new(config.clone())
-        .map_err(|err| secret.redact_in_text(&err.to_string()))?;
+    let mut streamer = BroadcastStreamer::new(config)
+        .map_err(|err| redact_with_secrets(&err.to_string(), &all_secrets))?;
     streamer
         .start()
-        .map_err(|err| secret.redact_in_text(&err.to_string()))?;
+        .map_err(|err| redact_with_secrets(&err.to_string(), &all_secrets))?;
 
     if resolve_ffmpeg_binary().is_none() {
         return Err(
@@ -1274,7 +1879,7 @@ pub fn start_twitch_stream_impl(
     let transport = match spawn_transport_for_target(&target) {
         Ok(t) => t,
         Err(err) => {
-            let redacted = secret.redact_in_text(&err);
+            let redacted = redact_with_secrets(&err, &all_secrets);
             proc_guard.record_offline_error(redacted.clone());
             return Err(redacted);
         }
@@ -1282,16 +1887,17 @@ pub fn start_twitch_stream_impl(
 
     if let Err(err) = streamer.on_connected(current_unix_ms()) {
         transport.shutdown();
-        return Err(secret.redact_in_text(&err.to_string()));
+        return Err(redact_with_secrets(&err.to_string(), &all_secrets));
     }
 
-    proc_guard.protocol = config.protocol;
-    proc_guard.ingest_url = config.ingest_url;
+    proc_guard.protocol = protocol;
+    proc_guard.ingest_url = redact_url_secrets(&trimmed_ingest);
     proc_guard.bitrate_kbps = target_bitrate;
     proc_guard.width = target_width;
     proc_guard.height = target_height;
     proc_guard.fps = target_fps;
     proc_guard.encoder = selected_video_encoder().to_owned();
+    proc_guard.simulcast_count = validated_simulcast.len();
     proc_guard.lifecycle = StreamLifecycle::Live {
         streamer,
         transport,
@@ -1302,21 +1908,28 @@ pub fn start_twitch_stream_impl(
     Ok(proc_guard.status_dto())
 }
 
-/// [`start_twitch_stream_impl`] with the program mix as audio: the stream
-/// goes live now, and the paced encoder starts on the first pushed frame
+/// [`start_twitch_stream_detailed_impl`] with the program mix as audio: the
+/// stream goes live now, and the paced encoder starts on the first pushed frame
 /// (it needs a picture for tick 0).
+#[allow(clippy::too_many_arguments)]
 fn start_program_mix_stream(
     app: &AppState,
+    protocol: IngestProtocol,
+    trimmed_ingest: String,
     config: StreamEndpointConfig,
     secret: &StreamSecretKey,
+    simulcast_targets: Vec<StreamDestination>,
     bitrate_kbps: u32,
     width: u32,
     height: u32,
     fps: u32,
 ) -> Result<StreamStatusDto, String> {
+    let all_secrets = collect_redaction_secrets(&trimmed_ingest, secret, &simulcast_targets);
     let target = ReconnectTarget {
-        ingest_url: config.ingest_url.clone(),
-        stream_key: config.stream_key.clone(),
+        protocol,
+        ingest_url: trimmed_ingest.clone(),
+        stream_key: secret.clone(),
+        simulcast_targets: simulcast_targets.clone(),
         bitrate_kbps,
         width,
         height,
@@ -1324,11 +1937,11 @@ fn start_program_mix_stream(
         program_mix: true,
         audio_device: None,
     };
-    let mut streamer = BroadcastStreamer::new(config.clone())
-        .map_err(|err| secret.redact_in_text(&err.to_string()))?;
+    let mut streamer = BroadcastStreamer::new(config)
+        .map_err(|err| redact_with_secrets(&err.to_string(), &all_secrets))?;
     streamer
         .start()
-        .map_err(|err| secret.redact_in_text(&err.to_string()))?;
+        .map_err(|err| redact_with_secrets(&err.to_string(), &all_secrets))?;
     let transport = spawn_transport_for_target(&target)?;
     let mut proc_guard = match app.twitch_stream.lock() {
         Ok(g) => g,
@@ -1337,14 +1950,15 @@ fn start_program_mix_stream(
     proc_guard.stop();
     streamer
         .on_connected(current_unix_ms())
-        .map_err(|err| secret.redact_in_text(&err.to_string()))?;
-    proc_guard.protocol = config.protocol;
-    proc_guard.ingest_url = config.ingest_url;
+        .map_err(|err| redact_with_secrets(&err.to_string(), &all_secrets))?;
+    proc_guard.protocol = protocol;
+    proc_guard.ingest_url = redact_url_secrets(&trimmed_ingest);
     proc_guard.bitrate_kbps = bitrate_kbps;
     proc_guard.width = width;
     proc_guard.height = height;
     proc_guard.fps = fps;
     proc_guard.encoder = selected_video_encoder().to_owned();
+    proc_guard.simulcast_count = simulcast_targets.len();
     proc_guard.lifecycle = StreamLifecycle::Live {
         streamer,
         transport,
@@ -1543,7 +2157,8 @@ pub fn push_stream_frame_impl(app: &AppState, frame_bytes: &[u8]) -> Result<u64,
     }
 }
 
-/// Start a live Twitch RTMPS/RTMP broadcast stream via external `ffmpeg`.
+/// Start a live RTMPS/RTMP/SRT broadcast stream via external `ffmpeg`, with
+/// optional single-encode multi-destination simulcast (`-f tee`).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub fn start_twitch_stream(
@@ -1555,8 +2170,9 @@ pub fn start_twitch_stream(
     height: Option<u32>,
     fps: Option<u32>,
     audio_device: Option<String>,
+    simulcast_targets: Option<Vec<String>>,
 ) -> Result<StreamStatusDto, String> {
-    start_twitch_stream_impl(
+    start_twitch_stream_detailed_impl(
         app_state.inner(),
         ingest_url,
         stream_key,
@@ -1565,6 +2181,34 @@ pub fn start_twitch_stream(
         height,
         fps,
         audio_device,
+        simulcast_targets,
+    )
+}
+
+/// Detailed live broadcast starter supporting RTMPS/RTMP/SRT and optional
+/// single-encode multi-destination simulcast (`simulcast_targets`).
+#[allow(clippy::too_many_arguments)]
+pub fn start_twitch_stream_detailed(
+    app_state: State<'_, AppState>,
+    ingest_url: String,
+    stream_key: String,
+    bitrate_kbps: Option<u32>,
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: Option<u32>,
+    audio_device: Option<String>,
+    simulcast_targets: Option<Vec<String>>,
+) -> Result<StreamStatusDto, String> {
+    start_twitch_stream_detailed_impl(
+        app_state.inner(),
+        ingest_url,
+        stream_key,
+        bitrate_kbps,
+        width,
+        height,
+        fps,
+        audio_device,
+        simulcast_targets,
     )
 }
 
@@ -1892,8 +2536,10 @@ mod tests {
             }),
             frames_pushed: 7,
             target: ReconnectTarget {
+                protocol: IngestProtocol::Rtmps,
                 ingest_url: config.ingest_url.clone(),
                 stream_key: config.stream_key.clone(),
+                simulcast_targets: Vec::new(),
                 bitrate_kbps: 6_000,
                 width: 1280,
                 height: 720,
@@ -1973,8 +2619,10 @@ mod tests {
                 }),
                 frames_pushed: 12,
                 target: ReconnectTarget {
+                    protocol: IngestProtocol::Rtmps,
                     ingest_url: config.ingest_url.clone(),
                     stream_key: config.stream_key.clone(),
+                    simulcast_targets: Vec::new(),
                     bitrate_kbps: 6_000,
                     width: 1280,
                     height: 720,
@@ -2086,8 +2734,10 @@ mod tests {
                 }),
                 frames_pushed: 42,
                 target: ReconnectTarget {
+                    protocol: IngestProtocol::Rtmps,
                     ingest_url: config.ingest_url.clone(),
                     stream_key: config.stream_key.clone(),
+                    simulcast_targets: Vec::new(),
                     bitrate_kbps: 6_000,
                     width: 1280,
                     height: 720,
@@ -2180,5 +2830,233 @@ mod tests {
                 && e.contains(REDACTED_SECRET_PLACEHOLDER)
                 && !e.contains(secret_raw)
         }));
+    }
+
+    #[test]
+    fn srt_url_validation_mpegts_args_and_passphrase_streamid_redaction() {
+        let srt_url = "srt://ingest.example.com:9000?mode=caller&passphrase=s3cr3tPass!&streamid=#!::r=live/ch1,m=publish&latency=200000";
+        let (proto, validated) = validate_stream_url(srt_url).unwrap();
+        assert_eq!(proto, IngestProtocol::Srt);
+        assert_eq!(proto.label(), "srt");
+        assert_eq!(proto.ffmpeg_muxer(), "mpegts");
+        assert_eq!(validated, srt_url);
+
+        // Endpoint config accepts SRT even when stream_key is empty (credentials in query).
+        let cfg =
+            build_validated_endpoint_config(srt_url, StreamSecretKey::new(""), 6_000).unwrap();
+        assert_eq!(cfg.target_bitrate_kbps, 6_000);
+
+        // Direct ffmpeg args emit `-f mpegts` (never `-f flv`) and preserve the SRT URL verbatim.
+        let args = build_stream_ffmpeg_args(
+            srt_url,
+            &StreamSecretKey::new(""),
+            6_000,
+            1920,
+            1080,
+            60,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(args.windows(2).any(|w| w == ["-f", "mpegts"]));
+        assert!(!args.windows(2).any(|w| w == ["-f", "flv"]));
+        assert_eq!(args.last().map(String::as_str), Some(srt_url));
+
+        // Program-mix helper also switches to `-f mpegts` for `srt://`.
+        let pm_args = program_mix_output_args(srt_url, 6_000, 1280, 720, 30);
+        assert!(pm_args.windows(2).any(|w| w == ["-f", "mpegts"]));
+        assert!(!pm_args.windows(2).any(|w| w == ["-f", "flv"]));
+
+        // Redaction scrubs `passphrase` and `streamid` in URLs, error lines, and StreamStatusDto.
+        let redacted_url = redact_url_secrets(srt_url);
+        assert!(!redacted_url.contains("s3cr3tPass!"));
+        assert!(!redacted_url.contains("#!::r=live/ch1,m=publish"));
+        assert!(redacted_url.contains("passphrase=[REDACTED]"));
+        assert!(redacted_url.contains("streamid=[REDACTED]"));
+        assert!(redacted_url.contains("mode=caller"));
+        assert!(redacted_url.contains("latency=200000"));
+
+        let stderr_line = format!("[srt @ 0x1] Connection failed for {srt_url}: I/O error");
+        let target = ReconnectTarget {
+            protocol: IngestProtocol::Srt,
+            ingest_url: srt_url.to_owned(),
+            stream_key: StreamSecretKey::new(""),
+            simulcast_targets: Vec::new(),
+            bitrate_kbps: 6_000,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            program_mix: false,
+            audio_device: None,
+        };
+        let scrubbed_stderr = target.redact_text(&stderr_line);
+        assert!(!scrubbed_stderr.contains("s3cr3tPass!"));
+        assert!(!scrubbed_stderr.contains("#!::r=live/ch1,m=publish"));
+        assert!(scrubbed_stderr.contains(REDACTED_SECRET_PLACEHOLDER));
+
+        // Debug representation of ReconnectTarget must never leak SRT credentials.
+        let dbg = format!("{target:?}");
+        assert!(!dbg.contains("s3cr3tPass!"));
+        assert!(!dbg.contains("#!::r=live/ch1,m=publish"));
+
+        // StreamStatusDto exposes `protocol: "srt"` and redacts `ingest_url`.
+        let mut proc = TwitchStreamProcess::new();
+        proc.protocol = IngestProtocol::Srt;
+        proc.ingest_url = srt_url.to_owned();
+        let dto = proc.status_dto();
+        assert_eq!(dto.protocol, "srt");
+        assert_eq!(dto.simulcast_count, 0);
+        assert!(!dto.ingest_url.contains("s3cr3tPass!"));
+        assert!(!dto.ingest_url.contains("#!::r=live/ch1,m=publish"));
+        assert!(dto.ingest_url.contains("passphrase=[REDACTED]"));
+        assert!(dto.ingest_url.contains("streamid=[REDACTED]"));
+    }
+
+    #[test]
+    fn simulcast_tee_muxer_combines_mixed_rtmps_and_srt_targets_with_onfail_ignore() {
+        let primary_key = StreamSecretKey::new("live_twitch_primary_secret");
+        let youtube_target = "rtmps://a.rtmp.youtube.com/live2/yt-secret-key-999".to_owned();
+        let srt_target =
+            "srt://backup.example.com:9001?passphrase=srtBackupSecret&streamid=live/bkp".to_owned();
+        let simulcast_list = vec![youtube_target.clone(), srt_target.clone()];
+
+        let args = build_stream_ffmpeg_args(
+            "rtmps://live.twitch.tv/app/",
+            &primary_key,
+            6_000,
+            1920,
+            1080,
+            60,
+            None,
+            Some(&simulcast_list),
+        )
+        .unwrap();
+
+        // Single-encode `-f tee` requires `-flags +global_header` and must not emit standalone `-f flv`.
+        assert!(args.windows(2).any(|w| w == ["-flags", "+global_header"]));
+        assert!(args.windows(2).any(|w| w == ["-f", "tee"]));
+        assert!(!args.windows(2).any(|w| w == ["-f", "flv"]));
+        assert!(!args.windows(2).any(|w| w == ["-f", "mpegts"]));
+
+        let expected_tee = format!(
+            "[f=flv:onfail=ignore]rtmps://live.twitch.tv/app/live_twitch_primary_secret|\
+             [f=flv:onfail=ignore]{youtube_target}|\
+             [f=mpegts:onfail=ignore]{srt_target}"
+        );
+        assert_eq!(args.last().map(String::as_str), Some(expected_tee.as_str()));
+
+        // Verify ReconnectTarget preserves protocol & simulcast targets and redacts all secrets.
+        let validated_simulcast = validate_simulcast_targets(Some(&simulcast_list)).unwrap();
+        let config = build_validated_endpoint_config(
+            "rtmps://live.twitch.tv/app",
+            primary_key.clone(),
+            6_000,
+        )
+        .unwrap();
+        let mut streamer = BroadcastStreamer::new(config).unwrap();
+        streamer.start().unwrap();
+        streamer.on_connected(1_000).unwrap();
+
+        let mut proc = TwitchStreamProcess::new();
+        proc.protocol = IngestProtocol::Rtmps;
+        proc.simulcast_count = validated_simulcast.len();
+        proc.lifecycle = StreamLifecycle::Live {
+            streamer,
+            transport: StreamTransport::ProgramMixPending(PendingProgramMix {
+                ffmpeg: PathBuf::from("/nonexistent/ffmpeg"),
+                output_args: vec![],
+                fps: 60,
+            }),
+            frames_pushed: 5,
+            target: ReconnectTarget {
+                protocol: IngestProtocol::Rtmps,
+                ingest_url: "rtmps://live.twitch.tv/app".to_owned(),
+                stream_key: primary_key,
+                simulcast_targets: validated_simulcast,
+                bitrate_kbps: 6_000,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                program_mix: true,
+                audio_device: None,
+            },
+        };
+        assert_eq!(proc.status_dto().simulcast_count, 2);
+
+        // Transport failure redacts primary key, YouTube key, and SRT passphrase/streamid.
+        let raw_err = format!(
+            "tee error: rtmps://live.twitch.tv/app/live_twitch_primary_secret | {youtube_target} | {srt_target}"
+        );
+        let redacted = proc.handle_transport_failure_at(10_000, &raw_err);
+        assert!(!redacted.contains("live_twitch_primary_secret"));
+        assert!(!redacted.contains("yt-secret-key-999"));
+        assert!(!redacted.contains("srtBackupSecret"));
+        assert!(!redacted.contains("live/bkp"));
+
+        // Reconnect respawn preserves protocol and all simulcast targets.
+        proc.poll_child_health_at(11_000, |target| {
+            assert_eq!(target.protocol, IngestProtocol::Rtmps);
+            assert_eq!(target.simulcast_targets.len(), 2);
+            assert_eq!(target.simulcast_targets[0].protocol, IngestProtocol::Rtmps);
+            assert_eq!(target.simulcast_targets[1].protocol, IngestProtocol::Srt);
+            Ok(StreamTransport::ProgramMixPending(PendingProgramMix {
+                ffmpeg: PathBuf::from("/respawned/ffmpeg"),
+                output_args: vec![],
+                fps: target.fps,
+            }))
+        });
+        assert_eq!(proc.state_name(), "live");
+        assert_eq!(proc.status_dto().simulcast_count, 2);
+    }
+
+    #[test]
+    fn rejects_invalid_schemes_shell_metacharacters_and_excess_simulcast_targets() {
+        let invalid_urls = [
+            "file:///etc/passwd",
+            "http://live.twitch.tv/app",
+            "https://live.twitch.tv/app",
+            "ftp://example.com/live",
+            "pipe:0",
+            "rtmps://live.twitch.tv/app|rm -rf /",
+            "rtmps://live.twitch.tv/app;whoami",
+            "srt://ingest.example.com:9000?passphrase=$(id)",
+            "srt://ingest.example.com:9000`uname`",
+            "srt://ingest.example.com:9000[f=null]/dev/null",
+            "srt://ingest.example.com:9000 with space",
+            "srt://ingest.example.com:9000\nline2",
+            "srt://:9000",
+            "srt://ingest.example.com:0",
+            "srt://ingest.example.com:99999",
+            "",
+        ];
+        for bad in invalid_urls {
+            assert!(
+                validate_stream_url(bad).is_err(),
+                "expected invalid stream URL to be rejected: {bad:?}"
+            );
+        }
+
+        // More than MAX_SIMULCAST_TARGETS (3) must be rejected.
+        let four_targets = vec![
+            "rtmps://a.rtmp.youtube.com/live2/k1".to_owned(),
+            "rtmps://fa723fc1b171.global-contribute.live-video.net/app/k2".to_owned(),
+            "srt://ingest1.example.com:9000?passphrase=p1".to_owned(),
+            "srt://ingest2.example.com:9000?passphrase=p2".to_owned(),
+        ];
+        let err = validate_simulcast_targets(Some(&four_targets)).unwrap_err();
+        assert!(
+            err.contains("at most 3"),
+            "expected max-3 simulcast error, got: {err}"
+        );
+
+        // Exactly 3 valid targets must succeed.
+        let three_targets = &four_targets[..3];
+        let ok = validate_simulcast_targets(Some(three_targets)).unwrap();
+        assert_eq!(ok.len(), 3);
+
+        // Invalid scheme inside simulcast_targets is rejected cleanly.
+        let bad_simulcast = vec!["file:///tmp/evil.flv".to_owned()];
+        let bad_err = validate_simulcast_targets(Some(&bad_simulcast)).unwrap_err();
+        assert!(bad_err.contains("simulcast target #1"));
     }
 }

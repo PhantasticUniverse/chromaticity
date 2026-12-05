@@ -47,7 +47,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chromaticity_observability::catalog::{OscAdapterState, OscBindErrorReason, OscPacketOutcome};
-use midir::{MidiInput, MidiInputConnection};
+use midir::{MidiInput, MidiInputConnection, MidiOutput};
 
 use crate::defaults::{DEFAULT_MAX_SYSEX_BYTES, DEFAULT_QUEUE_DEPTH};
 use crate::messages::{MidiMessage, combine_14bit, parse};
@@ -78,6 +78,10 @@ pub const MIDI_CLIENT_NAME: &str = "chromaticity";
 /// pinned for the same operator-visibility reason as
 /// [`MIDI_CLIENT_NAME`].
 pub const MIDI_PORT_NAME_PREFIX: &str = "chromaticity-midi";
+
+/// Default midir output port name surfaced to the OS MIDI subsystem when
+/// sending controller LED feedback messages.
+pub const MIDI_OUTPUT_PORT_NAME: &str = "chromaticity-midi-out";
 
 /// Default 14-bit CC pairing window (50 ms).
 ///
@@ -183,6 +187,99 @@ pub fn list_devices() -> Result<Vec<MidiDeviceDescriptor>, MidiAdapterError> {
         })
         .collect();
     Ok(descriptors)
+}
+
+/// Enumerate the MIDI output port names currently visible to the host.
+///
+/// Gracefully returns an empty `Vec` on headless / CI hosts or when no MIDI
+/// output ports are available.
+#[must_use]
+pub fn list_output_devices() -> Vec<String> {
+    let output = match MidiOutput::new(MIDI_CLIENT_NAME) {
+        Ok(output) => output,
+        Err(_) => return Vec::new(),
+    };
+    let ports = output.ports();
+    ports
+        .iter()
+        .enumerate()
+        .map(|(idx, port)| {
+            output
+                .port_name(port)
+                .unwrap_or_else(|_| format!("Output Port {idx}"))
+        })
+        .collect()
+}
+
+/// Validate a 3-byte MIDI feedback message (`status >= 0x80`, `data1 <= 0x7F`,
+/// `data2 <= 0x7F`).
+pub fn validate_midi_feedback_bytes(status: u8, data1: u8, data2: u8) -> Result<[u8; 3], String> {
+    if status < 0x80 {
+        return Err(format!(
+            "invalid MIDI status byte 0x{status:02X}: expected >= 0x80"
+        ));
+    }
+    if data1 > 0x7F {
+        return Err(format!(
+            "invalid MIDI data1 byte 0x{data1:02X}: expected <= 0x7F"
+        ));
+    }
+    if data2 > 0x7F {
+        return Err(format!(
+            "invalid MIDI data2 byte 0x{data2:02X}: expected <= 0x7F"
+        ));
+    }
+    Ok([status, data1, data2])
+}
+
+/// Send a 3-byte MIDI feedback message (`[status, data1, data2]`) to a
+/// matching `midir::MidiOutput` port (or the first available output port when
+/// `port_name` is `None` or blank).
+///
+/// Returns:
+/// - `Err(...)` if the MIDI bytes fail validation (`status < 0x80`,
+///   `data1 > 0x7F`, or `data2 > 0x7F`).
+/// - `Ok(true)` if the message was transmitted to an output port.
+/// - `Ok(false)` if no matching output port exists or the host MIDI output
+///   subsystem is unavailable (never panics or errors on missing hardware).
+pub fn send_output_message(
+    port_name: Option<&str>,
+    status: u8,
+    data1: u8,
+    data2: u8,
+) -> Result<bool, String> {
+    let bytes = validate_midi_feedback_bytes(status, data1, data2)?;
+    let target_name = port_name.map(str::trim).filter(|s| !s.is_empty());
+
+    let output = match MidiOutput::new(MIDI_CLIENT_NAME) {
+        Ok(output) => output,
+        Err(_) => return Ok(false),
+    };
+    let ports = output.ports();
+    if ports.is_empty() {
+        return Ok(false);
+    }
+
+    let selected = if let Some(want) = target_name {
+        ports
+            .iter()
+            .find(|port| output.port_name(port).ok().as_deref() == Some(want))
+    } else {
+        ports.first()
+    };
+
+    let Some(port) = selected else {
+        return Ok(false);
+    };
+
+    let Ok(mut conn) = output.connect(port, MIDI_OUTPUT_PORT_NAME) else {
+        return Ok(false);
+    };
+
+    match conn.send(&bytes) {
+        Ok(()) => Ok(true),
+        Err(_) => Ok(false),
+    }
 }
 
 /// Owns a live midir [`MidiInputConnection`] for the duration of a
