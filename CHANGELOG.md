@@ -150,6 +150,12 @@ development. Highlights since initial scaffolding:
   `Import.svelte` `ImportJobState` and sequenced license inspection,
   `SceneCanvas.svelte` generation-guarded GPU fetches, and `syphonStore`
   `SyphonOutputState`.
+- Milestone 5d operator workflows: live `auto advance`, beat-quantized cueing
+  (`quantize to beat` aligned to `audioSnapshotStore` BPM), and `loop` toggles
+  wired from `Playlist.svelte` to `playlistStore` (retiring `(planned)` stubs),
+  Alt-click `clear_preset` on Perform's preset rail (`presetStore.clear()`),
+  and registered `clockSyncStore` (36 frontend state machines) surfacing live
+  24 PPQN MIDI Clock (`0xF8`) lock status in `MIDI.svelte` and `TopBar.svelte`.
 - Connection & Rig Setup Wizard (`setupWizardStore` + `SetupWizard.svelte`):
   goal-driven 6-profile onboarding modal registered in `overlayStack` and
   `diagnostics.ts`, with live empirical self-tests across Audio/DJ isolation,
