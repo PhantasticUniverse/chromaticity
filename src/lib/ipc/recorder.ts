@@ -38,19 +38,31 @@ export interface ReplaySaveResultDto {
   readonly duration_90khz: number;
 }
 
-export interface StartRecordingOptions {
+/** Optional broadcast quality and geometry overrides for local fMP4 recordings. */
+export interface RecordingQualityOptions {
+  readonly crf?: number;
+  readonly videoBitrateKbps?: number;
+  readonly audioBitrateKbps?: number;
   readonly width?: number;
   readonly height?: number;
+  readonly fps?: number;
 }
+
+/** Backward-compatible alias for {@link RecordingQualityOptions}. */
+export type StartRecordingOptions = RecordingQualityOptions;
 
 /** Start a crash-safe fMP4 recording session. Returns `null` outside Tauri. */
 export async function startRecording(
-  options?: StartRecordingOptions,
+  options?: RecordingQualityOptions,
 ): Promise<RecorderStatusDto | null> {
   try {
     const args: Record<string, number> = {};
     if (options?.width !== undefined) args.width = options.width;
     if (options?.height !== undefined) args.height = options.height;
+    if (options?.crf !== undefined) args.crf = options.crf;
+    if (options?.videoBitrateKbps !== undefined) args.videoBitrateKbps = options.videoBitrateKbps;
+    if (options?.audioBitrateKbps !== undefined) args.audioBitrateKbps = options.audioBitrateKbps;
+    if (options?.fps !== undefined) args.fps = options.fps;
     if (Object.keys(args).length > 0) {
       return await invoke<RecorderStatusDto>('start_recording', args);
     }

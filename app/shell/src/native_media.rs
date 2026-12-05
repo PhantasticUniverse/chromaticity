@@ -616,6 +616,19 @@ impl NativeWebcamCapture {
             .as_ref()
             .map(|(seq, size, bytes)| (*seq, *size, Arc::clone(bytes)))
     }
+
+    /// Construct a deterministic test double in `initial_state` without opening hardware.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn mock_with_state(device_index: u32, initial_state: MediaStreamState) -> Self {
+        Self {
+            device_index,
+            latest: Arc::new(Mutex::new(None)),
+            state: Arc::new(Mutex::new(initial_state)),
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+        }
+    }
 }
 
 impl Drop for NativeWebcamCapture {

@@ -120,10 +120,11 @@ pub enum RecorderSession {
     /// No recording active; retains the most recent muxer configuration for
     /// status snapshots and replay-buffer flushes.
     Idle { last_config: Fmp4MuxerConfig },
-    /// Active recording session owning both the fMP4 muxer and its exclusive sink.
+    /// Active recording session owning the fMP4 muxer, exclusive sink, and quality options.
     Recording {
         muxer: Box<Fmp4Muxer>,
         sink: RecordingSink,
+        quality: RecordingQualityOptions,
     },
 }
 
@@ -178,31 +179,141 @@ impl RecorderSession {
 /// carries exactly 1600 audio frames).
 pub const RECORDING_FPS: u32 = 30;
 
+/// Minimum allowed Constant Rate Factor for local recordings (highest quality).
+pub const MIN_RECORDING_CRF: u8 = 14;
+/// Maximum allowed Constant Rate Factor for local recordings (smallest file).
+pub const MAX_RECORDING_CRF: u8 = 35;
+/// Minimum allowed target video bitrate in kbps for local recordings.
+pub const MIN_RECORDING_VIDEO_BITRATE_KBPS: u32 = 1_000;
+/// Maximum allowed target video bitrate in kbps for local recordings.
+pub const MAX_RECORDING_VIDEO_BITRATE_KBPS: u32 = 50_000;
+/// Minimum allowed AAC audio bitrate in kbps for local recordings.
+pub const MIN_RECORDING_AUDIO_BITRATE_KBPS: u32 = 64;
+/// Maximum allowed AAC audio bitrate in kbps for local recordings.
+pub const MAX_RECORDING_AUDIO_BITRATE_KBPS: u32 = 320;
+/// Default AAC audio bitrate in kbps for local recordings.
+pub const DEFAULT_RECORDING_AUDIO_BITRATE_KBPS: u32 = 192;
+/// Minimum allowed output frame rate for local recordings.
+pub const MIN_RECORDING_FPS: u32 = 15;
+/// Maximum allowed output frame rate for local recordings.
+pub const MAX_RECORDING_FPS: u32 = 60;
+
+/// Optional broadcast quality and geometry overrides for local fMP4 recordings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordingQualityOptions {
+    /// Constant Rate Factor for quality-based H.264 encoding (clamped to `14..=35`).
+    pub crf: Option<u8>,
+    /// Target video bitrate in kbps (clamped to `1000..=50_000`).
+    pub video_bitrate_kbps: Option<u32>,
+    /// Target AAC audio bitrate in kbps (clamped to `64..=320`, default `192`).
+    pub audio_bitrate_kbps: Option<u32>,
+    /// Optional output video width in pixels.
+    pub width: Option<u32>,
+    /// Optional output video height in pixels.
+    pub height: Option<u32>,
+    /// Optional output frame rate in frames per second (clamped to `15..=60`, default `30`).
+    pub fps: Option<u32>,
+}
+
+impl RecordingQualityOptions {
+    /// Return a copy with all numeric quality knobs clamped to safe broadcast bounds.
+    #[must_use]
+    pub fn clamped(&self) -> Self {
+        Self {
+            crf: self
+                .crf
+                .map(|v| v.clamp(MIN_RECORDING_CRF, MAX_RECORDING_CRF)),
+            video_bitrate_kbps: self.video_bitrate_kbps.map(|v| {
+                v.clamp(
+                    MIN_RECORDING_VIDEO_BITRATE_KBPS,
+                    MAX_RECORDING_VIDEO_BITRATE_KBPS,
+                )
+            }),
+            audio_bitrate_kbps: self.audio_bitrate_kbps.map(|v| {
+                v.clamp(
+                    MIN_RECORDING_AUDIO_BITRATE_KBPS,
+                    MAX_RECORDING_AUDIO_BITRATE_KBPS,
+                )
+            }),
+            width: self.width,
+            height: self.height,
+            fps: self
+                .fps
+                .map(|v| v.clamp(MIN_RECORDING_FPS, MAX_RECORDING_FPS)),
+        }
+    }
+
+    /// Effective recording FPS after clamping, defaulting to [`RECORDING_FPS`].
+    #[must_use]
+    pub fn effective_fps(&self) -> u32 {
+        self.fps.map_or(RECORDING_FPS, |v| {
+            v.clamp(MIN_RECORDING_FPS, MAX_RECORDING_FPS)
+        })
+    }
+}
+
 /// How long `stop_recording` waits for ffmpeg to finalise the file.
 const RECORDING_FINISH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// ffmpeg codec / container arguments for a local recording to `path`:
 /// H.264 (VideoToolbox on macOS, libx264 elsewhere) and AAC in fragmented
 /// MP4, so a crash still leaves a playable file.
-fn recording_output_args(path: &Path) -> Vec<String> {
+fn recording_output_args(path: &Path, quality: &RecordingQualityOptions) -> Vec<String> {
+    let clamped = quality.clamped();
     let encoder = if cfg!(target_os = "macos") {
         "h264_videotoolbox"
     } else {
         "libx264"
     };
-    vec![
-        "-c:v".into(),
-        encoder.into(),
+    let mut args = vec!["-c:v".into(), encoder.into()];
+
+    if let Some(bitrate_kbps) = clamped.video_bitrate_kbps {
+        args.push("-b:v".into());
+        args.push(format!("{bitrate_kbps}k"));
+    }
+    if let Some(crf) = clamped.crf {
+        args.push("-crf".into());
+        args.push(crf.to_string());
+    }
+    match (clamped.width, clamped.height) {
+        (Some(w), Some(h)) => {
+            let safe_w = w.clamp(2, u32::from(u16::MAX));
+            let safe_h = h.clamp(2, u32::from(u16::MAX));
+            args.push("-vf".into());
+            args.push(format!("scale={safe_w}:{safe_h}"));
+        }
+        (Some(w), None) => {
+            let safe_w = w.clamp(2, u32::from(u16::MAX));
+            args.push("-vf".into());
+            args.push(format!("scale={safe_w}:-2"));
+        }
+        (None, Some(h)) => {
+            let safe_h = h.clamp(2, u32::from(u16::MAX));
+            args.push("-vf".into());
+            args.push(format!("scale=-2:{safe_h}"));
+        }
+        (None, None) => {}
+    }
+    if let Some(fps) = clamped.fps {
+        args.push("-r".into());
+        args.push(fps.to_string());
+    }
+
+    let audio_kbps = clamped
+        .audio_bitrate_kbps
+        .unwrap_or(DEFAULT_RECORDING_AUDIO_BITRATE_KBPS);
+    args.extend([
         "-pix_fmt".into(),
         "yuv420p".into(),
         "-c:a".into(),
         "aac".into(),
         "-b:a".into(),
-        "192k".into(),
+        format!("{audio_kbps}k"),
         "-movflags".into(),
         "+frag_keyframe+empty_moov+default_base_moof".into(),
         path.display().to_string(),
-    ]
+    ]);
+    args
 }
 
 /// Monotonic counter used to disambiguate atomic temporary files within a process.
@@ -462,16 +573,17 @@ fn write_bytes_atomically(target_path: &Path, bytes: &[u8]) -> Result<(), String
 }
 
 /// Inner implementation for [`start_recording`], optionally backing the session
-/// with a real on-disk `.mp4` file under `data_dir/recordings/`.
-pub fn start_recording_to_dir_impl(
+/// with a real on-disk `.mp4` file under `data_dir/recordings/` and explicit
+/// broadcast quality overrides.
+pub fn start_recording_to_dir_with_options_impl(
     app: &AppState,
     data_dir: Option<&Path>,
-    width: Option<u32>,
-    height: Option<u32>,
+    quality: RecordingQualityOptions,
 ) -> Result<RecorderStatusDto, String> {
     let default_cfg = Fmp4MuxerConfig::default();
-    let resolved_width = validate_dimension("width", width, default_cfg.width)?;
-    let resolved_height = validate_dimension("height", height, default_cfg.height)?;
+    let resolved_width = validate_dimension("width", quality.width, default_cfg.width)?;
+    let resolved_height = validate_dimension("height", quality.height, default_cfg.height)?;
+    let clamped_quality = quality.clamped();
 
     let mut session_guard = match app.recorder_session.lock() {
         Ok(g) => g,
@@ -538,6 +650,7 @@ pub fn start_recording_to_dir_impl(
     *session_guard = RecorderSession::Recording {
         muxer: Box::new(muxer),
         sink,
+        quality: clamped_quality,
     };
 
     let live = {
@@ -552,6 +665,25 @@ pub fn start_recording_to_dir_impl(
         Err(p) => p.into_inner(),
     };
     Ok(build_status_dto(&session_guard, &replay_guard, &live))
+}
+
+/// Inner implementation for [`start_recording`], optionally backing the session
+/// with a real on-disk `.mp4` file under `data_dir/recordings/`.
+pub fn start_recording_to_dir_impl(
+    app: &AppState,
+    data_dir: Option<&Path>,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<RecorderStatusDto, String> {
+    start_recording_to_dir_with_options_impl(
+        app,
+        data_dir,
+        RecordingQualityOptions {
+            width,
+            height,
+            ..RecordingQualityOptions::default()
+        },
+    )
 }
 
 /// Inner implementation for [`start_recording`] (in-memory muxer without disk path).
@@ -584,7 +716,10 @@ pub fn stop_recording_impl(app: &AppState) -> Result<RecorderStatusDto, String> 
         },
     );
 
-    let RecorderSession::Recording { mut muxer, sink } = prev else {
+    let RecorderSession::Recording {
+        mut muxer, sink, ..
+    } = prev
+    else {
         return Err(
             "invalid recorder state transition: cannot `begin_stop` from `idle`".to_string(),
         );
@@ -847,14 +982,33 @@ pub fn save_replay_buffer_impl(
 
 /// Start a crash-safe Fragmented MP4 recording session.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn start_recording(
     app: tauri::AppHandle,
     app_state: State<'_, AppState>,
     width: Option<u32>,
     height: Option<u32>,
+    crf: Option<u8>,
+    video_bitrate_kbps: Option<u32>,
+    audio_bitrate_kbps: Option<u32>,
+    fps: Option<u32>,
+    quality: Option<RecordingQualityOptions>,
 ) -> Result<RecorderStatusDto, String> {
     let data_dir = app.path().app_data_dir().ok();
-    start_recording_to_dir_impl(app_state.inner(), data_dir.as_deref(), width, height)
+    let base = quality.unwrap_or_default();
+    let resolved_quality = RecordingQualityOptions {
+        crf: crf.or(base.crf),
+        video_bitrate_kbps: video_bitrate_kbps.or(base.video_bitrate_kbps),
+        audio_bitrate_kbps: audio_bitrate_kbps.or(base.audio_bitrate_kbps),
+        width: width.or(base.width),
+        height: height.or(base.height),
+        fps: fps.or(base.fps),
+    };
+    start_recording_to_dir_with_options_impl(
+        app_state.inner(),
+        data_dir.as_deref(),
+        resolved_quality,
+    )
 }
 
 /// Stop the active Fragmented MP4 recording session and flush any buffered GOP.
@@ -905,7 +1059,7 @@ pub fn push_recorder_packet_impl(
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    if let RecorderSession::Recording { muxer, sink } = &mut *session_guard {
+    if let RecorderSession::Recording { muxer, sink, .. } = &mut *session_guard {
         if let Some(fragment) = muxer.push_packet(packet).map_err(|err| err.to_string())? {
             if let RecordingSink::RawFile { path, file } = sink {
                 file.write_all(&fragment).map_err(|err| {
@@ -958,6 +1112,7 @@ fn promote_raw_file_to_paced(
     let RecorderSession::Recording {
         mut muxer,
         sink: RecordingSink::RawFile { path, file },
+        quality,
     } = prev
     else {
         *session = prev;
@@ -967,11 +1122,12 @@ fn promote_raw_file_to_paced(
     // Close the raw fMP4 File handle before ffmpeg -y takes the path.
     drop(file);
 
+    let output_args = recording_output_args(&path, &quality);
     match crate::paced_encoder::PacedEncoder::start(
         ffmpeg_bin,
-        RECORDING_FPS,
+        quality.effective_fps(),
         &["-y".into(), "-loglevel".into(), "error".into()],
-        &recording_output_args(&path),
+        &output_args,
         broadcast_audio,
         first_jpeg,
     ) {
@@ -984,6 +1140,7 @@ fn promote_raw_file_to_paced(
                     encoder,
                     frames,
                 },
+                quality,
             };
             Ok(frames)
         }
@@ -1401,5 +1558,95 @@ mod tests {
         assert_eq!(app.inspect_state_machines_snapshot()["recorder"], "idle");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recording_output_args_default_preserves_legacy_flags() {
+        let path = Path::new("/tmp/default-recording.mp4");
+        let args = recording_output_args(path, &RecordingQualityOptions::default());
+        let expected_encoder = if cfg!(target_os = "macos") {
+            "h264_videotoolbox"
+        } else {
+            "libx264"
+        };
+        assert_eq!(
+            args,
+            vec![
+                "-c:v",
+                expected_encoder,
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-movflags",
+                "+frag_keyframe+empty_moov+default_base_moof",
+                "/tmp/default-recording.mp4",
+            ]
+        );
+    }
+
+    #[test]
+    fn recording_output_args_applies_custom_crf_bitrate_resolution_and_fps() {
+        let path = Path::new("/tmp/custom-recording.mp4");
+        let quality = RecordingQualityOptions {
+            crf: Some(20),
+            video_bitrate_kbps: Some(8_500),
+            audio_bitrate_kbps: Some(256),
+            width: Some(1920),
+            height: Some(1080),
+            fps: Some(60),
+        };
+        let args = recording_output_args(path, &quality);
+        assert!(args.windows(2).any(|w| w == ["-b:v", "8500k"]));
+        assert!(args.windows(2).any(|w| w == ["-crf", "20"]));
+        assert!(args.windows(2).any(|w| w == ["-vf", "scale=1920:1080"]));
+        assert!(args.windows(2).any(|w| w == ["-r", "60"]));
+        assert!(args.windows(2).any(|w| w == ["-b:a", "256k"]));
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("/tmp/custom-recording.mp4")
+        );
+        assert_eq!(quality.effective_fps(), 60);
+    }
+
+    #[test]
+    fn recording_output_args_clamps_out_of_range_quality_options() {
+        let path = Path::new("/tmp/clamped-recording.mp4");
+
+        // Below-minimum values clamp to safe lower bounds.
+        let low = RecordingQualityOptions {
+            crf: Some(1),
+            video_bitrate_kbps: Some(50),
+            audio_bitrate_kbps: Some(8),
+            width: Some(1280),
+            height: None,
+            fps: Some(2),
+        };
+        let low_args = recording_output_args(path, &low);
+        assert!(low_args.windows(2).any(|w| w == ["-crf", "14"]));
+        assert!(low_args.windows(2).any(|w| w == ["-b:v", "1000k"]));
+        assert!(low_args.windows(2).any(|w| w == ["-b:a", "64k"]));
+        assert!(low_args.windows(2).any(|w| w == ["-vf", "scale=1280:-2"]));
+        assert!(low_args.windows(2).any(|w| w == ["-r", "15"]));
+        assert_eq!(low.effective_fps(), 15);
+
+        // Above-maximum values clamp to safe upper bounds.
+        let high = RecordingQualityOptions {
+            crf: Some(99),
+            video_bitrate_kbps: Some(500_000),
+            audio_bitrate_kbps: Some(999),
+            width: None,
+            height: Some(720),
+            fps: Some(240),
+        };
+        let high_args = recording_output_args(path, &high);
+        assert!(high_args.windows(2).any(|w| w == ["-crf", "35"]));
+        assert!(high_args.windows(2).any(|w| w == ["-b:v", "50000k"]));
+        assert!(high_args.windows(2).any(|w| w == ["-b:a", "320k"]));
+        assert!(high_args.windows(2).any(|w| w == ["-vf", "scale=-2:720"]));
+        assert!(high_args.windows(2).any(|w| w == ["-r", "60"]));
+        assert_eq!(high.effective_fps(), 60);
     }
 }

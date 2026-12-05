@@ -820,13 +820,30 @@ struct CachedVideoLayer {
     texture: wgpu::Texture,
 }
 
+/// Maximum automatic hot-plug reconnect attempts before a webcam layer settles
+/// into [`WebcamLayerState::Failed`].
+const MAX_WEBCAM_RECONNECT_ATTEMPTS: u32 = 5;
+
+/// Base exponential backoff delay before the first webcam hot-plug reconnect attempt.
+const WEBCAM_RECONNECT_BASE_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Upper cap on exponential backoff delay between webcam hot-plug reconnect attempts.
+const WEBCAM_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(8);
+
 /// Explicit lifecycle state for a native `nokhwa` webcam Mix layer (milestone 4c-5).
 ///
 /// Replaces the 2-`Option` + sentinel (`last_seq: 0`, `size: (0, 0)`) struct so
-/// uninitialized textures and failed captures are distinct compile-time variants.
+/// uninitialized textures, hot-plug reconnect backoff, and failed captures are
+/// distinct compile-time variants.
 enum WebcamLayerState {
-    /// Opening the webcam device failed; avoids re-opening every 30 Hz tick until device changes.
+    /// Opening or reconnecting the webcam device failed; avoids re-opening every 30 Hz tick until device changes.
     Failed { device_index: u32 },
+    /// Capture stream faulted or reached EOF; waiting for bounded exponential backoff before retrying.
+    Reconnecting {
+        device_index: u32,
+        next_retry_at: Instant,
+        attempts: u32,
+    },
     /// Capture stream is open and waiting for its first frame.
     Opening {
         device_index: u32,
@@ -846,6 +863,7 @@ impl WebcamLayerState {
     fn device_index(&self) -> u32 {
         match self {
             Self::Failed { device_index }
+            | Self::Reconnecting { device_index, .. }
             | Self::Opening { device_index, .. }
             | Self::Streaming { device_index, .. } => *device_index,
         }
@@ -854,7 +872,134 @@ impl WebcamLayerState {
     fn texture(&self) -> Option<&wgpu::Texture> {
         match self {
             Self::Streaming { texture, .. } => Some(texture),
-            Self::Failed { .. } | Self::Opening { .. } => None,
+            Self::Failed { .. } | Self::Reconnecting { .. } | Self::Opening { .. } => None,
+        }
+    }
+}
+
+/// Compute bounded exponential backoff (`1s -> 2s -> 4s -> 8s`) for 1-indexed
+/// webcam reconnect attempt `attempts`.
+fn webcam_reconnect_backoff(attempts: u32) -> Duration {
+    let shift = attempts.saturating_sub(1).min(3);
+    let secs = WEBCAM_RECONNECT_BASE_BACKOFF
+        .as_secs()
+        .saturating_mul(1u64 << shift);
+    Duration::from_secs(secs).min(WEBCAM_RECONNECT_MAX_BACKOFF)
+}
+
+/// Return `true` when a native webcam stream has terminated unexpectedly and
+/// should enter hot-plug recovery.
+fn is_webcam_stream_disconnected(state: &crate::native_media::MediaStreamState) -> bool {
+    matches!(
+        state,
+        crate::native_media::MediaStreamState::Faulted(_)
+            | crate::native_media::MediaStreamState::Eof
+    )
+}
+
+/// Schedule the next [`WebcamLayerState::Reconnecting`] backoff step, or settle
+/// into [`WebcamLayerState::Failed`] once [`MAX_WEBCAM_RECONNECT_ATTEMPTS`] is exceeded.
+fn schedule_webcam_reconnect(
+    device_index: u32,
+    prior_attempts: u32,
+    now: Instant,
+) -> WebcamLayerState {
+    let next_attempts = prior_attempts.saturating_add(1);
+    if next_attempts > MAX_WEBCAM_RECONNECT_ATTEMPTS {
+        WebcamLayerState::Failed { device_index }
+    } else {
+        WebcamLayerState::Reconnecting {
+            device_index,
+            next_retry_at: now + webcam_reconnect_backoff(next_attempts),
+            attempts: next_attempts,
+        }
+    }
+}
+
+/// Advance one [`WebcamLayerState`] tick: monitors `Faulted`/`Eof` disconnects,
+/// drives bounded exponential-backoff hot-plug reconnection, and uploads new frames.
+fn advance_webcam_layer_state<FStart, FUpload>(
+    current: WebcamLayerState,
+    now: Instant,
+    start_capture: FStart,
+    mut upload_frame: FUpload,
+) -> WebcamLayerState
+where
+    FStart: FnOnce(u32) -> Result<crate::native_media::NativeWebcamCapture, String>,
+    FUpload: FnMut(Option<wgpu::Texture>, (u32, u32), (u32, u32), &[u8]) -> wgpu::Texture,
+{
+    match current {
+        WebcamLayerState::Failed { device_index } => WebcamLayerState::Failed { device_index },
+        WebcamLayerState::Reconnecting {
+            device_index,
+            next_retry_at,
+            attempts,
+        } => {
+            if now < next_retry_at {
+                WebcamLayerState::Reconnecting {
+                    device_index,
+                    next_retry_at,
+                    attempts,
+                }
+            } else {
+                match start_capture(device_index) {
+                    Ok(capture) => WebcamLayerState::Opening {
+                        device_index,
+                        capture,
+                    },
+                    Err(_) => schedule_webcam_reconnect(device_index, attempts, now),
+                }
+            }
+        }
+        WebcamLayerState::Opening {
+            device_index,
+            capture,
+        } => {
+            if is_webcam_stream_disconnected(&capture.state()) {
+                drop(capture);
+                schedule_webcam_reconnect(device_index, 0, now)
+            } else if let Some((seq, size, rgba)) = capture.latest() {
+                let texture = upload_frame(None, (0, 0), size, &rgba);
+                WebcamLayerState::Streaming {
+                    device_index,
+                    capture,
+                    last_seq: seq,
+                    size,
+                    texture,
+                }
+            } else {
+                WebcamLayerState::Opening {
+                    device_index,
+                    capture,
+                }
+            }
+        }
+        WebcamLayerState::Streaming {
+            device_index,
+            capture,
+            mut last_seq,
+            mut size,
+            mut texture,
+        } => {
+            if is_webcam_stream_disconnected(&capture.state()) {
+                drop(capture);
+                schedule_webcam_reconnect(device_index, 0, now)
+            } else {
+                if let Some((seq, next_size, rgba)) = capture.latest() {
+                    if seq != last_seq {
+                        texture = upload_frame(Some(texture), size, next_size, &rgba);
+                        size = next_size;
+                        last_seq = seq;
+                    }
+                }
+                WebcamLayerState::Streaming {
+                    device_index,
+                    capture,
+                    last_seq,
+                    size,
+                    texture,
+                }
+            }
         }
     }
 }
@@ -1188,65 +1333,24 @@ impl ProgramWorker {
                         self.webcam_layers.insert(layer.id.clone(), next_state);
                     }
                     if let Some(current) = self.webcam_layers.remove(&layer.id) {
-                        let updated = match current {
-                            WebcamLayerState::Failed { device_index } => {
-                                WebcamLayerState::Failed { device_index }
-                            }
-                            WebcamLayerState::Opening {
-                                device_index,
-                                capture,
-                            } => {
-                                if let Some((seq, size, rgba)) = capture.latest() {
-                                    let texture = create_layer_texture(
-                                        self.renderer.device(),
-                                        size,
+                        let renderer = &self.renderer;
+                        let updated = advance_webcam_layer_state(
+                            current,
+                            now,
+                            crate::native_media::NativeWebcamCapture::start,
+                            |existing, prev_size, next_size, rgba| {
+                                let tex = match existing {
+                                    Some(tex) if prev_size == next_size => tex,
+                                    _ => create_layer_texture(
+                                        renderer.device(),
+                                        next_size,
                                         "chromaticity-shell mix webcam layer",
-                                    );
-                                    upload_rgba(&self.renderer, &texture, size, &rgba);
-                                    WebcamLayerState::Streaming {
-                                        device_index,
-                                        capture,
-                                        last_seq: seq,
-                                        size,
-                                        texture,
-                                    }
-                                } else {
-                                    WebcamLayerState::Opening {
-                                        device_index,
-                                        capture,
-                                    }
-                                }
-                            }
-                            WebcamLayerState::Streaming {
-                                device_index,
-                                capture,
-                                mut last_seq,
-                                mut size,
-                                mut texture,
-                            } => {
-                                if let Some((seq, next_size, rgba)) = capture.latest() {
-                                    if seq != last_seq {
-                                        if size != next_size {
-                                            texture = create_layer_texture(
-                                                self.renderer.device(),
-                                                next_size,
-                                                "chromaticity-shell mix webcam layer",
-                                            );
-                                            size = next_size;
-                                        }
-                                        upload_rgba(&self.renderer, &texture, size, &rgba);
-                                        last_seq = seq;
-                                    }
-                                }
-                                WebcamLayerState::Streaming {
-                                    device_index,
-                                    capture,
-                                    last_seq,
-                                    size,
-                                    texture,
-                                }
-                            }
-                        };
+                                    ),
+                                };
+                                upload_rgba(renderer, &tex, next_size, rgba);
+                                tex
+                            },
+                        );
                         let ready = updated.texture().is_some();
                         self.webcam_layers.insert(layer.id.clone(), updated);
                         if ready {
@@ -1765,6 +1869,9 @@ mod tests {
     //! Evidence: EV-RENDER-CONFORMANCE (T2) — shell Mix program worker composites
     //! native scene layers and bridge mailboxes onto a shared GPU texture, enforces
     //! the 4-scene cap, and honours the stale-bridge hold/drop policy.
+    //! Evidence: EV-RENDER-CONFORMANCE (T1) — webcam hot-plug auto-recovery
+    //! transitions Faulted/Eof captures through bounded exponential backoff
+    //! (`1s -> 2s -> 4s -> 8s`) and settles to `Failed` after max attempts.
 
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -2239,5 +2346,150 @@ mod tests {
                 && px_purple[3] == 255,
             "red+blue dissolve must be purple (~128, 0, 128), got {px_purple:?}"
         );
+    }
+
+    #[test]
+    fn webcam_hot_plug_reconnect_backoff_and_max_attempts_settle_to_failed() {
+        use crate::native_media::{MediaStreamState, NativeWebcamCapture};
+
+        // Backoff schedule must follow 1s -> 2s -> 4s -> 8s (capped at 8s).
+        assert_eq!(super::webcam_reconnect_backoff(1), Duration::from_secs(1));
+        assert_eq!(super::webcam_reconnect_backoff(2), Duration::from_secs(2));
+        assert_eq!(super::webcam_reconnect_backoff(3), Duration::from_secs(4));
+        assert_eq!(super::webcam_reconnect_backoff(4), Duration::from_secs(8));
+        assert_eq!(super::webcam_reconnect_backoff(5), Duration::from_secs(8));
+        assert_eq!(super::webcam_reconnect_backoff(10), Duration::from_secs(8));
+
+        let t0 = Instant::now();
+        let faulted_capture = NativeWebcamCapture::mock_with_state(
+            2,
+            MediaStreamState::Faulted("usb camera unplugged".into()),
+        );
+        let opening = super::WebcamLayerState::Opening {
+            device_index: 2,
+            capture: faulted_capture,
+        };
+
+        // Opening(Faulted) must transition immediately to Reconnecting (attempt 1, +1s).
+        let mut state = super::advance_webcam_layer_state(
+            opening,
+            t0,
+            |_| unreachable!("must not start capture on initial fault transition"),
+            |_, _, _, _| unreachable!("must not upload on faulted stream"),
+        );
+        assert!(state.texture().is_none());
+        assert_eq!(state.device_index(), 2);
+
+        let expected_backoffs = [1u64, 2, 4, 8, 8];
+        let mut cursor = t0;
+        for (idx, &secs) in expected_backoffs.iter().enumerate() {
+            let expected_attempt = (idx as u32) + 1;
+            let expected_retry_at = cursor + Duration::from_secs(secs);
+            match &state {
+                super::WebcamLayerState::Reconnecting {
+                    device_index,
+                    next_retry_at,
+                    attempts,
+                } => {
+                    assert_eq!(*device_index, 2);
+                    assert_eq!(*attempts, expected_attempt);
+                    assert_eq!(*next_retry_at, expected_retry_at);
+                }
+                _ => panic!("expected Reconnecting on attempt {expected_attempt}"),
+            }
+
+            // Before next_retry_at, state must wait without invoking start_capture.
+            let before_due = expected_retry_at
+                .checked_sub(Duration::from_millis(10))
+                .unwrap_or(cursor);
+            state = super::advance_webcam_layer_state(
+                state,
+                before_due,
+                |_| unreachable!("must not retry before next_retry_at"),
+                |_, _, _, _| unreachable!(),
+            );
+            assert!(matches!(
+                state,
+                super::WebcamLayerState::Reconnecting { attempts, .. } if attempts == expected_attempt
+            ));
+
+            // At next_retry_at, a failed reconnect advances attempts (or settles to Failed on attempt 5).
+            cursor = expected_retry_at;
+            state = super::advance_webcam_layer_state(
+                state,
+                cursor,
+                |dev| {
+                    assert_eq!(dev, 2);
+                    Err("camera still disconnected".into())
+                },
+                |_, _, _, _| unreachable!(),
+            );
+        }
+
+        // After MAX_WEBCAM_RECONNECT_ATTEMPTS (5) failed retries, state settles to Failed.
+        assert!(matches!(
+            state,
+            super::WebcamLayerState::Failed { device_index: 2 }
+        ));
+
+        // Verify hot-plug recovery succeeds when camera returns before max attempts.
+        let eof_capture = NativeWebcamCapture::mock_with_state(0, MediaStreamState::Eof);
+        let reconnecting = super::advance_webcam_layer_state(
+            super::WebcamLayerState::Opening {
+                device_index: 0,
+                capture: eof_capture,
+            },
+            t0,
+            |_| unreachable!(),
+            |_, _, _, _| unreachable!(),
+        );
+        let recovered = super::advance_webcam_layer_state(
+            reconnecting,
+            t0 + Duration::from_secs(1),
+            |dev| {
+                assert_eq!(dev, 0);
+                Ok(NativeWebcamCapture::mock_with_state(
+                    dev,
+                    MediaStreamState::Running,
+                ))
+            },
+            |_, _, _, _| unreachable!(),
+        );
+        assert!(matches!(
+            recovered,
+            super::WebcamLayerState::Opening {
+                device_index: 0,
+                ..
+            }
+        ));
+
+        // When a GPU is available, also verify Streaming(Faulted) -> Reconnecting.
+        if let Ok(renderer) = MultipassRenderer::new() {
+            let tex = super::create_layer_texture(renderer.device(), (4, 4), "webcam-fault-test");
+            let streaming = super::WebcamLayerState::Streaming {
+                device_index: 1,
+                capture: NativeWebcamCapture::mock_with_state(
+                    1,
+                    MediaStreamState::Faulted("30 consecutive errors".into()),
+                ),
+                last_seq: 42,
+                size: (4, 4),
+                texture: tex,
+            };
+            let after_fault = super::advance_webcam_layer_state(
+                streaming,
+                t0,
+                |_| unreachable!(),
+                |_, _, _, _| unreachable!(),
+            );
+            assert!(matches!(
+                after_fault,
+                super::WebcamLayerState::Reconnecting {
+                    device_index: 1,
+                    attempts: 1,
+                    next_retry_at,
+                } if next_retry_at == t0 + Duration::from_secs(1)
+            ));
+        }
     }
 }
