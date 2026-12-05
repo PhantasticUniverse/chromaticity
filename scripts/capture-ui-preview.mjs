@@ -182,7 +182,7 @@ async function main() {
       console.log('Captured perform-console.png');
     }
 
-    // Stage Dock open on Author view
+    // Monitor Dock (formerly Stage Dock) open on Author view
     await send('Runtime.evaluate', {
       expression: `(() => {
         const btn = document.querySelector('button.sidebar-rail__btn[title="Author"]');
@@ -193,7 +193,10 @@ async function main() {
     const hasStage = await send('Runtime.evaluate', {
       expression: `(() => {
         const btns = Array.from(document.querySelectorAll('header button, .top-bar button'));
-        const btn = btns.find((b) => b.textContent?.trim().toUpperCase().includes('STAGE'));
+        const btn = btns.find((b) => {
+          const text = b.textContent?.trim().toUpperCase() ?? '';
+          return text.includes('MONITOR') || text.includes('STAGE');
+        });
         if (btn) { btn.click(); return true; }
         return false;
       })()`,
@@ -204,6 +207,40 @@ async function main() {
       const { data } = await send('Page.captureScreenshot', { format: 'png' });
       fs.writeFileSync(path.join(OUT_DIR, 'stage-dock.png'), Buffer.from(data, 'base64'));
       console.log('Captured stage-dock.png');
+    }
+
+    // Connection & Rig Setup Wizard modal opened from Settings -> Preferences
+    await send('Runtime.evaluate', {
+      expression: `(() => {
+        const btn = document.querySelector('button.sidebar-rail__btn[title="Settings"]');
+        if (btn) btn.click();
+      })()`,
+    });
+    await sleep(200);
+    await send('Runtime.evaluate', {
+      expression: `(() => {
+        const tabs = Array.from(document.querySelectorAll('button.app-shell__subtab'));
+        const t = tabs.find((b) => b.textContent?.trim() === 'Preferences');
+        if (t) t.click();
+      })()`,
+    });
+    await sleep(350);
+    const hasWizard = await send('Runtime.evaluate', {
+      expression: `(() => {
+        const btns = Array.from(document.querySelectorAll('button'));
+        const btn = btns.find((b) =>
+          (b.textContent?.trim().toLowerCase() ?? '').includes('setup wizard'),
+        );
+        if (btn) { btn.click(); return true; }
+        return false;
+      })()`,
+      returnByValue: true,
+    });
+    if (hasWizard?.result?.value) {
+      await sleep(450);
+      const { data } = await send('Page.captureScreenshot', { format: 'png' });
+      fs.writeFileSync(path.join(OUT_DIR, 'setup-wizard.png'), Buffer.from(data, 'base64'));
+      console.log('Captured setup-wizard.png');
     }
 
     ws.close();
