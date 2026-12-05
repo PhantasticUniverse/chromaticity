@@ -735,6 +735,29 @@ describe('Perform view', () => {
     expect(invokeMock).not.toHaveBeenCalledWith('recall_preset', { id: 5 });
   });
 
+  it('Alt-click on a preset slot dispatches clear_preset without recall or save', async () => {
+    const { getByLabelText } = render(Perform);
+    await flushMicrotasks();
+    const scenesPanel = getByLabelText('Scenes');
+    const rail = within(scenesPanel).getByRole('toolbar', { name: 'Scene panel mode' });
+    await fireEvent.click(within(rail).getByTitle('Presets'));
+    const presetRail = within(scenesPanel).getByRole('toolbar', { name: 'Preset slots' });
+    const slots = within(presetRail).getAllByRole('button');
+    invokeMock.mockClear();
+    const slot2 = slots[2];
+    expect(slot2).toBeDefined();
+    if (!slot2) return;
+    expect(slot2).toHaveAttribute(
+      'title',
+      'Recall preset 2 (Cmd/Ctrl-click to save · Alt-click to clear)',
+    );
+    await fireEvent.click(slot2, { altKey: true });
+    await flushMicrotasks();
+    expect(invokeMock).toHaveBeenCalledWith('clear_preset', { id: 2 });
+    expect(invokeMock).not.toHaveBeenCalledWith('recall_preset', { id: 2 });
+    expect(invokeMock).not.toHaveBeenCalledWith('save_preset', { id: 2 });
+  });
+
   it('reflects the engine active-preset read-back as the highlighted rail slot', async () => {
     // Engine reports active preset id 7 on the post-recall read-back.
     invokeMock.mockImplementation(async (cmd: string) => {

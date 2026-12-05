@@ -62,11 +62,14 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   //   - **OSC pill** — driven by the new `oscHealthStore` which polls
   //     the `osc_health_snapshot` Tauri command every 5 s (Wave 2.1
   //     D.3 shipped the command + bridge type).
+  import { untrack } from 'svelte';
+
   import Icon from './Icon.svelte';
   import { monitorIndexForDisplaySetting } from './ipc/output';
   import { fetchGpuRenderStatus } from './ipc/render';
   import { audioSnapshotStore } from './stores/audioSnapshot.svelte';
   import { bpmControlStore } from './stores/bpmControl.svelte';
+  import { clockSyncStore } from './stores/clockSync.svelte';
   import { djAutopilotStore } from './stores/djAutopilot.svelte';
   import { loadedSceneStore } from './stores/loadedScene.svelte';
   import { midiStore } from './stores/midiStore.svelte';
@@ -364,6 +367,17 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       stageOutputStatusStore.disarmGoLive();
     };
   });
+
+  // Share the single ref-counted MIDI Clock (0xF8) status polling loop.
+  $effect(() => {
+    const release = untrack(() => clockSyncStore.acquirePolling());
+    return () => {
+      release();
+    };
+  });
+
+  const midiClockLocked = $derived(clockSyncStore.isMidiClockLocked);
+  const midiClockBpm = $derived(clockSyncStore.bpm);
 
   async function handleOutputFullscreenClick(): Promise<void> {
     await stageOutputStatusStore.toggleOutputFullscreen();
@@ -713,6 +727,17 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           </div>
         {/if}
       </div>
+      {#if midiClockLocked}
+        <span
+          class="top-bar__midi-clk"
+          data-testid="top-bar-midi-clk"
+          title={`MIDI Clock (0xF8) locked at ${midiClockBpm.toFixed(1)} BPM`}
+          aria-label={`MIDI Clock locked at ${midiClockBpm.toFixed(1)} BPM`}
+        >
+          <span class="top-bar__midi-clk-dot" aria-hidden="true"></span>
+          <span>MIDI CLK</span>
+        </span>
+      {/if}
       <span class="top-bar__transport-vu" data-testid="top-bar-vu" aria-label="Audio meter">
         <VuStereo width={60} />
       </span>
@@ -1426,6 +1451,32 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   .top-bar__transport-vu {
     display: inline-flex;
     align-items: center;
+  }
+
+  .top-bar__midi-clk {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px;
+    background: var(--color-bg-3);
+    border: 1px solid var(--color-signal-cyan);
+    border-radius: var(--radius-xs);
+    font-family: var(--font-family-mono);
+    font-size: var(--font-size-body-xs);
+    font-weight: 700;
+    line-height: 1.2;
+    letter-spacing: 0.06em;
+    color: var(--color-text-0);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .top-bar__midi-clk-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--color-signal-cyan);
+    flex-shrink: 0;
   }
 
   .top-bar__rec {

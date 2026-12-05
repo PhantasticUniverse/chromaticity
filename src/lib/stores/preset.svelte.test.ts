@@ -129,6 +129,46 @@ describe('presetStore', () => {
     expect(presetStore.activeId).toBeNull();
   });
 
+  it('clear() invokes clear_preset with id then refreshes activeId', async () => {
+    const calls: Array<[string, unknown]> = [];
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      calls.push([cmd, args]);
+      if (cmd === 'save_preset') return undefined;
+      if (cmd === 'clear_preset') return true;
+      if (cmd === 'active_preset') {
+        return calls.some(([c]) => c === 'clear_preset') ? null : 6;
+      }
+      throw new Error(`unhandled-${cmd}`);
+    });
+    const { presetStore } = await import('./preset.svelte');
+    presetStore.reset();
+
+    await presetStore.save(6);
+    expect(presetStore.activeId).toBe(6);
+
+    calls.length = 0;
+    await presetStore.clear(6);
+
+    expect(calls.length).toBe(2);
+    expect(calls[0]).toEqual(['clear_preset', { id: 6 }]);
+    expect(calls[1]?.[0]).toBe('active_preset');
+    expect(presetStore.activeId).toBeNull();
+    expect(presetStore.phase).toBe('idle');
+  });
+
+  it('clear() swallows invoke rejection and leaves activeId unchanged', async () => {
+    invokeMock.mockResolvedValueOnce(4);
+    const { presetStore } = await import('./preset.svelte');
+    presetStore.reset();
+    await presetStore.refresh();
+    expect(presetStore.activeId).toBe(4);
+
+    invokeMock.mockRejectedValueOnce(new Error('not running in tauri'));
+    await expect(presetStore.clear(4)).resolves.toBeUndefined();
+    expect(presetStore.activeId).toBe(4);
+    expect(presetStore.phase).toBe('idle');
+  });
+
   it('reset() returns activeId to the baseline null', async () => {
     invokeMock.mockResolvedValueOnce(9);
     const { presetStore } = await import('./preset.svelte');

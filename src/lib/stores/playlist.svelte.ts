@@ -6,6 +6,7 @@
 // auto-advance playback engine with scene switching via `loadedSceneStore`,
 // cue-list persistence, shuffle selection, and diagnostics registration.
 
+import { audioSnapshotStore } from './audioSnapshot.svelte';
 import { fetchBundledSceneCards } from './library';
 import { loadedSceneStore } from './loadedScene.svelte';
 import { resolveSetlistRowToSceneId } from '../data/perform-setlist-resolver';
@@ -35,6 +36,7 @@ export interface PlaylistPlayOptions {
   readonly playlistId?: string;
   readonly cueIndex?: number;
   readonly autoAdvance?: boolean;
+  readonly quantizeToBeat?: boolean;
   readonly loop?: boolean;
 }
 
@@ -42,6 +44,38 @@ type CueMap = Record<string, readonly CueFixture[]>;
 
 const DEFAULT_CUE_DURATION_MS = 180_000;
 const MIN_CUE_DURATION_MS = 1_000;
+
+/** Upper bound on beat-quantized cue-advance wait after cue duration expiry. */
+export const MAX_BEAT_QUANTIZE_WAIT_MS = 2_000;
+
+/**
+ * Compute milliseconds until the next beat boundary at `bpm` relative to `nowMs`.
+ * Returns `0` immediately when `bpm` is invalid or `<= 0`, and clamps waits to
+ * `<= MAX_BEAT_QUANTIZE_WAIT_MS`.
+ */
+export function computeBeatQuantizeWaitMs(
+  bpm: number | null | undefined,
+  nowMs = Date.now(),
+): number {
+  if (bpm === null || bpm === undefined || !Number.isFinite(bpm) || bpm <= 0) {
+    return 0;
+  }
+  const beatPeriodMs = 60_000 / bpm;
+  if (!Number.isFinite(beatPeriodMs) || beatPeriodMs <= 0) {
+    return 0;
+  }
+  const phaseMs = ((nowMs % beatPeriodMs) + beatPeriodMs) % beatPeriodMs;
+  if (phaseMs === 0) return 0;
+  const remainingMs = beatPeriodMs - phaseMs;
+  return Math.min(MAX_BEAT_QUANTIZE_WAIT_MS, Math.max(0, Math.round(remainingMs)));
+}
+
+function readLiveBpm(): number | null {
+  const snap = audioSnapshotStore.snapshot;
+  if (!snap || snap.bpm_availability !== 'Ready') return null;
+  if (!Number.isFinite(snap.bpm) || snap.bpm <= 0) return null;
+  return snap.bpm;
+}
 
 /**
  * Parse a `"MM:SS"` or `"HH:MM:SS"` cue duration string into milliseconds.
@@ -110,6 +144,9 @@ class PlaylistStore {
   /** Whether playback automatically advances to the next cue on duration expiry. */
   autoAdvance: boolean = $state(true);
 
+  /** Whether auto-advance aligns cue changes to the next detected audio beat boundary. */
+  quantizeToBeat: boolean = $state(false);
+
   /** Whether playback wraps back to the first cue after the final cue completes. */
   loop: boolean = $state(true);
 
@@ -117,6 +154,7 @@ class PlaylistStore {
   cuesByPlaylist: CueMap = $state(loadPersistedCues());
 
   #timer: ReturnType<typeof setTimeout> | null = null;
+  #awaitingBeatQuantize = false;
 
   cuesFor(playlistId: string): readonly CueFixture[] {
     return this.cuesByPlaylist[playlistId] ?? [];
@@ -193,10 +231,40 @@ class PlaylistStore {
     }
   }
 
+  setAutoAdvance(enabled: boolean): void {
+    this.autoAdvance = enabled;
+    if (!enabled) {
+      this.#clearTimer();
+      return;
+    }
+    if (this.playback === 'playing' && this.#timer === null) {
+      const cues = this.cuesFor(this.activePlaylistId);
+      const current = cues.find((c) => c.index === this.activeCueIndex) ?? cues[0];
+      if (current) {
+        this.#scheduleNextCue(current);
+      }
+    }
+  }
+
+  setQuantizeToBeat(enabled: boolean): void {
+    this.quantizeToBeat = enabled;
+    if (!enabled && this.#awaitingBeatQuantize) {
+      this.#clearTimer();
+      if (this.playback === 'playing' && this.autoAdvance) {
+        this.#advanceToNextCue();
+      }
+    }
+  }
+
+  setLoop(enabled: boolean): void {
+    this.loop = enabled;
+  }
+
   play(options?: PlaylistPlayOptions): void {
     if (options?.playlistId !== undefined) this.activePlaylistId = options.playlistId;
     if (options?.cueIndex !== undefined) this.activeCueIndex = options.cueIndex;
     if (options?.autoAdvance !== undefined) this.autoAdvance = options.autoAdvance;
+    if (options?.quantizeToBeat !== undefined) this.quantizeToBeat = options.quantizeToBeat;
     if (options?.loop !== undefined) this.loop = options.loop;
 
     this.playback = 'playing';
@@ -229,6 +297,7 @@ class PlaylistStore {
     this.activePlaylistId = 'festival-set-dusk';
     this.activeCueIndex = 1;
     this.autoAdvance = true;
+    this.quantizeToBeat = false;
     this.loop = true;
     this.cuesByPlaylist = defaultCueMap();
     if (typeof localStorage !== 'undefined') {
@@ -245,6 +314,35 @@ class PlaylistStore {
       clearTimeout(this.#timer);
       this.#timer = null;
     }
+    this.#awaitingBeatQuantize = false;
+  }
+
+  #advanceToNextCue(): void {
+    const cues = this.cuesFor(this.activePlaylistId);
+    if (cues.length === 0) {
+      this.pause();
+      return;
+    }
+
+    const pos = cues.findIndex((c) => c.index === this.activeCueIndex);
+    const nextPos = pos >= 0 ? pos + 1 : 0;
+    if (nextPos < cues.length) {
+      const nextCue = cues[nextPos];
+      if (!nextCue) return;
+      this.activeCueIndex = nextCue.index;
+      void this.advance(1);
+      void this.loadCueScene(nextCue);
+      this.#scheduleNextCue(nextCue);
+    } else if (this.loop) {
+      const firstCue = cues[0];
+      if (!firstCue) return;
+      this.activeCueIndex = firstCue.index;
+      void this.advance(1);
+      void this.loadCueScene(firstCue);
+      this.#scheduleNextCue(firstCue);
+    } else {
+      this.pause();
+    }
   }
 
   #scheduleNextCue(current: CueFixture): void {
@@ -254,33 +352,23 @@ class PlaylistStore {
     const delayMs = parseCueDurationMs(current.duration);
     this.#timer = setTimeout(() => {
       this.#timer = null;
-      if (this.playback !== 'playing') return;
+      if (this.playback !== 'playing' || !this.autoAdvance) return;
 
-      const cues = this.cuesFor(this.activePlaylistId);
-      if (cues.length === 0) {
-        this.pause();
-        return;
+      if (this.quantizeToBeat) {
+        const quantizeWaitMs = computeBeatQuantizeWaitMs(readLiveBpm(), Date.now());
+        if (quantizeWaitMs > 0) {
+          this.#awaitingBeatQuantize = true;
+          this.#timer = setTimeout(() => {
+            this.#timer = null;
+            this.#awaitingBeatQuantize = false;
+            if (this.playback !== 'playing' || !this.autoAdvance) return;
+            this.#advanceToNextCue();
+          }, quantizeWaitMs);
+          return;
+        }
       }
 
-      const pos = cues.findIndex((c) => c.index === this.activeCueIndex);
-      const nextPos = pos >= 0 ? pos + 1 : 0;
-      if (nextPos < cues.length) {
-        const nextCue = cues[nextPos];
-        if (!nextCue) return;
-        this.activeCueIndex = nextCue.index;
-        void this.advance(1);
-        void this.loadCueScene(nextCue);
-        this.#scheduleNextCue(nextCue);
-      } else if (this.loop) {
-        const firstCue = cues[0];
-        if (!firstCue) return;
-        this.activeCueIndex = firstCue.index;
-        void this.advance(1);
-        void this.loadCueScene(firstCue);
-        this.#scheduleNextCue(firstCue);
-      } else {
-        this.pause();
-      }
+      this.#advanceToNextCue();
     }, delayMs);
   }
 
@@ -302,6 +390,7 @@ registerStateMachine('playlist', () => ({
   activePlaylistId: playlistStore.activePlaylistId,
   activeCueIndex: playlistStore.activeCueIndex,
   autoAdvance: playlistStore.autoAdvance,
+  quantizeToBeat: playlistStore.quantizeToBeat,
   loop: playlistStore.loop,
   playlistCount: Object.keys(playlistStore.cuesByPlaylist).length,
 }));

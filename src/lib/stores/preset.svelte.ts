@@ -3,13 +3,14 @@
 //
 // Wave 2.1 Lane A.4 preset IPC consumer store. In-memory `$state`-
 // backed singleton wrapping the `recall_preset` + `active_preset` +
-// `save_preset` Tauri commands shipped by `app/shell/src/commands/preset.rs`,
-// with monotonic request sequencing and diagnostics registration (`preset`).
+// `save_preset` + `clear_preset` Tauri commands shipped by
+// `app/shell/src/commands/preset.rs`, with monotonic request sequencing
+// and diagnostics registration (`preset`).
 
 import type { PresetId } from '../ipc/bindings';
 import { registerStateMachine } from '../state/diagnostics';
 
-export type PresetStorePhase = 'idle' | 'loading' | 'recalling' | 'saving';
+export type PresetStorePhase = 'idle' | 'loading' | 'recalling' | 'saving' | 'clearing';
 
 class PresetStore {
   /** Active preset id reported by the engine, or `null` when none recalled. */
@@ -82,6 +83,33 @@ class PresetStore {
     try {
       const { invoke } = await import('@tauri-apps/api/core');
       await invoke<void>('save_preset', { id });
+      if (reqSeq !== this.#reqSeq) return;
+      const active = await invoke<PresetId | null>('active_preset');
+      if (reqSeq !== this.#reqSeq) return;
+      this.activeId = active;
+    } catch {
+      // Swallow — no Tauri runtime available; `activeId` stays at
+      // its previous value. Vite dev / vitest jsdom both hit this
+      // path by design.
+    } finally {
+      if (reqSeq === this.#reqSeq) {
+        this.phase = 'idle';
+      }
+    }
+  }
+
+  /**
+   * Milestone 5d — clear preset slot `id` via `clear_preset` and
+   * perform a post-commit `active_preset` read-back so `activeId`
+   * reflects the engine's updated active slot (e.g. `null` if the
+   * cleared slot was active).
+   */
+  async clear(id: PresetId): Promise<void> {
+    const reqSeq = ++this.#reqSeq;
+    this.phase = 'clearing';
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke<boolean>('clear_preset', { id });
       if (reqSeq !== this.#reqSeq) return;
       const active = await invoke<PresetId | null>('active_preset');
       if (reqSeq !== this.#reqSeq) return;

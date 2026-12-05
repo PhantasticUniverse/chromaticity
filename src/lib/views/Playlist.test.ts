@@ -13,7 +13,7 @@
 
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render } from '@testing-library/svelte';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import Playlist from './Playlist.svelte';
 import { PLAYLIST_CUES_STORAGE_KEY, playlistStore } from '../stores/playlist.svelte';
@@ -24,6 +24,7 @@ describe('Playlist view (W35 inspector edit-mode)', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     cleanup();
     playlistStore.reset();
   });
@@ -173,5 +174,61 @@ describe('Playlist view (W35 inspector edit-mode)', () => {
     expect(container.querySelectorAll('.playlist-view__cue-table tbody tr').length).toBe(10);
     await fireEvent.click(getByRole('button', { name: 'Confirm Delete' }));
     expect(container.querySelectorAll('.playlist-view__cue-table tbody tr').length).toBe(9);
+  });
+
+  it('M5d — auto advance, quantize to beat, and loop toggles are enabled, bound to playlistStore, and drop (planned)', async () => {
+    const { container, getByLabelText } = render(Playlist);
+    expect(container.textContent).not.toContain('(planned)');
+
+    const autoAdvanceToggle = getByLabelText('auto advance') as HTMLInputElement;
+    const quantizeToggle = getByLabelText('quantize to beat') as HTMLInputElement;
+    const loopToggle = getByLabelText('loop') as HTMLInputElement;
+
+    expect(autoAdvanceToggle).not.toBeDisabled();
+    expect(quantizeToggle).not.toBeDisabled();
+    expect(loopToggle).not.toBeDisabled();
+
+    // Baseline defaults from playlistStore.
+    expect(autoAdvanceToggle.checked).toBe(true);
+    expect(quantizeToggle.checked).toBe(false);
+    expect(loopToggle.checked).toBe(true);
+
+    await fireEvent.click(autoAdvanceToggle);
+    expect(playlistStore.autoAdvance).toBe(false);
+    expect(autoAdvanceToggle.checked).toBe(false);
+
+    await fireEvent.click(quantizeToggle);
+    expect(playlistStore.quantizeToBeat).toBe(true);
+    expect(quantizeToggle.checked).toBe(true);
+
+    await fireEvent.click(loopToggle);
+    expect(playlistStore.loop).toBe(false);
+    expect(loopToggle.checked).toBe(false);
+  });
+
+  it('M5d — Play passes live store automation flags and follows activeCueIndex on auto-advance', async () => {
+    vi.useFakeTimers();
+    playlistStore.saveCue('festival-set-dusk', 3, { duration: '00:02' });
+
+    const { container, getByLabelText, getByRole } = render(Playlist);
+    const quantizeToggle = getByLabelText('quantize to beat') as HTMLInputElement;
+    await fireEvent.click(quantizeToggle);
+    expect(playlistStore.quantizeToBeat).toBe(true);
+
+    await fireEvent.click(getByRole('button', { name: 'Play' }));
+    expect(playlistStore.playback).toBe('playing');
+    expect(playlistStore.activeCueIndex).toBe(3);
+    expect(playlistStore.autoAdvance).toBe(true);
+    expect(playlistStore.quantizeToBeat).toBe(true);
+    expect(playlistStore.loop).toBe(true);
+
+    const rows = container.querySelectorAll('.playlist-view__cue-table tbody tr');
+    expect(rows[2]).toHaveAttribute('data-playing', 'true');
+
+    // No live BPM snapshot -> falls back to raw 2s cue duration and advances to cue 4 ("Peak").
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(playlistStore.activeCueIndex).toBe(4);
+    expect((getByLabelText('Cue label') as HTMLInputElement).value).toBe('Peak');
+    expect(rows[3]).toHaveAttribute('data-playing', 'true');
   });
 });

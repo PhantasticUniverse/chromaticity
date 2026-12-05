@@ -29,6 +29,7 @@ describe('playlistStore', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -114,16 +115,180 @@ describe('playlistStore', () => {
     expect(playlistStore.position).toBe(0);
   });
 
-  it('reset() returns position to the baseline zero', async () => {
+  it('reset() returns position and automation flags to baseline and clears timers', async () => {
+    vi.useFakeTimers();
     invokeMock.mockResolvedValueOnce(8);
     const { playlistStore } = await import('./playlist.svelte');
     playlistStore.reset();
     await playlistStore.refresh();
     expect(playlistStore.position).toBe(8);
 
+    playlistStore.saveCue('festival-set-dusk', 1, { duration: '00:02' });
+    playlistStore.setQuantizeToBeat(true);
+    playlistStore.setLoop(false);
+    playlistStore.play({ cueIndex: 1, autoAdvance: true });
+
     playlistStore.reset();
 
     expect(playlistStore.position).toBe(0);
+    expect(playlistStore.playback).toBe('stopped');
+    expect(playlistStore.autoAdvance).toBe(true);
+    expect(playlistStore.quantizeToBeat).toBe(false);
+    expect(playlistStore.loop).toBe(true);
+
+    // Pending timer must have been cancelled on reset.
+    vi.advanceTimersByTime(5_000);
+    expect(playlistStore.activeCueIndex).toBe(1);
+    expect(playlistStore.playback).toBe('stopped');
+  });
+
+  it('setAutoAdvance(false) cancels pending timer while keeping playback playing, and setAutoAdvance(true) reschedules', async () => {
+    vi.useFakeTimers();
+    const { playlistStore } = await import('./playlist.svelte');
+    playlistStore.reset();
+    playlistStore.saveCue('festival-set-dusk', 1, { duration: '00:02' });
+
+    playlistStore.play({ cueIndex: 1, autoAdvance: true });
+    expect(playlistStore.playback).toBe('playing');
+    expect(playlistStore.activeCueIndex).toBe(1);
+
+    playlistStore.setAutoAdvance(false);
+    expect(playlistStore.autoAdvance).toBe(false);
+    expect(playlistStore.playback).toBe('playing');
+
+    vi.advanceTimersByTime(5_000);
+    expect(playlistStore.activeCueIndex).toBe(1);
+    expect(playlistStore.playback).toBe('playing');
+
+    playlistStore.setAutoAdvance(true);
+    expect(playlistStore.autoAdvance).toBe(true);
+    vi.advanceTimersByTime(2_000);
+    expect(playlistStore.activeCueIndex).toBe(2);
+
+    playlistStore.pause();
+  });
+
+  it('setQuantizeToBeat(true) aligns cue advance to the next beat boundary when BPM is ready', async () => {
+    vi.useFakeTimers();
+    // 120 BPM => 500 ms beat period. Starting at 10_150 ms + 2_000 ms cue
+    // expires at 12_150 ms, which is 350 ms before the 12_500 ms beat boundary.
+    vi.setSystemTime(10_150);
+
+    const { audioSnapshotStore } = await import('./audioSnapshot.svelte');
+    const { playlistStore } = await import('./playlist.svelte');
+    playlistStore.reset();
+    audioSnapshotStore.snapshot = {
+      bpm: 120,
+      bpm_availability: 'Ready',
+      rms: 0.4,
+      peak: 0.8,
+      fft_bands: [0, 0, 0, 0, 0, 0, 0, 0],
+      fft_availability: 'Ready',
+      degraded: false,
+    };
+    playlistStore.saveCue('festival-set-dusk', 1, { duration: '00:02' });
+    playlistStore.setQuantizeToBeat(true);
+    playlistStore.play({ cueIndex: 1, autoAdvance: true });
+
+    // Cue duration expires at 2_000 ms, but beat boundary is 350 ms away.
+    vi.advanceTimersByTime(2_000);
+    expect(playlistStore.activeCueIndex).toBe(1);
+
+    vi.advanceTimersByTime(349);
+    expect(playlistStore.activeCueIndex).toBe(1);
+
+    vi.advanceTimersByTime(1);
+    expect(playlistStore.activeCueIndex).toBe(2);
+
+    playlistStore.pause();
+    audioSnapshotStore.snapshot = null;
+  });
+
+  it('setQuantizeToBeat(true) falls back immediately to raw duration when BPM is 0 or unavailable', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(10_150);
+
+    const { audioSnapshotStore } = await import('./audioSnapshot.svelte');
+    const { playlistStore } = await import('./playlist.svelte');
+    playlistStore.reset();
+    audioSnapshotStore.snapshot = {
+      bpm: 0,
+      bpm_availability: 'Ready',
+      rms: 0,
+      peak: 0,
+      fft_bands: [0, 0, 0, 0, 0, 0, 0, 0],
+      fft_availability: 'Ready',
+      degraded: false,
+    };
+    playlistStore.saveCue('festival-set-dusk', 1, { duration: '00:02' });
+    playlistStore.setQuantizeToBeat(true);
+    playlistStore.play({ cueIndex: 1, autoAdvance: true });
+
+    vi.advanceTimersByTime(2_000);
+    expect(playlistStore.activeCueIndex).toBe(2);
+
+    playlistStore.pause();
+    audioSnapshotStore.snapshot = null;
+  });
+
+  it('setLoop(false) pauses after the final cue whereas setLoop(true) wraps to cue 1', async () => {
+    vi.useFakeTimers();
+    const { playlistStore } = await import('./playlist.svelte');
+    playlistStore.reset();
+    const cues = playlistStore.cuesFor('festival-set-dusk');
+    const lastCue = cues[cues.length - 1];
+    expect(lastCue).toBeDefined();
+    if (!lastCue) return;
+    playlistStore.saveCue('festival-set-dusk', lastCue.index, { duration: '00:02' });
+
+    playlistStore.setLoop(true);
+    playlistStore.play({ cueIndex: lastCue.index, autoAdvance: true });
+    vi.advanceTimersByTime(2_000);
+    expect(playlistStore.playback).toBe('playing');
+    expect(playlistStore.activeCueIndex).toBe(cues[0]?.index);
+    playlistStore.pause();
+
+    playlistStore.setLoop(false);
+    playlistStore.play({ cueIndex: lastCue.index, autoAdvance: true });
+    vi.advanceTimersByTime(2_000);
+    expect(playlistStore.playback).toBe('stopped');
+    expect(playlistStore.activeCueIndex).toBe(lastCue.index);
+  });
+
+  it('registerStateMachine("playlist", ...) exposes quantizeToBeat alongside autoAdvance and loop', async () => {
+    const { playlistStore } = await import('./playlist.svelte');
+    const { inspectAllStateMachines } = await import('../state');
+    playlistStore.reset();
+
+    playlistStore.setAutoAdvance(false);
+    playlistStore.setQuantizeToBeat(true);
+    playlistStore.setLoop(false);
+
+    const snapshot = inspectAllStateMachines()['playlist'] as Record<string, unknown> | undefined;
+    expect(snapshot).toBeDefined();
+    expect(snapshot?.['autoAdvance']).toBe(false);
+    expect(snapshot?.['quantizeToBeat']).toBe(true);
+    expect(snapshot?.['loop']).toBe(false);
+  });
+});
+
+describe('computeBeatQuantizeWaitMs', () => {
+  it('computes bounded beat-boundary waits and falls back to 0 for invalid BPM', async () => {
+    const { computeBeatQuantizeWaitMs, MAX_BEAT_QUANTIZE_WAIT_MS } =
+      await import('./playlist.svelte');
+    // 120 BPM => 500 ms period.
+    expect(computeBeatQuantizeWaitMs(120, 1_000)).toBe(0);
+    expect(computeBeatQuantizeWaitMs(120, 1_150)).toBe(350);
+    expect(computeBeatQuantizeWaitMs(120, 1_499)).toBe(1);
+    // Very slow BPM (15 BPM => 4000 ms period) clamps to MAX_BEAT_QUANTIZE_WAIT_MS.
+    expect(computeBeatQuantizeWaitMs(15, 100)).toBe(MAX_BEAT_QUANTIZE_WAIT_MS);
+    // Invalid / non-positive BPM falls back immediately.
+    expect(computeBeatQuantizeWaitMs(0, 1_150)).toBe(0);
+    expect(computeBeatQuantizeWaitMs(-90, 1_150)).toBe(0);
+    expect(computeBeatQuantizeWaitMs(Number.NaN, 1_150)).toBe(0);
+    expect(computeBeatQuantizeWaitMs(Number.POSITIVE_INFINITY, 1_150)).toBe(0);
+    expect(computeBeatQuantizeWaitMs(null, 1_150)).toBe(0);
+    expect(computeBeatQuantizeWaitMs(undefined, 1_150)).toBe(0);
   });
 });
 

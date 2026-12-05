@@ -40,6 +40,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   // surface stubs; per the W13 comment block above, real persistence is
   // Phase-3 EV-PRESET-PLAYLIST. Switching cues discards in-progress
   // edits, mirroring the bundle's uncontrolled-input semantics.
+  import { untrack } from 'svelte';
+
   import { EMPTY_PLAYLIST_CUES } from '../data/empty-states';
   import {
     PLAYLISTS,
@@ -74,9 +76,6 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   // Default selection per the wireframe: row 3 ("First Drop") is the
   // highlighted cue and the inspector panel reflects its values.
   let selectedCueIndex = $state<number>(3);
-  let autoAdvance = $state(false);
-  let quantizeToBeat = $state(false);
-  let loop = $state(false);
   let cueDraft = $state<CueDraft | null>(null);
   let confirmDelete = $state(false);
 
@@ -122,6 +121,23 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     }
   });
 
+  // Follow the store's active cue while playback is running in the
+  // currently displayed playlist so timed auto-advance updates the
+  // highlighted row and inspector cleanly.
+  $effect(() => {
+    if (
+      playlistStore.playback === 'playing' &&
+      playlistStore.activePlaylistId === selectedPlaylistId
+    ) {
+      const activeIdx = playlistStore.activeCueIndex;
+      untrack(() => {
+        if (selectedCueIndex !== activeIdx) {
+          selectedCueIndex = activeIdx;
+        }
+      });
+    }
+  });
+
   function selectPlaylist(id: string): void {
     selectedPlaylistId = id;
     const nextCues = playlistStore.cuesFor(id);
@@ -137,7 +153,13 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }
 
   function togglePlayback(): void {
-    playlistStore.togglePlayback();
+    playlistStore.togglePlayback({
+      playlistId: selectedPlaylistId,
+      cueIndex: selectedCueIndex,
+      autoAdvance: playlistStore.autoAdvance,
+      quantizeToBeat: playlistStore.quantizeToBeat,
+      loop: playlistStore.loop,
+    });
   }
 
   function handleShuffle(): void {
@@ -261,7 +283,15 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         </thead>
         <tbody>
           {#each currentCues as cue (cue.index)}
-            <tr class:active={cue.index === selectedCueIndex} onclick={() => selectCue(cue.index)}>
+            <tr
+              class:active={cue.index === selectedCueIndex}
+              data-playing={isPlaying &&
+              playlistStore.activePlaylistId === selectedPlaylistId &&
+              cue.index === playlistStore.activeCueIndex
+                ? 'true'
+                : undefined}
+              onclick={() => selectCue(cue.index)}
+            >
               <td class="playlist-view__cue-index">{String(cue.index).padStart(2, '0')}</td>
               <!-- Wave 2.2 Lane R.1 — per-row procedural scene
                    thumbnail keyed off the cue's scene-name field.
@@ -421,26 +451,29 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       </form>
 
       <section class="playlist-view__toggles" aria-label="Playlist settings">
-        <label
-          class="playlist-view__toggle"
-          title="Planned — playlist auto-advance automation is not wired yet"
-        >
-          <input type="checkbox" bind:checked={autoAdvance} disabled />
-          <span>auto advance (planned)</span>
+        <label class="playlist-view__toggle">
+          <input
+            type="checkbox"
+            checked={playlistStore.autoAdvance}
+            onchange={(e) => playlistStore.setAutoAdvance(e.currentTarget.checked)}
+          />
+          <span>auto advance</span>
         </label>
-        <label
-          class="playlist-view__toggle"
-          title="Planned — playlist beat-quantized cueing is not wired yet"
-        >
-          <input type="checkbox" bind:checked={quantizeToBeat} disabled />
-          <span>quantize to beat (planned)</span>
+        <label class="playlist-view__toggle">
+          <input
+            type="checkbox"
+            checked={playlistStore.quantizeToBeat}
+            onchange={(e) => playlistStore.setQuantizeToBeat(e.currentTarget.checked)}
+          />
+          <span>quantize to beat</span>
         </label>
-        <label
-          class="playlist-view__toggle"
-          title="Planned — playlist looping automation is not wired yet"
-        >
-          <input type="checkbox" bind:checked={loop} disabled />
-          <span>loop (planned)</span>
+        <label class="playlist-view__toggle">
+          <input
+            type="checkbox"
+            checked={playlistStore.loop}
+            onchange={(e) => playlistStore.setLoop(e.currentTarget.checked)}
+          />
+          <span>loop</span>
         </label>
       </section>
     {:else}

@@ -21,12 +21,14 @@ import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { invokeMock } = vi.hoisted(() => ({
+const { invokeMock, isTauriMock } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
+  isTauriMock: vi.fn<() => boolean>(() => false),
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: invokeMock,
+  isTauri: isTauriMock,
 }));
 
 import MIDI from './MIDI.svelte';
@@ -46,6 +48,7 @@ import {
 } from '../data/midi-fixtures';
 import type { MidiDevicePayload } from '../ipc/bindings/MidiDevicePayload';
 import type { MidiLearnEventPayload } from '../ipc/bindings/MidiLearnEventPayload';
+import { clockSyncStore } from '../stores/clockSync.svelte';
 import { midiBindingsStore } from '../stores/midiBindings.svelte';
 import { midiLearnStore } from '../stores/midiLearn.svelte';
 import { midiStore } from '../stores/midiStore.svelte';
@@ -89,11 +92,14 @@ describe('MIDI view', () => {
     // deterministic.
     stubMatchMedia(true);
     invokeMock.mockReset();
+    isTauriMock.mockReset();
+    isTauriMock.mockReturnValue(false);
     // Default: live device enumeration returns the fixture-mirrored
     // payload so the Devices-tab row-count + toggle tests pass with the
     // pre-Lane-D.1 invariants. Per-test overrides (e.g. an empty-state
     // test) re-seed the mock before render.
     invokeMock.mockResolvedValue([...LIVE_DEVICES_FIXTURE]);
+    clockSyncStore.reset();
     midiStore.reset();
     midiBindingsStore.reset();
     midiLearnStore.machine = { kind: 'idle', lastCaptured: null, error: null };
@@ -1038,5 +1044,38 @@ describe('MIDI view', () => {
     expect(getByRole('button', { name: /Click to map/ }).getAttribute('aria-pressed')).toBe(
       'false',
     );
+  });
+
+  it('surfaces live 24 PPQN MIDI Clock (0xF8) telemetry when unlocked and locked', async () => {
+    const { getByTestId, unmount } = render(MIDI);
+    const pill = getByTestId('midi-clock-telemetry');
+    expect(pill).toHaveAttribute('data-clock-locked', 'false');
+    expect(getByTestId('midi-clock-source')).toHaveTextContent('Internal');
+    expect(getByTestId('midi-clock-bpm')).toHaveTextContent('Waiting for 0xF8');
+    unmount();
+
+    isTauriMock.mockReturnValue(true);
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'list_midi_devices') return Promise.resolve([...LIVE_DEVICES_FIXTURE]);
+      if (cmd === 'get_clock_sync_status') {
+        return Promise.resolve({
+          active_source: 'MidiClock',
+          bpm: 128.0,
+          beat_phase: 0.25,
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    const lockedRender = render(MIDI);
+    await waitFor(() => {
+      expect(lockedRender.getByTestId('midi-clock-telemetry')).toHaveAttribute(
+        'data-clock-locked',
+        'true',
+      );
+    });
+    expect(lockedRender.getByTestId('midi-clock-source')).toHaveTextContent('MIDI Clock');
+    expect(lockedRender.getByTestId('midi-clock-bpm')).toHaveTextContent('128.0 BPM');
+    clockSyncStore.reset();
   });
 });

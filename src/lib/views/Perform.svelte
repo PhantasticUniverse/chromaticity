@@ -334,15 +334,18 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   const PRESET_RAIL_IDS = Array.from({ length: 12 }, (_, i) => i);
 
   /**
-   * Wave 2.4 PERF.C — preset rail click handler. Plain click recalls
-   * the preset; Cmd-click (macOS) / Ctrl-click (Windows / Linux) saves
-   * the current control snapshot into the addressed slot. Mirrors the
-   * `SnapBar` 3-click convention (plain recall / Cmd save / Alt
-   * clear); the preset rail does not yet surface a clear action — that
-   * lands once the engine grows a `Command::PresetClear` variant in a
-   * future wave.
+   * Wave 2.4 PERF.C + Milestone 5d — preset rail click handler.
+   * Plain click recalls the preset; Cmd-click (macOS) / Ctrl-click
+   * (Windows / Linux) saves the current control snapshot into the
+   * addressed slot; Alt-click clears the slot via `clear_preset`.
+   * Mirrors the `SnapBar` 3-click convention (plain recall / Cmd save /
+   * Alt clear).
    */
   function selectPreset(id: number, event?: MouseEvent): void {
+    if (event?.altKey) {
+      void presetStore.clear(id);
+      return;
+    }
     if (event && (event.metaKey || event.ctrlKey)) {
       void presetStore.save(id);
       return;
@@ -1878,7 +1881,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
             class="btn btn--ghost preset-slot"
             class:preset-slot--active={activePresetId === presetId}
             aria-pressed={activePresetId === presetId ? 'true' : 'false'}
-            title={`Recall preset ${presetId} (Cmd/Ctrl-click to save current controls)`}
+            title={`Recall preset ${presetId} (Cmd/Ctrl-click to save · Alt-click to clear)`}
             onclick={(event: MouseEvent) => selectPreset(presetId, event)}
           >
             <span class="mono">{presetId}</span>

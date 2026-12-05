@@ -69,6 +69,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   //     button, BPM-source reorder, snap-mode separators all render
   //     via the W19 PR3 `Icon.svelte` primitive (`x` / `link` / `bang`
   //     / `settings` / `caret` / `chevron`) per `views/midi.jsx`.
+  import { untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
 
   import {
@@ -95,6 +96,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import Icon from '../Icon.svelte';
   import { setControl } from '../ipc';
   import type { ControlId } from '../ipc/bindings';
+  import { clockSyncStore } from '../stores/clockSync.svelte';
   import { loadedSceneStore } from '../stores/loadedScene.svelte';
   import { midiBindingsStore, type MidiControlBinding } from '../stores/midiBindings.svelte';
   import { midiLearnStore } from '../stores/midiLearn.svelte';
@@ -158,6 +160,23 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   // live IPC surface carries an MPE-config-seen flag per device. The
   // fixture-only `mpeWarned` field will retire when that lands.
   const mpeNotified = $derived(MIDI_DEVICES.some((d) => d.mpeWarned));
+
+  $effect(() => {
+    const release = untrack(() => clockSyncStore.acquirePolling());
+    return () => {
+      release();
+    };
+  });
+
+  const midiClockLocked = $derived(clockSyncStore.isMidiClockLocked);
+  const midiClockSourceLabel = $derived(
+    clockSyncStore.activeSource.toLowerCase().includes('midi')
+      ? 'MIDI Clock'
+      : clockSyncStore.activeSource,
+  );
+  const midiClockBpmLabel = $derived(
+    midiClockLocked ? `${clockSyncStore.bpm.toFixed(1)} BPM` : 'Waiting for 0xF8',
+  );
 
   $effect(() => {
     // Refresh on mount. The store swallows the no-Tauri-context
@@ -1245,6 +1264,22 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         </span>
       </header>
       <div class="midi__panel-body">
+        <div
+          class="midi__clock-status"
+          class:midi__clock-status--locked={midiClockLocked}
+          data-testid="midi-clock-telemetry"
+          data-clock-locked={midiClockLocked ? 'true' : 'false'}
+          aria-live="polite"
+        >
+          <span class="midi__clock-dot" aria-hidden="true"></span>
+          <span class="midi__clock-label mono">MIDI Clock (0xF8)</span>
+          <span class="midi__clock-source mono" data-testid="midi-clock-source">
+            {midiClockSourceLabel}
+          </span>
+          <span class="midi__clock-bpm mono" data-testid="midi-clock-bpm">
+            {midiClockBpmLabel}
+          </span>
+        </div>
         <p class="midi__panel-prose mono">
           Priority chain — first active source wins. Drag to reorder.
         </p>
@@ -2450,6 +2485,58 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     align-items: center;
     gap: var(--space-xs);
     flex-shrink: 0;
+  }
+
+  /* ---------------- MIDI Clock (0xF8) telemetry ------------------- */
+  .midi__clock-status {
+    display: flex;
+    align-items: center;
+    gap: var(--space-xs);
+    padding: 6px var(--space-sm);
+    margin-bottom: var(--space-xs);
+    background: var(--color-bg-3);
+    border: 1px solid var(--color-line-2);
+    border-radius: var(--radius-xs);
+    font-size: var(--font-size-caps-sm);
+    color: var(--color-text-1);
+  }
+  .midi__clock-status--locked {
+    border-color: var(--color-signal-cyan);
+    color: var(--color-text-0);
+  }
+  .midi__clock-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--color-text-3);
+    flex-shrink: 0;
+  }
+  .midi__clock-status--locked .midi__clock-dot {
+    background: var(--color-signal-cyan);
+    box-shadow: 0 0 6px var(--color-signal-cyan);
+  }
+  .midi__clock-label {
+    font-weight: 600;
+    color: var(--color-text-0);
+    white-space: nowrap;
+  }
+  .midi__clock-source {
+    padding: 1px 5px;
+    border-radius: var(--radius-xs);
+    background: var(--color-bg-2);
+    border: 1px solid var(--color-line-1);
+    color: var(--color-text-1);
+    white-space: nowrap;
+  }
+  .midi__clock-bpm {
+    margin-left: auto;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--color-text-2);
+    white-space: nowrap;
+  }
+  .midi__clock-status--locked .midi__clock-bpm {
+    color: var(--color-text-0);
   }
 
   /* ---------------- Shared utility -------------------------------- */

@@ -17,11 +17,13 @@
 
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render } from '@testing-library/svelte';
+import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { MidiDevicePayload, OscHealthSnapshot } from './ipc/bindings';
 import { audioSnapshotStore } from './stores/audioSnapshot.svelte';
 import { bpmControlStore } from './stores/bpmControl.svelte';
+import { clockSyncStore } from './stores/clockSync.svelte';
 import { djAutopilotStore } from './stores/djAutopilot.svelte';
 import { loadedSceneStore } from './stores/loadedScene.svelte';
 import { midiStore } from './stores/midiStore.svelte';
@@ -37,12 +39,15 @@ import TopBar from './TopBar.svelte';
 // observe the stores in their "no-data" baseline state; per-test
 // overrides via `invokeMock.mockResolvedValue(...)` exercise the live
 // branches.
-const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
+const { invokeMock, isTauriMock } = vi.hoisted(() => ({
+  invokeMock: vi.fn(),
+  isTauriMock: vi.fn<() => boolean>(() => false),
+}));
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: invokeMock,
-  // Browser-preview mode: the output IPC wrappers answer locally.
-  isTauri: () => false,
+  // Browser-preview mode by default: tests opt into Tauri IPC via `isTauriMock.mockReturnValue(true)`.
+  isTauri: isTauriMock,
 }));
 
 // Shared-primitive backfill — TopBar now mounts the `Timecode` widget
@@ -73,6 +78,8 @@ describe('TopBar shell component', () => {
     // `invokeMock.mockImplementation(...)` route specific commands.
     invokeMock.mockReset();
     invokeMock.mockRejectedValue(new Error('no Tauri context in test'));
+    isTauriMock.mockReset();
+    isTauriMock.mockReturnValue(false);
     // Replace setInterval with a no-op so the OSC poll loop doesn't
     // actually schedule recurring work across tests. The mount-time
     // `refresh()` call still runs and routes through the invoke mock.
@@ -97,6 +104,7 @@ describe('TopBar shell component', () => {
     // from the default BPM fallback.
     audioSnapshotStore.snapshot = null;
     bpmControlStore.reset();
+    clockSyncStore.reset();
     djAutopilotStore.reset();
     stageOutputStatusStore.reset();
     // Wave 2.4 Lane PERF.D — reset the three pill-driving stores so
@@ -815,6 +823,37 @@ describe('TopBar shell component', () => {
       expect(invokeMock).toHaveBeenCalledWith('stop_recording');
       expect(recBtn.getAttribute('data-state')).toBe('off');
       expect(recBtn.getAttribute('aria-pressed')).toBe('false');
+    });
+  });
+
+  describe('MIDI Clock (0xF8) locked status chip', () => {
+    it('renders MIDI CLK chip only when clockSyncStore is locked to MIDI Clock', async () => {
+      routeStore.set('perform');
+      const { queryByTestId, unmount } = render(TopBar);
+      await Promise.resolve();
+      expect(queryByTestId('top-bar-midi-clk')).toBeNull();
+      unmount();
+
+      isTauriMock.mockReturnValue(true);
+      invokeMock.mockImplementation((cmd: string) => {
+        if (cmd === 'get_clock_sync_status') {
+          return Promise.resolve({
+            active_source: 'MidiClock',
+            bpm: 130.5,
+            beat_phase: 0.25,
+          });
+        }
+        return Promise.reject(new Error(`unexpected cmd: ${cmd}`));
+      });
+
+      const locked = render(TopBar);
+      await vi.advanceTimersByTimeAsync(0);
+      await tick();
+
+      const chip = locked.queryByTestId('top-bar-midi-clk');
+      expect(chip).not.toBeNull();
+      expect(chip).toHaveTextContent('MIDI CLK');
+      expect(chip).toHaveAttribute('title', 'MIDI Clock (0xF8) locked at 130.5 BPM');
     });
   });
 });
