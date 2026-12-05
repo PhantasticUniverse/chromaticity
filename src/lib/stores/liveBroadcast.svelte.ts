@@ -90,6 +90,21 @@ class LiveBroadcastStore {
   });
   private _sessionSeq = 0;
   private _transitionSeq = 0;
+  private _healthTimer: ReturnType<typeof setInterval> | null = null;
+
+  private _startHealthPoll(): void {
+    if (this._healthTimer !== null) return;
+    this._healthTimer = setInterval(() => {
+      void this.syncFromBackend();
+    }, 2_000);
+  }
+
+  private _stopHealthPoll(): void {
+    if (this._healthTimer !== null) {
+      clearInterval(this._healthTimer);
+      this._healthTimer = null;
+    }
+  }
 
   constructor() {
     registerStateMachine('liveBroadcast', () =>
@@ -170,26 +185,56 @@ class LiveBroadcastStore {
       const prev = this._machine;
       const wasLive = prev.kind === 'live';
       const startedAtMs = prev.kind === 'live' ? prev.startedAtMs : Date.now();
-      this._sessionSeq += 1;
+      const sessionSeq = prev.kind === 'live' ? prev.sessionSeq : ++this._sessionSeq;
       this._machine = {
         kind: 'live',
         status,
-        sessionSeq: this._sessionSeq,
+        sessionSeq,
         startedAtMs,
       };
+      this._startHealthPoll();
       if (!wasLive) {
         devSessionLogStore.record('stream', 'stream.live', {
           audioDevice: null,
           fps: status.fps,
         });
       }
+    } else if (status.state === 'reconnecting') {
+      const prevError = this._machine.kind === 'failed' ? this._machine.error : null;
+      const errMsg = status.last_error ?? 'Stream disconnected — reconnecting to ingest server…';
+      this._machine = {
+        kind: 'failed',
+        status,
+        error: errMsg,
+      };
+      this._startHealthPoll();
+      if (prevError !== errMsg) {
+        devSessionLogStore.record(
+          'stream',
+          'stream.error',
+          { audioDevice: null, fps: status.fps },
+          'warn',
+        );
+      }
     } else if (status.state === 'failed' && status.last_error) {
+      const wasFailed =
+        this._machine.kind === 'failed' && this._machine.error === status.last_error;
+      this._stopHealthPoll();
       this._machine = {
         kind: 'failed',
         status,
         error: status.last_error,
       };
+      if (!wasFailed) {
+        devSessionLogStore.record(
+          'stream',
+          'stream.error',
+          { audioDevice: null, fps: status.fps },
+          'error',
+        );
+      }
     } else {
+      this._stopHealthPoll();
       this._machine = {
         kind: 'offline',
         status,
@@ -290,6 +335,7 @@ class LiveBroadcastStore {
         sessionSeq: this._sessionSeq,
         startedAtMs: Date.now(),
       };
+      this._startHealthPoll();
       devSessionLogStore.record('stream', 'stream.live', {
         audioDevice,
         fps: next.fps,
@@ -328,6 +374,7 @@ class LiveBroadcastStore {
    */
   async stop(): Promise<LiveBroadcastMachine> {
     if (this.isPending) return this._machine;
+    this._stopHealthPoll();
 
     this._transitionSeq += 1;
     const reqSeq = this._transitionSeq;
@@ -433,6 +480,7 @@ class LiveBroadcastStore {
 
   /** Reset store to initial offline state (primarily for tests and full teardown). */
   reset(): void {
+    this._stopHealthPoll();
     this._transitionSeq += 1;
     this._sessionSeq += 1;
     this._machine = {
