@@ -26,6 +26,7 @@ export interface RecorderStatusDto {
   readonly replay_packet_count: number;
   readonly replay_retained_bytes: number;
   readonly replay_retained_secs: number;
+  readonly replay_duration_secs?: number;
   readonly replay_max_duration_secs: number;
 }
 
@@ -94,6 +95,15 @@ export async function getRecorderStatus(): Promise<RecorderStatusDto | null> {
 export async function pushRecorderJpegFrame(jpegBytes: Uint8Array): Promise<number | null> {
   try {
     return await invoke<number>('push_recorder_jpeg_frame', jpegBytes);
+  } catch {
+    return null;
+  }
+}
+
+/** Update the rolling replay buffer duration in seconds (backend clamps to 5..=120 s). Returns `null` outside Tauri. */
+export async function setReplayBufferDuration(durationSecs: number): Promise<number | null> {
+  try {
+    return await invoke<number>('set_replay_buffer_duration', { durationSecs });
   } catch {
     return null;
   }

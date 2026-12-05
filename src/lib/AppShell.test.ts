@@ -21,6 +21,7 @@ import { cleanup, fireEvent, render } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import AppShell from './AppShell.svelte';
+import * as recorderIpc from './ipc/recorder';
 import { overlayStack } from './state';
 import { capabilitiesStore, type CapabilitiesSnapshot } from './stores/capabilities.svelte';
 import { djAutopilotStore } from './stores/djAutopilot.svelte';
@@ -29,6 +30,7 @@ import { playlistStore } from './stores/playlist.svelte';
 import { routeStore } from './stores/route.svelte';
 import { setupWizardStore } from './stores/setupWizard.svelte';
 import { stageDockStore } from './stores/stageDock.svelte';
+import { stageOutputStatusStore } from './stores/stageOutputStatus.svelte';
 
 function stubMatchMedia(): void {
   vi.stubGlobal('matchMedia', (query: string) => ({
@@ -53,6 +55,7 @@ describe('AppShell orchestration', () => {
   afterEach(() => {
     djAutopilotStore.reset();
     stageDockStore.reset();
+    stageOutputStatusStore.reset();
     playlistStore.reset();
     setupWizardStore.close();
     overlayStack.reset();
@@ -261,5 +264,59 @@ describe('AppShell orchestration', () => {
     await vi.advanceTimersByTimeAsync(16_050);
 
     expect(advanceSpy).toHaveBeenCalledWith(1500);
+  });
+
+  it('triggers save_replay_buffer globally on Shift+R from any route and shows status toast', async () => {
+    const saveSpy = vi.spyOn(recorderIpc, 'saveReplayBuffer').mockResolvedValue({
+      path: '/recordings/replay-global.mp4',
+      bytes_written: 256_000,
+      gop_count: 15,
+      packet_count: 450,
+      duration_90khz: 1_350_000,
+    });
+
+    routeStore.set('library');
+    const { getByTestId } = render(AppShell);
+
+    const event = new KeyboardEvent('keydown', {
+      key: 'R',
+      shiftKey: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+
+    await vi.waitFor(() => {
+      expect(saveSpy).toHaveBeenCalledTimes(1);
+      expect(getByTestId('app-replay-toast')).toHaveTextContent('Replay saved (15s)');
+    });
+  });
+
+  it('ignores global Shift+R inside editable elements or when Cmd/Ctrl/Alt modifiers are held', async () => {
+    const saveSpy = vi.spyOn(recorderIpc, 'saveReplayBuffer').mockResolvedValue(null);
+
+    routeStore.set('perform');
+    render(AppShell);
+
+    const input = document.createElement('input');
+    document.body.appendChild(input);
+    const select = document.createElement('select');
+    document.body.appendChild(select);
+    const textarea = document.createElement('textarea');
+    document.body.appendChild(textarea);
+
+    try {
+      await fireEvent.keyDown(input, { key: 'R', shiftKey: true });
+      await fireEvent.keyDown(select, { key: 'R', shiftKey: true });
+      await fireEvent.keyDown(textarea, { key: 'R', shiftKey: true });
+      await fireEvent.keyDown(window, { key: 'R', shiftKey: true, metaKey: true });
+      await fireEvent.keyDown(window, { key: 'R', shiftKey: true, ctrlKey: true });
+      await fireEvent.keyDown(window, { key: 'R', shiftKey: true, altKey: true });
+      expect(saveSpy).not.toHaveBeenCalled();
+    } finally {
+      input.remove();
+      select.remove();
+      textarea.remove();
+    }
   });
 });

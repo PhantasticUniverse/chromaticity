@@ -166,11 +166,29 @@ export interface MixProgramLayerDto {
   readonly screen_active?: boolean;
 }
 
+/** Supported GPU Studio Mode transition modes (`app/shell/src/commands/mix.rs`). */
+export type MixTransitionMode =
+  | 'dissolve'
+  | 'wipe_left'
+  | 'wipe_right'
+  | 'wipe_up'
+  | 'wipe_down'
+  | 'slide_left'
+  | 'slide_right';
+
+/** Optional Studio Mode A/B transition state passed alongside the active program layers. */
+export interface MixTransitionSpec {
+  readonly dissolve_outgoing_layers?: readonly MixProgramLayerDto[];
+  readonly dissolve_progress?: number;
+  readonly transition_mode?: MixTransitionMode;
+}
+
 /** Full Mix program specification including optional Studio Mode A/B dissolve state. */
 export interface MixProgramSpecDto {
   readonly layers: readonly MixProgramLayerDto[];
   readonly dissolve_outgoing_layers?: readonly MixProgramLayerDto[];
   readonly dissolve_progress?: number;
+  readonly transition_mode?: MixTransitionMode;
 }
 
 /**
@@ -203,10 +221,7 @@ export function packRgbaBridgeFrame(
  */
 export async function setMixProgramSpec(
   layers: readonly MixProgramLayerDto[],
-  dissolve?: {
-    readonly dissolve_outgoing_layers?: readonly MixProgramLayerDto[];
-    readonly dissolve_progress?: number;
-  },
+  dissolve?: MixTransitionSpec,
 ): Promise<string[] | null> {
   if (!isTauri()) return null;
   try {
@@ -223,6 +238,9 @@ export async function setMixProgramSpec(
     ) {
       payload.dissolveOutgoingLayers = outgoing;
       payload.dissolveProgress = progress;
+      if (dissolve?.transition_mode) {
+        payload.transitionMode = dissolve.transition_mode;
+      }
     }
     return await invoke<string[]>('set_mix_program_spec', payload);
   } catch {

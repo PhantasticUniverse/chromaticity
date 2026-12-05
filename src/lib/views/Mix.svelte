@@ -14,9 +14,11 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     stageMixMediaFile,
     type GpuCostTelemetryDto,
     type MixProgramLayerDto,
+    type MixTransitionMode,
+    type MixTransitionSpec,
   } from '../ipc/mix';
   import { clearProgramFrame, pushProgramFrame } from '../ipc/output';
-  import { pushRecorderJpegFrame, saveReplayBuffer } from '../ipc/recorder';
+  import { pushRecorderJpegFrame } from '../ipc/recorder';
   import {
     getStreamStatus,
     listStreamAudioDevices,
@@ -175,6 +177,26 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   let gpuTelemetry = $state<GpuCostTelemetryDto>(DEFAULT_GPU_TELEMETRY);
   const adaptivePending = $derived(stageOutputStatusStore.isAdaptivePending);
   const replayStatus = $derived(stageOutputStatusStore.replay);
+  const replayDurationSecs = $derived(stageOutputStatusStore.replayDurationSecs);
+  const REPLAY_DURATION_PRESETS: readonly number[] = [15, 30, 60];
+  const STUDIO_TRANSITION_MODES: ReadonlyArray<{
+    readonly value: MixTransitionMode;
+    readonly label: string;
+  }> = [
+    { value: 'dissolve', label: 'Dissolve' },
+    { value: 'wipe_left', label: 'Wipe Left' },
+    { value: 'wipe_right', label: 'Wipe Right' },
+    { value: 'wipe_up', label: 'Wipe Up' },
+    { value: 'wipe_down', label: 'Wipe Down' },
+    { value: 'slide_left', label: 'Slide Left' },
+    { value: 'slide_right', label: 'Slide Right' },
+  ];
+  let studioTransitionMode = $state<MixTransitionMode>('dissolve');
+
+  function parseTransitionMode(raw: string): MixTransitionMode {
+    const match = STUDIO_TRANSITION_MODES.find((mode) => mode.value === raw);
+    return match ? match.value : 'dissolve';
+  }
   let youtubeUrlInput = $state('');
   let youtubeInteractive = $state(false);
   let youtubeVideoEl = $state<HTMLVideoElement | null>(null);
@@ -217,7 +239,6 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     | { readonly kind: 'encoding' | 'uploading'; readonly token: number };
 
   let disposed = false;
-  let replayFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
   let streamRafId: number | null = null;
   let lastStreamFrameAt = 0;
   let nextPushToken = 0;
@@ -597,13 +618,15 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         : dissolveSpec.layers,
     );
     const dtos = serializeMixProgramLayers(dissolveSpec.layers);
-    const dissolve =
+    const transitionMode = studioTransitionMode;
+    const dissolve: MixTransitionSpec | undefined =
       dissolveSpec.dissolveProgress > 0 && dissolveSpec.dissolveProgress < 1
         ? {
             dissolve_outgoing_layers: serializeMixProgramLayers(
               dissolveSpec.dissolveOutgoingLayers,
             ),
             dissolve_progress: dissolveSpec.dissolveProgress,
+            transition_mode: transitionMode,
           }
         : undefined;
     mixProgramStore.sync(consumers, dtos, dissolve);
@@ -1303,10 +1326,6 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     for (const id of Object.keys(bridgePushStates)) {
       delete bridgePushStates[id];
     }
-    if (replayFeedbackTimer !== null) {
-      clearTimeout(replayFeedbackTimer);
-      replayFeedbackTimer = null;
-    }
   });
 
   const selectedLayer = $derived(videoMixerStore.selectedLayer);
@@ -1833,20 +1852,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     for (const id of Object.keys(bridgePushStates)) {
       delete bridgePushStates[id];
     }
-    if (replayFeedbackTimer !== null) {
-      clearTimeout(replayFeedbackTimer);
-      replayFeedbackTimer = null;
-    }
-    stageOutputStatusStore.setReplay('saving');
-    const result = await saveReplayBuffer();
-    if (disposed) return;
-    stageOutputStatusStore.setReplay(result !== null ? 'saved' : 'preview');
-    replayFeedbackTimer = setTimeout(() => {
-      if (!disposed) {
-        stageOutputStatusStore.setReplay('idle');
-      }
-      replayFeedbackTimer = null;
-    }, 3000);
+    await stageOutputStatusStore.saveReplay();
   }
 </script>
 
@@ -1854,25 +1860,6 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   onkeydown={(e) => {
     if (addMenuOpen && e.key === 'Escape') {
       addMenuOpen = false;
-      return;
-    }
-    const target = e.target as HTMLElement | null;
-    const tag = target?.tagName?.toUpperCase();
-    const isEditable =
-      tag === 'INPUT' ||
-      tag === 'TEXTAREA' ||
-      tag === 'SELECT' ||
-      Boolean(target?.isContentEditable);
-    if (
-      !isEditable &&
-      e.shiftKey &&
-      !e.ctrlKey &&
-      !e.metaKey &&
-      !e.altKey &&
-      e.key.toLowerCase() === 'r'
-    ) {
-      e.preventDefault();
-      void handleSaveReplay();
     }
   }}
 />
@@ -2111,11 +2098,26 @@ SPDX-FileCopyrightText: 2026 Chromaticity
               type="button"
               class="mix__btn"
               data-testid="mix-fade-btn"
-              title="Smoothly dissolve Preview into Program over 600 ms"
+              title="Smoothly transition Preview into Program over 600 ms"
               onclick={() => triggerStudioFade(600)}
             >
               Fade → Program
             </button>
+            <select
+              class="mix__select mix__select--transition"
+              aria-label="Transition mode"
+              data-testid="mix-transition-mode"
+              value={studioTransitionMode}
+              onchange={(e) => {
+                studioTransitionMode = parseTransitionMode(
+                  (e.currentTarget as HTMLSelectElement).value,
+                );
+              }}
+            >
+              {#each STUDIO_TRANSITION_MODES as mode (mode.value)}
+                <option value={mode.value}>{mode.label}</option>
+              {/each}
+            </select>
             <input
               type="range"
               min="0"
@@ -2230,6 +2232,26 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           >
             {replayStatus === 'saving' ? 'Saving…' : 'Save Replay'}
           </button>
+          <select
+            class="mix__select mix__select--replay-duration"
+            aria-label="Replay buffer duration"
+            data-testid="mix-replay-duration"
+            title="Rolling replay buffer duration"
+            value={String(replayDurationSecs)}
+            onchange={(e) => {
+              const nextSecs = Number((e.currentTarget as HTMLSelectElement).value);
+              if (Number.isFinite(nextSecs) && nextSecs > 0) {
+                void stageOutputStatusStore.setReplayDuration(nextSecs);
+              }
+            }}
+          >
+            {#if !REPLAY_DURATION_PRESETS.includes(replayDurationSecs)}
+              <option value={String(replayDurationSecs)}>{replayDurationSecs}s</option>
+            {/if}
+            {#each REPLAY_DURATION_PRESETS as secs (secs)}
+              <option value={String(secs)}>{secs}s</option>
+            {/each}
+          </select>
           {#if replayStatus === 'saved'}
             <span
               class="mix__replay-badge mix__replay-badge--saved"
@@ -5048,7 +5070,10 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     gap: 6px;
   }
 
-  .mix__collection-select {
+  .mix__collection-select,
+  .mix__select--transition,
+  .mix__select--replay-duration {
+    width: auto;
     height: 26px;
     padding: 0 8px;
     border-radius: var(--radius-sm);

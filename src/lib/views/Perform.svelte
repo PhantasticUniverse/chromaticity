@@ -338,7 +338,10 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   // (rendered as "Cue {N+1} of {setlistCount}").
   const activePresetId = $derived(presetStore.activeId);
   const savedPresetIds = $derived(presetStore.savedIds);
+  const savedPresetNames = $derived(presetStore.savedSlotNames);
   const lastClearedPresetId = $derived(presetStore.lastClearedId);
+  let renamingPresetId = $state<number | null>(null);
+  let renamePresetDraft = $state('');
   const playlistPosition = $derived(playlistStore.position);
   const setlistCount = $derived(bundledScenes.length);
   const totalSetDurationLabel = $derived.by((): string => {
@@ -361,22 +364,77 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 
   /**
    * Wave 2.4 PERF.C + Milestone 5d — preset rail click handler.
-   * Plain click recalls the preset; Cmd-click (macOS) / Ctrl-click
-   * (Windows / Linux) saves the current control snapshot into the
-   * addressed slot; Alt-click clears the slot via `clear_preset`.
-   * Mirrors the `SnapBar` 3-click convention (plain recall / Cmd save /
+   * Plain click recalls the preset; Shift-click / Cmd-click (macOS) /
+   * Ctrl-click (Windows / Linux) saves the current control snapshot into
+   * the addressed slot; Alt-click clears the slot via `clear_preset`.
+   * Mirrors the `SnapBar` 3-click convention (plain recall / save /
    * Alt clear).
    */
   function selectPreset(id: number, event?: MouseEvent): void {
     if (event?.altKey) {
+      if (renamingPresetId === id) {
+        renamingPresetId = null;
+        renamePresetDraft = '';
+      }
       void presetStore.clear(id);
       return;
     }
-    if (event && (event.metaKey || event.ctrlKey)) {
+    if (event && (event.metaKey || event.ctrlKey || event.shiftKey)) {
       void presetStore.save(id);
       return;
     }
     void presetStore.recall(id);
+  }
+
+  function openPresetRename(id: number, event: MouseEvent): void {
+    if (!savedPresetIds.has(id)) return;
+    event.preventDefault();
+    renamingPresetId = id;
+    renamePresetDraft = savedPresetNames[id] ?? '';
+  }
+
+  function cancelPresetRename(): void {
+    renamingPresetId = null;
+    renamePresetDraft = '';
+  }
+
+  function submitPresetRename(): void {
+    if (renamingPresetId === null) return;
+    const targetSlot = renamingPresetId;
+    const trimmed = renamePresetDraft.trim();
+    renamingPresetId = null;
+    renamePresetDraft = '';
+    void presetStore.rename(targetSlot, trimmed.length > 0 ? trimmed : null);
+  }
+
+  function focusOnMount(node: HTMLInputElement): void {
+    node.focus();
+    node.select();
+  }
+
+  function presetSlotTitle(
+    presetId: number,
+    isSaved: boolean,
+    slotName: string | undefined,
+  ): string {
+    if (isSaved && slotName) {
+      return `Slot ${presetId} — ${slotName} (click to recall, Shift+click to save, right-click to rename, Alt+click to clear)`;
+    }
+    if (isSaved) {
+      return `Recall preset ${presetId} (saved) (Cmd/Ctrl-click to save · right-click to rename · Alt-click to clear)`;
+    }
+    return `Recall preset ${presetId} (Cmd/Ctrl-click to save · Alt-click to clear)`;
+  }
+
+  function presetSlotAriaLabel(
+    presetId: number,
+    isSaved: boolean,
+    slotName: string | undefined,
+  ): string {
+    if (isSaved && slotName) {
+      return `Preset ${presetId} — ${slotName} (saved)`;
+    }
+    return isSaved ? `Preset ${presetId} (saved)` : `Preset ${presetId}`;
   }
 
   function playlistPrevious(): void {
@@ -1950,6 +2008,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       <div class="scene-panel__preset-rail" role="toolbar" aria-label="Preset slots">
         {#each PRESET_RAIL_IDS as presetId (presetId)}
           {@const isSaved = savedPresetIds.has(presetId)}
+          {@const slotName = savedPresetNames[presetId]}
           <button
             type="button"
             class="btn btn--ghost preset-slot"
@@ -1957,11 +2016,10 @@ SPDX-FileCopyrightText: 2026 Chromaticity
             class:preset-slot--saved={isSaved}
             data-saved={isSaved ? 'true' : 'false'}
             aria-pressed={activePresetId === presetId ? 'true' : 'false'}
-            aria-label={isSaved ? `Preset ${presetId} (saved)` : `Preset ${presetId}`}
-            title={isSaved
-              ? `Recall preset ${presetId} (saved) (Cmd/Ctrl-click to save · Alt-click to clear)`
-              : `Recall preset ${presetId} (Cmd/Ctrl-click to save · Alt-click to clear)`}
+            aria-label={presetSlotAriaLabel(presetId, isSaved, slotName)}
+            title={presetSlotTitle(presetId, isSaved, slotName)}
             onclick={(event: MouseEvent) => selectPreset(presetId, event)}
+            oncontextmenu={(event: MouseEvent) => openPresetRename(presetId, event)}
           >
             <span class="mono">{presetId}</span>
             {#if isSaved}
@@ -1970,6 +2028,48 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           </button>
         {/each}
       </div>
+      {#if renamingPresetId !== null}
+        <form
+          class="scene-panel__preset-rename"
+          aria-label={`Rename preset slot ${renamingPresetId}`}
+          onsubmit={(event: SubmitEvent) => {
+            event.preventDefault();
+            submitPresetRename();
+          }}
+        >
+          <span class="scene-panel__preset-rename-label mono">Slot {renamingPresetId}</span>
+          <input
+            type="text"
+            class="scene-panel__preset-rename-input"
+            aria-label="Preset name"
+            placeholder="Preset name"
+            maxlength={64}
+            bind:value={renamePresetDraft}
+            use:focusOnMount
+            onkeydown={(event: KeyboardEvent) => {
+              if (event.key === 'Escape') {
+                event.preventDefault();
+                cancelPresetRename();
+              }
+            }}
+          />
+          <div class="scene-panel__preset-rename-actions">
+            <button
+              type="submit"
+              class="btn btn--ghost scene-panel__preset-rename-btn scene-panel__preset-rename-btn--save"
+            >
+              Save
+            </button>
+            <button
+              type="button"
+              class="btn btn--ghost scene-panel__preset-rename-btn"
+              onclick={cancelPresetRename}
+            >
+              Cancel
+            </button>
+          </div>
+        </form>
+      {/if}
       {#if lastClearedPresetId !== null}
         <div class="scene-panel__preset-feedback mono" role="status" aria-live="polite">
           Cleared preset {lastClearedPresetId}
@@ -3262,6 +3362,51 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     color: var(--color-primary);
     border-color: var(--color-primary);
     box-shadow: inset 0 0 0 1px var(--color-primary);
+  }
+  .scene-panel__preset-rename {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-xs);
+    padding: var(--space-sm) var(--space-lg);
+    border-top: 1px solid var(--color-line-2);
+    background: var(--color-bg-2);
+    font-family: var(--font-family-sans);
+  }
+  .scene-panel__preset-rename-label {
+    font-size: var(--font-size-caps-sm);
+    letter-spacing: var(--letter-spacing-caps-sm);
+    color: var(--color-text-3);
+    text-transform: uppercase;
+  }
+  .scene-panel__preset-rename-input {
+    width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+    padding: 4px var(--space-sm);
+    font-family: var(--font-family-sans);
+    font-size: var(--font-size-body-sm, 12px);
+    color: var(--color-text-1);
+    background: var(--color-bg-1);
+    border: 1px solid var(--color-line-1);
+    border-radius: var(--radius-xs, 4px);
+  }
+  .scene-panel__preset-rename-input:focus-visible {
+    outline: 1px solid var(--color-primary);
+    border-color: var(--color-primary);
+  }
+  .scene-panel__preset-rename-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: var(--space-xs);
+  }
+  .scene-panel__preset-rename-btn {
+    padding: 2px var(--space-sm);
+    font-family: var(--font-family-sans);
+    font-size: var(--font-size-caps-sm);
+  }
+  .scene-panel__preset-rename-btn--save {
+    color: var(--color-primary);
+    border-color: var(--color-primary);
   }
   .scene-panel__preset-feedback {
     padding: 4px var(--space-lg);

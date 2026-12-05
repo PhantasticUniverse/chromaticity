@@ -789,6 +789,71 @@ describe('Perform view', () => {
     expect(slots[2]).toHaveAttribute('data-saved', 'true');
   });
 
+  it('hydrates custom preset slot names in tooltips and renames via right-click inline input', async () => {
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'active_preset') return 1;
+      if (cmd === 'list_saved_preset_slots') {
+        return [
+          { slot: 1, name: 'Warm Wash' },
+          { slot: 3, name: null },
+        ];
+      }
+      if (cmd === 'playlist_position') return 0;
+      if (cmd === 'rename_preset') {
+        const rawName = (args as { name?: string | null } | undefined)?.name;
+        const trimmed = rawName?.trim() ?? '';
+        return trimmed.length > 0 ? trimmed : null;
+      }
+      return null;
+    });
+
+    const { getByLabelText } = render(Perform);
+    await flushMicrotasks();
+    const scenesPanel = getByLabelText('Scenes');
+    await fireEvent.click(within(scenesPanel).getByTitle('Presets'));
+    const presetRail = within(scenesPanel).getByRole('toolbar', { name: 'Preset slots' });
+    const slots = within(presetRail).getAllByRole('button');
+
+    // Hydrated named slot 1 shows the custom name in its tooltip and aria-label.
+    expect(slots[1]).toHaveAttribute(
+      'title',
+      'Slot 1 — Warm Wash (click to recall, Shift+click to save, right-click to rename, Alt+click to clear)',
+    );
+    expect(slots[1]).toHaveAttribute('aria-label', 'Preset 1 — Warm Wash (saved)');
+
+    // Right-clicking an unsaved slot (slot 2) does not open the rename form.
+    await fireEvent.contextMenu(slots[2]!);
+    expect(within(scenesPanel).queryByLabelText('Preset name')).toBeNull();
+
+    // Right-clicking saved slot 1 opens the inline rename input prefilled with "Warm Wash".
+    await fireEvent.contextMenu(slots[1]!);
+    const renameInput = within(scenesPanel).getByLabelText('Preset name') as HTMLInputElement;
+    expect(renameInput.value).toBe('Warm Wash');
+
+    // Pressing Escape cancels without calling rename_preset.
+    await fireEvent.keyDown(renameInput, { key: 'Escape' });
+    expect(within(scenesPanel).queryByLabelText('Preset name')).toBeNull();
+    expect(invokeMock).not.toHaveBeenCalledWith('rename_preset', expect.anything());
+
+    // Right-click saved slot 3, type a new name, and submit.
+    await fireEvent.contextMenu(slots[3]!);
+    const renameInput3 = within(scenesPanel).getByLabelText('Preset name') as HTMLInputElement;
+    await fireEvent.input(renameInput3, { target: { value: 'Strobe Peak' } });
+    await fireEvent.click(within(scenesPanel).getByRole('button', { name: 'Save' }));
+    await flushMicrotasks();
+
+    expect(invokeMock).toHaveBeenCalledWith('rename_preset', {
+      sceneId: null,
+      slot: 3,
+      name: 'Strobe Peak',
+    });
+    expect(within(scenesPanel).queryByLabelText('Preset name')).toBeNull();
+    expect(slots[3]).toHaveAttribute(
+      'title',
+      'Slot 3 — Strobe Peak (click to recall, Shift+click to save, right-click to rename, Alt+click to clear)',
+    );
+  });
+
   it('reflects the engine active-preset read-back as the highlighted rail slot', async () => {
     // Engine reports active preset id 7 on the post-recall read-back.
     invokeMock.mockImplementation(async (cmd: string) => {

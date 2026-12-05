@@ -233,4 +233,74 @@ describe('presetStore', () => {
       savedCount: 0,
     });
   });
+
+  it('refresh() hydrates savedIds and savedSlotNames from list_saved_preset_slots', async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'active_preset') return 1;
+      if (cmd === 'list_saved_preset_slots') {
+        return [
+          { slot: 1, name: 'Warm Wash' },
+          { slot: 4, name: null },
+        ];
+      }
+      throw new Error(`unhandled-${cmd}`);
+    });
+    const { presetStore } = await import('./preset.svelte');
+    presetStore.reset();
+
+    await presetStore.refresh();
+
+    expect(invokeMock).toHaveBeenCalledWith('list_saved_preset_slots');
+    expect([...presetStore.savedIds]).toEqual([1, 4]);
+    expect(presetStore.savedSlotNames).toEqual({ 1: 'Warm Wash' });
+  });
+
+  it('rename() invokes rename_preset and updates or clears savedSlotNames', async () => {
+    invokeMock.mockImplementation(async (cmd: string, args?: { name?: string | null }) => {
+      if (cmd === 'rename_preset') {
+        const trimmed = args?.name?.trim() ?? '';
+        return trimmed.length > 0 ? trimmed : null;
+      }
+      throw new Error(`unhandled-${cmd}`);
+    });
+    const { presetStore } = await import('./preset.svelte');
+    presetStore.reset();
+
+    await presetStore.rename(2, '  Deep Pulse  ');
+
+    expect(invokeMock).toHaveBeenCalledWith('rename_preset', {
+      sceneId: null,
+      slot: 2,
+      name: '  Deep Pulse  ',
+    });
+    expect(presetStore.savedSlotNames).toEqual({ 2: 'Deep Pulse' });
+
+    await presetStore.rename(2, null);
+
+    expect(invokeMock).toHaveBeenCalledWith('rename_preset', {
+      sceneId: null,
+      slot: 2,
+      name: null,
+    });
+    expect(presetStore.savedSlotNames).toEqual({});
+  });
+
+  it('save(id, name) sets slot name and clear(id) removes it', async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'save_preset') return undefined;
+      if (cmd === 'active_preset') return 3;
+      if (cmd === 'clear_preset') return true;
+      if (cmd === 'list_saved_presets') return [];
+      throw new Error(`unhandled-${cmd}`);
+    });
+    const { presetStore } = await import('./preset.svelte');
+    presetStore.reset();
+
+    await presetStore.save(3, 'Neon Grid');
+    expect(invokeMock).toHaveBeenCalledWith('save_preset', { id: 3, name: 'Neon Grid' });
+    expect(presetStore.savedSlotNames[3]).toBe('Neon Grid');
+
+    await presetStore.clear(3);
+    expect(presetStore.savedSlotNames[3]).toBeUndefined();
+  });
 });

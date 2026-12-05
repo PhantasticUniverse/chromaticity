@@ -55,6 +55,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import Icon from '../Icon.svelte';
   import { fetchBundledSceneCards } from '../stores/library';
   import { playlistStore } from '../stores/playlist.svelte';
+  import { presetStore } from '../stores/preset.svelte';
   import { CueTransitionCurve, SceneStill } from '../widgets';
   import type { CueKind } from '../widgets/cue-transition-curve.math';
   import {
@@ -111,9 +112,11 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 
   const isPlaying = $derived<boolean>(playlistStore.playback === 'playing');
 
-  // Hydrate real bundled `.chroma` scene titles from Tauri IPC with monotonic
-  // sequence guard; outside Tauri, keep the immediate `BUNDLED_LIBRARY_CATALOG` fallback.
+  // Hydrate real bundled `.chroma` scene titles and saved preset slot names
+  // from Tauri IPC with monotonic sequence guard; outside Tauri, keep the
+  // immediate `BUNDLED_LIBRARY_CATALOG` fallback.
   $effect(() => {
+    void presetStore.refresh();
     const reqSeq = ++sceneOptionsReqSeq;
     void fetchBundledSceneCards()
       .then((cards) => {
@@ -268,6 +271,14 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     const remaining = currentCues.filter((c) => c.index !== removedIndex);
     playlistStore.deleteCue(selectedPlaylistId, removedIndex);
     selectedCueIndex = remaining[0]?.index ?? -1;
+  }
+
+  function formatControlPresetOption(option: string): string {
+    const match = /^Slot (\d+)$/.exec(option);
+    if (!match?.[1]) return option;
+    const slotNum = Number.parseInt(match[1], 10);
+    const customName = presetStore.savedSlotNames[slotNum];
+    return customName ? `Slot ${slotNum} — ${customName}` : option;
   }
 
   // Map the inspector-side 4-way `CueTransitionKind` onto the
@@ -606,7 +617,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
             aria-label="Cue control preset"
           >
             {#each CONTROL_PRESET_OPTIONS as preset (preset)}
-              <option value={preset}>{preset}</option>
+              <option value={preset}>{formatControlPresetOption(preset)}</option>
             {/each}
           </select>
         </label>

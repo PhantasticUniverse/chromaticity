@@ -7,8 +7,8 @@ import { cleanup, fireEvent, render } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import Mix from './Mix.svelte';
-import { getGpuCostTelemetry, setAdaptiveScaleEnabled } from '../ipc/mix';
-import { saveReplayBuffer } from '../ipc/recorder';
+import { getGpuCostTelemetry, setAdaptiveScaleEnabled, setMixProgramSpec } from '../ipc/mix';
+import { getRecorderStatus, saveReplayBuffer, setReplayBufferDuration } from '../ipc/recorder';
 import {
   getStreamStatus,
   listStreamAudioDevices,
@@ -24,6 +24,8 @@ import {
 } from '../ipc/subsystems';
 import { liveBroadcastStore } from '../stores/liveBroadcast.svelte';
 import { liveMediaStore } from '../stores/liveMedia.svelte';
+import { mixProgramStore } from '../stores/mixProgram.svelte';
+import { stageOutputStatusStore } from '../stores/stageOutputStatus.svelte';
 import { videoMixerStore } from '../stores/videoMixer.svelte';
 import { youtubeLayerStore } from '../stores/youtubeLayer.svelte';
 import { applyPixelKeyingToImageData, parseHexRgb } from '../utils/liveVideoFx';
@@ -56,6 +58,7 @@ vi.mock('../ipc/recorder', () => ({
   getRecorderStatus: vi.fn().mockResolvedValue(null),
   pushRecorderJpegFrame: vi.fn().mockResolvedValue(null),
   saveReplayBuffer: vi.fn(),
+  setReplayBufferDuration: vi.fn().mockResolvedValue(null),
 }));
 
 vi.mock('../ipc/stream', () => ({
@@ -69,7 +72,10 @@ vi.mock('../ipc/stream', () => ({
 
 const mockGetGpuCostTelemetry = vi.mocked(getGpuCostTelemetry);
 const mockSetAdaptiveScaleEnabled = vi.mocked(setAdaptiveScaleEnabled);
+const mockSetMixProgramSpec = vi.mocked(setMixProgramSpec);
+const mockGetRecorderStatus = vi.mocked(getRecorderStatus);
 const mockSaveReplayBuffer = vi.mocked(saveReplayBuffer);
+const mockSetReplayBufferDuration = vi.mocked(setReplayBufferDuration);
 const mockStartTwitchStream = vi.mocked(startTwitchStream);
 const mockStartTwitchStreamDetailed = vi.mocked(startTwitchStreamDetailed);
 const mockStopTwitchStream = vi.mocked(stopTwitchStream);
@@ -91,10 +97,15 @@ describe('Mix view', () => {
     }));
     liveBroadcastStore.reset();
     liveMediaStore.reset();
+    mixProgramStore.reset();
+    stageOutputStatusStore.reset();
     videoMixerStore.reset();
     youtubeLayerStore.reset();
     mockGetGpuCostTelemetry.mockReset().mockResolvedValue(null);
     mockSetAdaptiveScaleEnabled.mockReset().mockResolvedValue(null);
+    mockSetMixProgramSpec.mockReset().mockResolvedValue(null);
+    mockGetRecorderStatus.mockReset().mockResolvedValue(null);
+    mockSetReplayBufferDuration.mockReset().mockResolvedValue(null);
     mockListStreamAudioDevices.mockReset().mockResolvedValue([]);
     mockStartTwitchStreamDetailed.mockReset().mockImplementation(async (params) => {
       const data = await mockStartTwitchStream(params);
@@ -113,6 +124,8 @@ describe('Mix view', () => {
   afterEach(() => {
     liveBroadcastStore.reset();
     liveMediaStore.reset();
+    mixProgramStore.reset();
+    stageOutputStatusStore.reset();
     videoMixerStore.reset();
     youtubeLayerStore.reset();
     cleanup();
@@ -869,24 +882,105 @@ describe('Mix view', () => {
     );
   });
 
-  it('triggers Save Replay on Shift+R while ignoring keystrokes inside editable inputs', async () => {
+  it('forwards selected GPU transition mode to setMixProgramSpec during Studio Mode T-bar scrub and fade', async () => {
+    mockSetMixProgramSpec.mockResolvedValue([]);
+    const { getByLabelText, getByRole, getByTestId } = render(Mix);
+
+    // Switch to Studio Mode to reveal the transition mode selector and T-bar.
+    await fireEvent.click(getByRole('button', { name: 'Studio Mode' }));
+
+    const modeSelect = getByLabelText('Transition mode') as HTMLSelectElement;
+    expect(modeSelect.value).toBe('dissolve');
+    const optionValues = Array.from(modeSelect.options).map((o) => o.value);
+    expect(optionValues).toEqual([
+      'dissolve',
+      'wipe_left',
+      'wipe_right',
+      'wipe_up',
+      'wipe_down',
+      'slide_left',
+      'slide_right',
+    ]);
+
+    // Select Wipe Left and scrub the T-bar mid-transition.
+    await fireEvent.change(modeSelect, { target: { value: 'wipe_left' } });
+    const tbar = getByTestId('mix-tbar') as HTMLInputElement;
+    await fireEvent.input(tbar, { target: { value: '0.45' } });
+
+    await waitFor(() => {
+      expect(mockSetMixProgramSpec).toHaveBeenLastCalledWith(
+        expect.any(Array),
+        expect.objectContaining({
+          dissolve_progress: 0.45,
+          transition_mode: 'wipe_left',
+        }),
+      );
+    });
+
+    // Switch to Slide Right while mid-transition and verify updated mode forwards immediately.
+    await fireEvent.change(modeSelect, { target: { value: 'slide_right' } });
+    await waitFor(() => {
+      expect(mockSetMixProgramSpec).toHaveBeenLastCalledWith(
+        expect.any(Array),
+        expect.objectContaining({
+          dissolve_progress: 0.45,
+          transition_mode: 'slide_right',
+        }),
+      );
+    });
+  });
+
+  it('syncs and updates Replay Buffer duration (15s/30s/60s) via set_replay_buffer_duration IPC', async () => {
+    mockGetRecorderStatus.mockResolvedValue({
+      state: 'idle',
+      is_recording: false,
+      width: 1280,
+      height: 720,
+      started_ms: null,
+      fragments_written: 0,
+      bytes_written: 0,
+      replay_gop_count: 10,
+      replay_packet_count: 300,
+      replay_retained_bytes: 128_000,
+      replay_retained_secs: 15,
+      replay_duration_secs: 30,
+      replay_max_duration_secs: 30,
+    });
+    mockSetReplayBufferDuration.mockResolvedValue(60);
+
+    const { getByLabelText } = render(Mix);
+    const durationSelect = getByLabelText('Replay buffer duration') as HTMLSelectElement;
+
+    // Syncs with RecorderStatusDto.replay_duration_secs on initial status poll.
+    await waitFor(() => {
+      expect(durationSelect.value).toBe('30');
+    });
+
+    // Changing to 60s invokes set_replay_buffer_duration IPC.
+    await fireEvent.change(durationSelect, { target: { value: '60' } });
+    await waitFor(() => {
+      expect(mockSetReplayBufferDuration).toHaveBeenCalledWith(60);
+      expect(durationSelect.value).toBe('60');
+    });
+  });
+
+  it('saves replay via the Save Replay button and delegates Shift+R globally to AppShell without double-firing', async () => {
     mockSaveReplayBuffer.mockResolvedValue({
-      path: '/recordings/replay-hotkey.mp4',
+      path: '/recordings/replay-button.mp4',
       bytes_written: 512_000,
       gop_count: 15,
       packet_count: 450,
       duration_90khz: 1_350_000,
     });
 
-    const { getByLabelText, getByTestId } = render(Mix);
+    const { getByTestId } = render(Mix);
 
-    // Shift+R while focused in an <input> must NOT trigger replay save.
-    const delayInput = getByLabelText('Audio delay in milliseconds') as HTMLInputElement;
-    await fireEvent.keyDown(delayInput, { key: 'R', shiftKey: true });
+    // Shift+R is owned globally by AppShell so Mix itself must not double-fire it.
+    await fireEvent.keyDown(window, { key: 'R', shiftKey: true });
     expect(mockSaveReplayBuffer).not.toHaveBeenCalled();
 
-    // Shift+R on the window triggers Save Replay.
-    await fireEvent.keyDown(window, { key: 'R', shiftKey: true });
+    // Clicking the Save Replay button still flushes the replay buffer cleanly.
+    await fireEvent.click(getByTestId('mix-save-replay'));
     await waitFor(() => {
       expect(mockSaveReplayBuffer).toHaveBeenCalledTimes(1);
       expect(getByTestId('mix-replay-status')).toHaveTextContent('Replay Saved');

@@ -135,6 +135,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import { setupWizardStore } from './stores/setupWizard.svelte';
   import { snapStore } from './stores/snap.svelte';
   import { stageDockStore } from './stores/stageDock.svelte';
+  import { stageOutputStatusStore } from './stores/stageOutputStatus.svelte';
   import TopBar from './TopBar.svelte';
   import AudioUniforms from './views/AudioUniforms.svelte';
   import Author from './views/Author.svelte';
@@ -528,6 +529,14 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         }
         return;
       }
+      if ((event.key === 'r' || event.key === 'R') && event.shiftKey) {
+        // Global Shift+R: flush the rolling replay buffer from any view.
+        if (!event.repeat) {
+          event.preventDefault();
+          void stageOutputStatusStore.saveReplay();
+        }
+        return;
+      }
       if (event.key === 's' || event.key === 'S') {
         if (!event.repeat) {
           event.preventDefault();
@@ -775,6 +784,25 @@ SPDX-FileCopyrightText: 2026 Chromaticity
 
 <SetupWizard />
 
+{#if stageOutputStatusStore.replay !== 'idle'}
+  <div
+    class="app-shell__replay-toast"
+    class:app-shell__replay-toast--saved={stageOutputStatusStore.replay === 'saved'}
+    class:app-shell__replay-toast--preview={stageOutputStatusStore.replay === 'preview'}
+    role="status"
+    aria-live="polite"
+    data-testid="app-replay-toast"
+  >
+    {#if stageOutputStatusStore.replay === 'saving'}
+      Saving {stageOutputStatusStore.replayDurationSecs}s replay…
+    {:else if stageOutputStatusStore.replay === 'saved'}
+      Replay saved ({stageOutputStatusStore.replayDurationSecs}s)
+    {:else}
+      Replay buffer is Desktop Only
+    {/if}
+  </div>
+{/if}
+
 <WatermarkOverlay visible={watermarkVisible} />
 
 <style>
@@ -1020,5 +1048,30 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   .stage-dock__perform {
     color: var(--color-primary);
     border-color: color-mix(in srgb, var(--color-primary) 45%, var(--color-line-2));
+  }
+  .app-shell__replay-toast {
+    position: fixed;
+    right: 16px;
+    bottom: 40px;
+    z-index: 995;
+    padding: 8px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--color-line-2);
+    background: var(--color-bg-2);
+    color: var(--color-text-0);
+    font-family: var(--font-family-mono);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+    pointer-events: none;
+  }
+  .app-shell__replay-toast--saved {
+    border-color: color-mix(in srgb, var(--color-primary) 60%, var(--color-line-2));
+    color: var(--color-primary);
+  }
+  .app-shell__replay-toast--preview {
+    border-color: var(--color-line-1);
+    color: var(--color-text-2);
   }
 </style>

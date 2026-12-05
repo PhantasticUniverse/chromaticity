@@ -10,7 +10,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 
-import type { PresetId } from './bindings';
+import type { PresetId, SavedPresetSlot } from './bindings';
 
 /// Recall the preset identified by `id`. Resolves once the runtime has
 /// applied the committed event to canonical state.
@@ -22,8 +22,29 @@ export async function recallPreset(id: PresetId): Promise<void> {
 /// slot identified by `id`. Resolves once the runtime has applied the
 /// committed event (the engine snapshots `ControlStore.values` at
 /// `State::apply_event` time and also activates the preset).
-export async function savePreset(id: PresetId): Promise<void> {
+export async function savePreset(id: PresetId, name?: string | null): Promise<void> {
+  if (name !== undefined) {
+    await invoke<void>('save_preset', { id, name });
+    return;
+  }
   await invoke<void>('save_preset', { id });
+}
+
+/// Rename (or clear the name of) an occupied preset slot for `sceneId`
+/// (passing `null` targets the active loaded scene). Returns the
+/// backend-normalized display name, or `null` when cleared.
+export async function renamePreset(
+  slot: PresetId,
+  name: string | null,
+  sceneId: string | null = null,
+): Promise<string | null> {
+  return await invoke<string | null>('rename_preset', { sceneId, slot, name });
+}
+
+/// Return the sorted list of occupied preset slots with their optional
+/// user-assigned display names for the active scene.
+export async function listSavedPresetSlots(): Promise<SavedPresetSlot[]> {
+  return await invoke<SavedPresetSlot[]>('list_saved_preset_slots');
 }
 
 /// Read the active preset id, or `null` when no preset has been

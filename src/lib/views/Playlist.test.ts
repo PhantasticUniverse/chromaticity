@@ -21,16 +21,19 @@ import {
   PLAYLIST_LIST_STORAGE_KEY,
   playlistStore,
 } from '../stores/playlist.svelte';
+import { presetStore } from '../stores/preset.svelte';
 
 describe('Playlist view (W35 inspector edit-mode)', () => {
   beforeEach(() => {
     playlistStore.reset();
+    presetStore.reset();
   });
 
   afterEach(() => {
     vi.useRealTimers();
     cleanup();
     playlistStore.reset();
+    presetStore.reset();
   });
 
   it('renders the playlist sidebar with the five fixture entries', () => {
@@ -316,5 +319,18 @@ describe('Playlist view (W35 inspector edit-mode)', () => {
     expect(rows[2]?.querySelector('.playlist-view__cue-preset')?.textContent?.trim()).toBe(
       'Slot 4',
     );
+  });
+
+  it('displays custom preset names alongside slot numbers in the Control Preset dropdown', () => {
+    presetStore.savedSlotNames = { 1: 'Warm Wash', 4: 'Laser Sweep' };
+    const { getByLabelText } = render(Playlist);
+    const presetSelect = getByLabelText('Cue control preset') as HTMLSelectElement;
+    const slot1Option = Array.from(presetSelect.options).find((o) => o.value === 'Slot 1');
+    const slot2Option = Array.from(presetSelect.options).find((o) => o.value === 'Slot 2');
+    const slot4Option = Array.from(presetSelect.options).find((o) => o.value === 'Slot 4');
+
+    expect(slot1Option?.textContent).toBe('Slot 1 — Warm Wash');
+    expect(slot2Option?.textContent).toBe('Slot 2');
+    expect(slot4Option?.textContent).toBe('Slot 4 — Laser Sweep');
   });
 });

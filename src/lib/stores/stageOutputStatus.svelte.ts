@@ -30,15 +30,19 @@ import {
 } from '../ipc/output';
 import {
   getRecorderStatus,
+  saveReplayBuffer,
+  setReplayBufferDuration,
   startRecording,
   stopRecording,
   type RecordingQualityOptions,
+  type ReplaySaveResultDto,
 } from '../ipc/recorder';
 import { registerStateMachine } from '../state/diagnostics';
 
 export const GO_LIVE_ARM_WINDOW_MS = 3000;
 export const STAGE_OUTPUT_POLL_INTERVAL_MS = 1000;
 export const RECORDING_QUALITY_STORAGE_KEY = 'chromaticity.recordingQuality.v1';
+export const DEFAULT_REPLAY_DURATION_SECS = 15;
 
 function sanitizeRecordingQuality(raw: unknown): RecordingQualityOptions {
   if (!raw || typeof raw !== 'object') return {};
@@ -122,11 +126,15 @@ class StageOutputStatusStore {
   private nativeOutputState = $state<NativeOutputState>('unknown');
   private recordingQualityState = $state<RecordingQualityOptions>(loadPersistedRecordingQuality());
   private replayState = $state<ReplaySaveState>('idle');
+  private replayDurationSecsState = $state<number>(DEFAULT_REPLAY_DURATION_SECS);
+  private lastReplayPathState = $state<string | null>(null);
   private adaptivePendingState = $state<boolean>(false);
 
   #outputReqSeq = 0;
   #recorderReqSeq = 0;
+  #replayDurationReqSeq = 0;
   #armTimer: ReturnType<typeof setTimeout> | null = null;
+  #replayFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
   #pollTimer: ReturnType<typeof setInterval> | null = null;
   #pollConsumers = 0;
 
@@ -193,6 +201,14 @@ class StageOutputStatusStore {
 
   get replay(): ReplaySaveState {
     return this.replayState;
+  }
+
+  get replayDurationSecs(): number {
+    return this.replayDurationSecsState;
+  }
+
+  get lastReplayPath(): string | null {
+    return this.lastReplayPathState;
   }
 
   get isAdaptivePending(): boolean {
@@ -389,10 +405,17 @@ class StageOutputStatusStore {
   async pollRecorderStatus(): Promise<void> {
     if (this.isRecordingBusy) return;
     const reqSeq = ++this.#recorderReqSeq;
+    const durationSeq = this.#replayDurationReqSeq;
     const status = await getRecorderStatus();
     if (reqSeq !== this.#recorderReqSeq || !status) return;
     untrack(() => {
       this.recorderState = status.is_recording ? { kind: 'recording', reqSeq } : { kind: 'idle' };
+      if (durationSeq === this.#replayDurationReqSeq) {
+        const reported = status.replay_duration_secs ?? status.replay_max_duration_secs;
+        if (typeof reported === 'number' && Number.isFinite(reported) && reported > 0) {
+          this.replayDurationSecsState = reported;
+        }
+      }
     });
   }
 
@@ -454,6 +477,49 @@ class StageOutputStatusStore {
     });
   }
 
+  /** Update the rolling replay buffer duration via IPC (`5..=120` s) with optimistic local state. */
+  async setReplayDuration(durationSecs: number): Promise<number> {
+    if (!Number.isFinite(durationSecs) || durationSecs <= 0) {
+      return this.replayDurationSecsState;
+    }
+    const reqSeq = ++this.#replayDurationReqSeq;
+    untrack(() => {
+      this.replayDurationSecsState = durationSecs;
+    });
+    const applied = await setReplayBufferDuration(durationSecs);
+    if (reqSeq !== this.#replayDurationReqSeq) {
+      return this.replayDurationSecsState;
+    }
+    if (applied !== null && Number.isFinite(applied) && applied > 0) {
+      untrack(() => {
+        this.replayDurationSecsState = applied;
+      });
+      return applied;
+    }
+    return durationSecs;
+  }
+
+  /** Save the rolling replay buffer to disk and surface a 3 s status notice. */
+  async saveReplay(): Promise<ReplaySaveResultDto | null> {
+    if (this.replayState === 'saving') return null;
+    this.#clearReplayFeedbackTimer();
+    untrack(() => {
+      this.replayState = 'saving';
+    });
+    const result = await saveReplayBuffer();
+    untrack(() => {
+      this.lastReplayPathState = result?.path ?? null;
+      this.replayState = result !== null ? 'saved' : 'preview';
+    });
+    this.#replayFeedbackTimer = setTimeout(() => {
+      this.#replayFeedbackTimer = null;
+      untrack(() => {
+        this.replayState = 'idle';
+      });
+    }, 3000);
+    return result;
+  }
+
   setAdaptivePending(pending: boolean): void {
     untrack(() => {
       this.adaptivePendingState = pending;
@@ -463,7 +529,9 @@ class StageOutputStatusStore {
   reset(): void {
     this.#outputReqSeq += 1;
     this.#recorderReqSeq += 1;
+    this.#replayDurationReqSeq += 1;
     this.#clearArmTimer();
+    this.#clearReplayFeedbackTimer();
     if (this.#pollTimer !== null) {
       clearInterval(this.#pollTimer);
       this.#pollTimer = null;
@@ -475,6 +543,8 @@ class StageOutputStatusStore {
       this.nativeOutputState = 'unknown';
       this.recordingQualityState = {};
       this.replayState = 'idle';
+      this.replayDurationSecsState = DEFAULT_REPLAY_DURATION_SECS;
+      this.lastReplayPathState = null;
       this.adaptivePendingState = false;
     });
     if (typeof localStorage !== 'undefined') {
@@ -509,6 +579,13 @@ class StageOutputStatusStore {
     if (this.#armTimer !== null) {
       clearTimeout(this.#armTimer);
       this.#armTimer = null;
+    }
+  }
+
+  #clearReplayFeedbackTimer(): void {
+    if (this.#replayFeedbackTimer !== null) {
+      clearTimeout(this.#replayFeedbackTimer);
+      this.#replayFeedbackTimer = null;
     }
   }
 

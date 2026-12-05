@@ -7,10 +7,32 @@
 // `app/shell/src/commands/preset.rs`, with monotonic request sequencing
 // and diagnostics registration (`preset`).
 
-import type { PresetId } from '../ipc/bindings';
+import type { PresetId, SavedPresetSlot } from '../ipc/bindings';
 import { registerStateMachine } from '../state/diagnostics';
 
-export type PresetStorePhase = 'idle' | 'loading' | 'recalling' | 'saving' | 'clearing';
+export type PresetStorePhase =
+  | 'idle'
+  | 'loading'
+  | 'recalling'
+  | 'saving'
+  | 'clearing'
+  | 'renaming';
+
+function parseSavedSlots(slots: readonly SavedPresetSlot[]): {
+  ids: PresetId[];
+  names: Record<number, string>;
+} {
+  const ids: PresetId[] = [];
+  const names: Record<number, string> = {};
+  for (const entry of slots) {
+    if (typeof entry?.slot !== 'number') continue;
+    ids.push(entry.slot);
+    if (typeof entry.name === 'string' && entry.name.trim().length > 0) {
+      names[entry.slot] = entry.name.trim();
+    }
+  }
+  return { ids, names };
+}
 
 class PresetStore {
   /** Active preset id reported by the engine, or `null` when none recalled. */
@@ -18,6 +40,9 @@ class PresetStore {
 
   /** Set of preset slot ids that currently hold a saved control snapshot. */
   savedIds: ReadonlySet<PresetId> = $state(new Set());
+
+  /** User-assigned display names keyed by preset slot id. */
+  savedSlotNames: Readonly<Record<number, string>> = $state({});
 
   /** Most recently cleared preset slot id (for explicit Alt-click clear feedback). */
   lastClearedId: PresetId | null = $state(null);
@@ -29,7 +54,7 @@ class PresetStore {
   #reqSeq = 0;
 
   /**
-   * Read the engine's current active preset and saved slot ids.
+   * Read the engine's current active preset and saved slot ids + names.
    * Used for mount-time hydration and as the post-commit read-back
    * step inside `recall()` / `save()`.
    */
@@ -41,15 +66,31 @@ class PresetStore {
       const id = await invoke<PresetId | null>('active_preset');
       if (reqSeq !== this.#reqSeq) return;
       this.activeId = id;
+      let hydratedFromSlots = false;
       try {
-        const saved = await invoke<PresetId[]>('list_saved_presets');
+        const slots = await invoke<SavedPresetSlot[]>('list_saved_preset_slots');
         if (reqSeq !== this.#reqSeq) return;
-        if (Array.isArray(saved)) {
-          this.savedIds = new Set(saved);
+        if (Array.isArray(slots)) {
+          const { ids, names } = parseSavedSlots(slots);
+          this.savedIds = new Set(ids);
+          this.savedSlotNames = names;
+          hydratedFromSlots = true;
         }
       } catch {
-        // Swallow — `list_saved_presets` may be unavailable outside Tauri
-        // or in partial test mocks; keep existing `savedIds`.
+        // Fall back to `list_saved_presets` when `list_saved_preset_slots`
+        // is unavailable or unmocked.
+      }
+      if (!hydratedFromSlots) {
+        try {
+          const saved = await invoke<PresetId[]>('list_saved_presets');
+          if (reqSeq !== this.#reqSeq) return;
+          if (Array.isArray(saved)) {
+            this.savedIds = new Set(saved);
+          }
+        } catch {
+          // Swallow — `list_saved_presets` may be unavailable outside Tauri
+          // or in partial test mocks; keep existing `savedIds`.
+        }
       }
     } catch {
       // Swallow — no Tauri runtime available; `activeId` stays at
@@ -94,14 +135,28 @@ class PresetStore {
    * activates the preset at `State::apply_event` time, so the
    * post-save refresh picks up `id` as the new `activeId`.
    */
-  async save(id: PresetId): Promise<void> {
+  async save(id: PresetId, name?: string | null): Promise<void> {
     const reqSeq = ++this.#reqSeq;
     this.phase = 'saving';
     try {
       const { invoke } = await import('@tauri-apps/api/core');
-      await invoke<void>('save_preset', { id });
+      if (name !== undefined) {
+        await invoke<void>('save_preset', { id, name });
+      } else {
+        await invoke<void>('save_preset', { id });
+      }
       if (reqSeq !== this.#reqSeq) return;
       this.savedIds = new Set([...this.savedIds, id]);
+      if (name !== undefined) {
+        const nextNames: Record<number, string> = { ...this.savedSlotNames };
+        const trimmed = name?.trim() ?? '';
+        if (trimmed.length > 0) {
+          nextNames[id] = trimmed;
+        } else {
+          delete nextNames[id];
+        }
+        this.savedSlotNames = nextNames;
+      }
       this.lastClearedId = null;
       const active = await invoke<PresetId | null>('active_preset');
       if (reqSeq !== this.#reqSeq) return;
@@ -118,10 +173,44 @@ class PresetStore {
   }
 
   /**
+   * Rename (or clear the name of) an occupied preset slot via `rename_preset`.
+   * Passing `sceneId = null` targets the active loaded scene.
+   */
+  async rename(slot: PresetId, name: string | null, sceneId: string | null = null): Promise<void> {
+    const reqSeq = ++this.#reqSeq;
+    this.phase = 'renaming';
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const normalized = await invoke<string | null>('rename_preset', { sceneId, slot, name });
+      if (reqSeq !== this.#reqSeq) return;
+      const nextNames: Record<number, string> = { ...this.savedSlotNames };
+      const resolved =
+        normalized === undefined
+          ? (name?.trim() ?? '') || null
+          : typeof normalized === 'string' && normalized.trim().length > 0
+            ? normalized.trim()
+            : null;
+      if (resolved !== null) {
+        nextNames[slot] = resolved;
+      } else {
+        delete nextNames[slot];
+      }
+      this.savedSlotNames = nextNames;
+    } catch {
+      // Swallow — no Tauri runtime available; `savedSlotNames` stays at
+      // its previous value.
+    } finally {
+      if (reqSeq === this.#reqSeq) {
+        this.phase = 'idle';
+      }
+    }
+  }
+
+  /**
    * Milestone 5d — clear preset slot `id` via `clear_preset`, remove it
-   * from `savedIds`, and perform post-commit `active_preset` and
-   * `list_saved_presets` read-backs so the UI reflects the engine's
-   * updated state.
+   * from `savedIds` and `savedSlotNames`, and perform post-commit
+   * `active_preset` and `list_saved_presets` read-backs so the UI
+   * reflects the engine's updated state.
    */
   async clear(id: PresetId): Promise<void> {
     const reqSeq = ++this.#reqSeq;
@@ -131,6 +220,11 @@ class PresetStore {
       await invoke<boolean>('clear_preset', { id });
       if (reqSeq !== this.#reqSeq) return;
       this.savedIds = new Set([...this.savedIds].filter((savedId) => savedId !== id));
+      if (id in this.savedSlotNames) {
+        const nextNames: Record<number, string> = { ...this.savedSlotNames };
+        delete nextNames[id];
+        this.savedSlotNames = nextNames;
+      }
       this.lastClearedId = id;
       const active = await invoke<PresetId | null>('active_preset');
       if (reqSeq !== this.#reqSeq) return;
@@ -139,7 +233,16 @@ class PresetStore {
         const saved = await invoke<PresetId[]>('list_saved_presets');
         if (reqSeq !== this.#reqSeq) return;
         if (Array.isArray(saved)) {
-          this.savedIds = new Set(saved);
+          const nextSaved = new Set(saved);
+          this.savedIds = nextSaved;
+          const prunedNames: Record<number, string> = {};
+          for (const [key, value] of Object.entries(this.savedSlotNames)) {
+            const slotNum = Number(key);
+            if (nextSaved.has(slotNum)) {
+              prunedNames[slotNum] = value;
+            }
+          }
+          this.savedSlotNames = prunedNames;
         }
       } catch {
         // Swallow — keep the optimistic removal when `list_saved_presets` is unavailable.
@@ -161,6 +264,7 @@ class PresetStore {
     this.phase = 'idle';
     this.activeId = null;
     this.savedIds = new Set();
+    this.savedSlotNames = {};
     this.lastClearedId = null;
   }
 }

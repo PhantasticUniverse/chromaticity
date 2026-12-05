@@ -326,7 +326,11 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       {bpmDisplay}
     </span>
     <span class="audio-reactivity__link-pill">
-      <span class="audio-reactivity__link-dot" aria-hidden="true"></span>
+      <span
+        class="audio-reactivity__link-dot"
+        class:audio-reactivity__link-dot--idle={linkPeerCount === 0}
+        aria-hidden="true"
+      ></span>
       Ableton Link · {linkPeerCount} peers
     </span>
     <span class="audio-reactivity__tempo-spacer" aria-hidden="true"></span>
@@ -367,7 +371,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     background: var(--color-bg-0);
     border-radius: var(--radius-xs);
     overflow: hidden;
-    margin-top: var(--space-xxs);
+    margin-top: var(--space-xs);
   }
   .audio-reactivity__band-fill {
     height: 100%;
@@ -381,7 +385,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     font-family: var(--font-family-mono);
     font-size: var(--font-size-mono-sm);
     color: var(--color-text-3);
-    margin-top: var(--space-xxs);
+    margin-top: var(--space-xs);
     font-variant-numeric: tabular-nums;
   }
   .audio-reactivity__fft {
@@ -423,8 +427,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   .audio-reactivity__link-pill {
     display: inline-flex;
     align-items: center;
-    gap: var(--space-xxs);
-    padding: 2px var(--space-sm);
+    gap: var(--space-sm);
+    padding: 2px var(--space-md);
     border: 1px solid var(--color-line-2);
     border-radius: 999px;
     font-family: var(--font-family-mono);
@@ -432,12 +436,17 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     text-transform: uppercase;
     letter-spacing: var(--letter-spacing-caps-sm);
     color: var(--color-text-2);
+    line-height: 1.2;
   }
   .audio-reactivity__link-dot {
     width: 6px;
     height: 6px;
+    flex-shrink: 0;
     border-radius: 50%;
     background: var(--color-primary);
+  }
+  .audio-reactivity__link-dot--idle {
+    background: var(--color-text-3);
   }
   .audio-reactivity__tempo-spacer {
     flex: 1;

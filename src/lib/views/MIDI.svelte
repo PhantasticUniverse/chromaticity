@@ -1636,7 +1636,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     margin-left: auto;
     display: inline-flex;
     align-items: center;
-    gap: var(--space-xxs);
+    gap: var(--space-xs);
     font-family: var(--font-family-mono);
     font-size: var(--font-size-caps-sm);
     text-transform: uppercase;
