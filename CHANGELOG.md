@@ -22,6 +22,20 @@ Pre-alpha desktop application and Rust engine workspace under active
 development. Highlights since initial scaffolding:
 
 ### Added
+- **Wave 7 parity & operator pack:** QuickJS helpers (`setControl`, range-scaled
+  deterministic `randomizeControl`, `BPMCounter`, `Timer`, `Vec2`, `Vec3`),
+  `chroma_Spectrum` G-channel 64-sample time-domain waveform, Studio Mode GPU
+  `Wipe` (L/R/U/D) & `Slide` (L/R) transitions, global `Shift+R` Replay Buffer +
+  `15s/30s/60s` selector (`set_replay_buffer_duration`), user-named presets
+  (`rename_preset`, `list_saved_preset_slots`, right-click inline rename in
+  Perform, named labels in Playlist), collapsible **Twitch Chat Dock** (zero-OAuth
+  IRCv3 + optional session-only OAuth reply, registered `twitchChat` state
+  machine), **Live Stream & REC Stats HUD** (`HH:MM:SS` timers + frames/fragments
+  strip), **Dev Mode Session Diagnostics Logger** (`Settings → Diagnostics` toggle
+  + secret-redacted `.json` export, registered `devSessionLog` state machine),
+  Perform `Shift+R` guard, off-Mix `SceneCanvas` Twitch frame forwarding, and
+  `DESIGN.md` root symlink (**114** registered IPC commands, **38** frontend state
+  machines).
 - Rust workspace crates under `engine/` (audio, authoring, core, entitlement,
   library, media, observability, runtime, scene), `integrations/` (MIDI, OSC,
   NDI, Syphon), and `app/` (Tauri 2 `shell`, `ui-bridge`).
@@ -49,15 +63,15 @@ development. Highlights since initial scaffolding:
   default): the stage output window is drawn straight from the GPU, with no
   frame readback or IPC copy, at the display's refresh rate and Retina size.
   The output window has no controls of its own in this mode: a fullscreen
-  toggle next to LIVE OUT in the top bar (or Ctrl-Cmd-F on the focused output)
+  toggle next to OUTPUT in the top bar (or Ctrl-Cmd-F on the focused output)
   handles fullscreen. The pointer is hidden over the output while it is
   fullscreen.
 - Local recordings (REC) carry audio: the program mix from the broadcast
   mixer, recorded with the video on one clock (H.264 + AAC in fragmented
   MP4). The mixer is now fed the live input's real audio, resampled to
   48 kHz, instead of a level value; its meters show real signal.
-- Save Replay includes the program audio for the saved 15 s, placed against
-  the frames on the same clock.
+- Save Replay includes the program audio for the saved replay window (15s / 30s /
+  60s presets, configurable 5–120 s), placed against the frames on the same clock.
 - Twitch streaming gains a **Program Mix** audio source on every platform:
   the mixer's output, written with the video from one clock. Silent and
   device options are unchanged. Real-app audio/video offset is not yet

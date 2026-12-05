@@ -19,7 +19,16 @@ of writing.
 
 ## Direct Twitch RTMPS Broadcasting (Wired Today)
 
-Chromaticity ships built-in **Twitch RTMPS/RTMP** live broadcasting directly from the **Mix** deck (`LiveBroadcast` controls) using hardware-accelerated `h264_videotoolbox` (macOS) or `libx264` via host `ffmpeg`, with automatic stream-key redaction and live audio capture on macOS. You can broadcast your multi-layer Mix composite (GPU shaders, webcam, local video/images, YouTube stream-in, and text overlays) straight to Twitch without needing OBS in between.
+Chromaticity ships built-in **Twitch RTMPS/RTMP** live broadcasting directly from the **Mix** deck (`LiveBroadcast` controls) using hardware-accelerated `h264_videotoolbox` (macOS) or `libx264` via host `ffmpeg`, with automatic stream-key redaction and live audio capture. You can broadcast your multi-layer Mix composite (GPU shaders, webcam, local video/images, YouTube stream-in, and text overlays) straight to Twitch without needing OBS in between.
+
+Key broadcast and recording surfaces wired today:
+
+- **Program Mix audio source** — 4-bus audio mixer written on one clock alongside the video stream so live shaders, media, and input audio stay locked in sync.
+- **Live Stream & REC Stats HUD** — real-time `HH:MM:SS` elapsed timers plus encoded frame and fragment counters for both streaming and local recording.
+- **Collapsible Twitch Chat Dock** — zero-OAuth IRCv3 read-only chat feed built into the workspace, with optional session-only OAuth reply toggled via the **`CHAT`** TopBar pill.
+- **Studio Mode transitions** — clean **Wipe (Left / Right / Up / Down)** and **Slide (Left / Right)** transitions between Preview and Program buses.
+- **Configurable Replay Buffer** — rolling **15s / 30s / 60s** instant replay buffer saved from anywhere in the app with the global **`Shift+R`** hotkey.
+- **Off-Mix frame forwarding** — switching from **Mix** to **Perform** mid-stream seamlessly forwards live `SceneCanvas` frames to the active stream and recorder without dropping the broadcast.
 
 ## External Frame-Sharing Bridges (Syphon / Spout / NDI)
 
@@ -140,9 +149,10 @@ pick it up without restart.
 The output adapter exposes an operator-facing health surface
 mirroring the camera adapter's health model — Bound, Disconnected,
 Negotiating, or Faulted with an operator-readable diagnostic. The
-TopBar adapter pills already render an OUT indicator that will read
-this health value once wired; see the Perform Mode page for the
-adapter-pill model.
+TopBar renders live status pills for `AUDIO`, `MIDI`, and `OSC`,
+conditional `● TWITCH` and `CHAT` pills during a broadcast, `REC` for
+local recording, and `OUTPUT` for the stage output window; see the
+[Perform Mode](perform-mode.md) page for the adapter-pill model.
 
 ### 4. Add the Syphon Client source in OBS
 
@@ -205,12 +215,12 @@ integration surface.
 | --- | --- | --- |
 | Syphon `publish_syphon_output` real-impl | Wave 1c-β follow-up | The `SyphonOutputAdapter::publish` method accepts a texture handle today; the engine-side wgpu ↔ `IOSurface` extraction and the framework-side `publishFrameTexture:onCommandBuffer:imageRegion:flipped:` call site are deferred. Once landed, OBS's Syphon Client will see the Chromaticity server. |
 | `list_syphon_servers` `NSDistributedNotificationCenter` observer | Wave 1c-β follow-up | The directory snapshot path is wired; the live notification observer that fires on server-add / server-update / server-remove is deferred. Affects only operator-facing server-list freshness in Chromaticity's input picker; OBS-side discovery already works through the canonical framework. |
-| Per-platform nokhwa concrete bindings | Wave 1c-β follow-up | Camera-adapter sibling work for the input side of the integration matrix. Not directly required for Syphon livestream output but tracked in the same cluster. |
+| macOS `nokhwa` webcam capture (`list_camera_devices`) | Wired today | Live macOS camera enumeration and capture (`list_camera_devices`) are wired today; Windows and Linux concrete camera bindings remain planned. |
 | Syphon `Send`-trait reconciliation | Wave 1c-β follow-up | Thread-safety reconciliation between the framework's main-thread affinity and the chromaticity scheduler-tick thread. |
 | Real hardware validation | Wave 1c-β follow-up | The current T2 corpus uses a mock framework trait; live-bus validation on AO dev rigs is deferred. |
 | Spout (Windows) adapter | Future PR | The Windows-equivalent integration is not yet started. Once shipped, this page will gain a Windows recipe that mirrors the macOS flow with source-type substitution. |
 | NDI adapter activation | Future PR | Scaffolded reference only at present. NDI's value is cross-machine routing (Chromaticity on one workstation, OBS on another over LAN); when the adapter lands, this page will gain a multi-machine recipe. |
-| First-party video recorder | Future PR | A direct-to-disk video capture path internal to Chromaticity is an FAQ-surfaced operator request that depends on the same `publish_syphon_output` real-impl as a prerequisite (the encoder consumes the same `IOSurface` extraction). |
+| First-party H.264 + AAC fMP4 recording (`REC`) & Replay Buffer (`Shift+R`) | Wired today | Crash-safe local H.264 + AAC fMP4 recording (`REC` TopBar control) and configurable 15s / 30s / 60s Replay Buffer (`Shift+R`) are wired today with configurable CRF, FPS, and audio bitrate in Settings. |
 
 ## Audio capture posture
 
@@ -234,4 +244,4 @@ virtual loopback device in **Settings → Audio**.
 
 ---
 
-<!-- Clean-room authored against integrations/syphon-adapter/src/{lib,adapter}.rs module-level doc-prose + CLAUDE.md "Wave 1c-β follow-ups" + "Out-of-scope (AO-deferred)" sections + ADR-021 (Syphon I/O adapter) + the Wave 1c-α-2 audio bootstrap producer notes; never derived from Contents/ or chromaticity-planning/ per docs/29. -->
+<!-- Clean-room authored against integrations/syphon-adapter/src/{lib,adapter}.rs module-level doc-prose + ADR-021 (Syphon I/O adapter) + ADR-022 (System Audio Process Tap); never derived from Contents/ or chromaticity-planning/ per docs/governance/29-cleanroom-legal-policy-baseline.md. -->

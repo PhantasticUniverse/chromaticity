@@ -307,9 +307,9 @@ The shell grid is fixed:
 
 The rail is the persistent left navigation (`Perform`, `Mix`, `Library`, `Author`, `Playlist`, `Sources`, `Patch`, `MIDI`, `OSC`, `Audio`, `Import`, `Settings`, `Help`). The topbar carries product identity (left), live HUD on Perform/Scene/Audio views (center: timecode / beat dots / BPM / VU stereo), and a zero-collision telemetry + output cluster (right):
 
-- **Telemetry pills:** `AUDIO`, `MIDI`, `OSC` (plus read-only `● TWITCH` status chip only while a broadcast stream is live, and `MIDI CLK` when external MIDI clock sync is active).
-- **Output & capture controls:** `MONITOR` (toggles the in-app preview dock; hidden on `Perform`, `Mix`, `Welcome`, and `Settings` where a live canvas or non-stage context is already present), `REC` (local crash-safe fMP4 recording), and `OUTPUT` (1-click opens the external borderless GPU window → `OUTPUT · ON` → 2-click 3 s safety confirmation `CLOSE OUTPUT?`, synced with `Settings → Stage Output Window`).
-- **Scene transport vs. broadcast:** Auto-advance (`CYCLE` — `8B / 16B / 32B`) lives inside Perform's scene transport rather than the TopBar. Broadcast Studio Mode (Program/Preview dual deck, GPU A/B dissolve T-bar, RTMP stream control, Replay Buffer, audio gate/comp/pan) lives in the dedicated `Mix` view.
+- **Telemetry pills:** `AUDIO`, `MIDI`, `OSC` (plus read-only `● TWITCH` status chip only while a broadcast stream is live, `MIDI CLK` when external MIDI clock sync is active, and `DEV LOG` badge when Dev Mode diagnostics logging is enabled).
+- **Output & capture controls:** `MONITOR` (toggles the in-app preview dock; hidden on `Perform`, `Mix`, `Welcome`, and `Settings` where a live canvas or non-stage context is already present), conditional `CHAT` toggle button (with unread count badge) for the collapsible Twitch Chat Dock, `REC` (local crash-safe fMP4 recording), and `OUTPUT` (1-click opens the external borderless GPU window → `OUTPUT · ON` → 2-click 3 s safety confirmation `CLOSE OUTPUT?`, synced with `Settings → Stage Output Window`).
+- **Scene transport vs. broadcast:** Auto-advance (`CYCLE` — `8B / 16B / 32B`) lives inside Perform's scene transport rather than the TopBar. Broadcast Studio Mode (Program/Preview dual deck, GPU A/B dissolve plus Wipe L/R/U/D & Slide L/R transitions via T-bar, Live Stream & REC Stats HUD, RTMP stream control, configurable 15s/30s/60s Replay Buffer with global `Shift+R`, user-named presets, and audio gate/comp/pan) lives in the dedicated `Mix` view.
 
 Only the main view scrolls.
 
@@ -360,6 +360,8 @@ Beyond the frontmatter contract, the operator-facing surface includes these prim
 - **Empty state** — dotted orbit-ring (40s slow rotation, reduce-motion-safe) + accent-glowing icon disc + title + body + action row + mono meta.
 - **Snap panel** — 8-slot grid above status bar, Perform view only. (Engine surface is 16 slots — `SnapSlotId::MAX = 15` — the SnapBar widget trims to the first 8 per the bundle's `extras.jsx` fixture.) Empty slots `text-4` / `bg-3`. Filled slots `text-1` / `bg-2` with category-colored 2px left accent. Active slot adds a `primary` underline. Each slot carries an operator-editable label below the slot number (localStorage-persisted; right-click to rename).
 - **Adapter pill** — six glyphs `○ ◔ ● △ ✕ ⛉` for off / warming / ok / rate-limited / disconnected / blocked.
+- **Twitch Chat Dock** — collapsible IRCv3 chat panel (`twitchChat` state machine) supporting zero-OAuth read-only viewing and optional session-only OAuth replies, toggled from `Mix` or the conditional TopBar `CHAT` button with unread badge.
+- **Dev Mode — Session Diagnostics Logger** — toggled under `Settings → Diagnostics` (`devSessionLog` state machine, surfaced via the TopBar `DEV LOG` badge when active); captures structured runtime events and exports secret-redacted `.json` session bundles.
 - **Feature-locked affordance** — `[data-cap]` declarative selector. MVP is watermark-only; non-watermark locks render under future `[data-cap-enforcement="denied"]` state at 0.68 opacity, desaturated fill, `cursor: not-allowed`, 10px lock glyph injected via `::after`. Unconditionally-free capabilities (`render.pause`, playlist nav, preset recall, Snap slots, `scene.export`, `transitions.off`) must never carry `[data-cap]`.
 
 ## Do's and Don'ts

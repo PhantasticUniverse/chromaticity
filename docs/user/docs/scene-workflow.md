@@ -72,6 +72,24 @@ Passes are declared under the `PASSES` array. Single-pass scenes leave
 pass and reference earlier passes via the multipass uniforms documented
 under [Chromaticity Uniforms](chroma-uniforms.md).
 
+## Scene scripting (`script.js` QuickJS API)
+
+When a `.chroma` package includes `script.js`, Chromaticity runs it
+inside a sandboxed QuickJS runtime and calls `setup()`, `update(dt)`,
+and `transition()` on the engine tick. The live script host exposes:
+
+- **Control & uniform writers** — `setControl(name, val)` updates a
+  declared scene control; `setUniform(name, val)` writes into the
+  16-slot `chroma_ScriptUniform0..3` UBO read by `main.glsl`.
+- **Control helpers** — `randomizeControl(name)` (range-scaled to the
+  control's declared `MIN`/`MAX`) and `defaultControl(name)` (resets to
+  `DEFAULT`).
+- **Timing & vector utilities** — `BPMCounter`, `Timer`, `Vec2`, and
+  `Vec3` helper classes for beat-synced accumulators, smooth timers,
+  and 2D/3D math without external dependencies.
+- **Control event handlers** — per-control callbacks invoked when an
+  operator, preset, MIDI, or OSC message updates a control value.
+
 ## Live reload while authoring
 
 The authoring environment watches every file in the active package and
@@ -120,4 +138,4 @@ directly to the offending path.
 
 ---
 
-<!-- Clean-room authored from docs/05-scene-system.md, docs/37-authoring-environment-spec.md, engine/scene/src/schema.rs (slice-3a wire-format module-level prose), and engine/authoring/src/live_reload.rs; never derived from Contents/ or chromaticity-planning/ per docs/29. -->
+<!-- Clean-room authored from docs/architecture/05-scene-system.md, docs/architecture/37-authoring-environment-spec.md, engine/scene/src/schema.rs (slice-3a wire-format module-level prose), and engine/authoring/src/live_reload.rs; never derived from Contents/ or chromaticity-planning/ per docs/governance/29-cleanroom-legal-policy-baseline.md. -->

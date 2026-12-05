@@ -35,7 +35,15 @@ layout(set = 0, binding = 0, std140) uniform ChromaUniforms {
     vec4 chroma_Ctrl0;      // user controls 0..3
     vec4 chroma_Ctrl1;      // user controls 4..7
     vec4 chroma_Ctrl2;      // user controls 8..11
-    vec4 chroma_Ctrl3;      // user controls 12..15 (including XY.y & script.js)
+    vec4 chroma_Ctrl3;      // user controls 12..15
+    vec4 chroma_Ctrl4;      // user controls 16..19
+    vec4 chroma_Ctrl5;      // user controls 20..23
+    vec4 chroma_Ctrl6;      // user controls 24..27
+    vec4 chroma_Ctrl7;      // user controls 28..31 (32 shader control channels total)
+    vec4 chroma_ScriptUniform0; // script.js setUniform slots 0..3
+    vec4 chroma_ScriptUniform1; // script.js setUniform slots 4..7
+    vec4 chroma_ScriptUniform2; // script.js setUniform slots 8..11
+    vec4 chroma_ScriptUniform3; // script.js setUniform slots 12..15 (16 script slots total)
     // Optional extended reactive envelopes (appended when shader references chroma_AudioEnv0):
     vec4 chroma_AudioEnv0;  // x = level, y = hits, z = presence, w = time
     vec4 chroma_AudioEnv1;  // x = bass_level, y = bass_hits, z = bass_presence, w = bass_time
@@ -56,11 +64,13 @@ on the audio-analysis thread, which the audio-to-render adapter
 marshals into the GPU uniform slots above. Uniforms that read zero are the
 documented all-zero baseline for "no audio observed yet"; in `Auto` BPM mode,
 `chroma_BPM.x` reports `0.0` until audio tempo locks (or locks to the operator's
-manual tempo in `Manual` mode). The beat shapes
-(`chroma_BPMTwitcher`, `chroma_BPMSin2/4/8`, `chroma_BPMTri/2/4/8`) and the
-`chroma_Spectrum` sampler (backed by `chroma_AudioFFT[8]`) are currently
-computed live only for imported `.synScene` shaders; for native `.chroma`
-shaders they are planned (marked below).
+manual tempo in `Manual` mode). The `chroma_Spectrum` `64×1` `sampler2D`
+is live for both native `.chroma` and imported `.synScene` shaders,
+packing the 64-band FFT spectrum in **R** and the live 64-sample
+time-domain waveform in **G**. The beat shapes
+(`chroma_BPMTwitcher`, `chroma_BPMSin2/4/8`, `chroma_BPMTri/2/4/8`) are
+currently computed live only for imported `.synScene` shaders; for
+native `.chroma` shaders they are planned (marked below).
 
 ### Scalar audio uniforms (runtime & planned catalog)
 
@@ -86,7 +96,7 @@ shaders they are planned (marked below).
 | Uniform | Type | Live GPU Status | Description |
 | --- | --- | --- | --- |
 | `chroma_AudioFFT[8]` | `float[8]` | Live (std140 binding 0) | Eight log-spaced FFT band magnitudes covering 20 Hz to 20 kHz; element 0 is the lowest band, element 7 is the highest |
-| `chroma_Spectrum` | `sampler1D` | Live (imported `.synScene`) / Planned (native `.chroma`) | Per-frame audio sampler (`r=Raw FFT, g=Juiced, b=Smooth, a=Waveform`); bridged from `chroma_AudioFFT[8]` on imported `.synScene` shaders |
+| `chroma_Spectrum` | `sampler2D` (`64×1`, `textureSize == ivec2(64, 1)`) | Live (native `.chroma` & imported `.synScene`) | Per-frame `64×1` audio texture: **R** = 64-band FFT spectrum (`spectrum_64`), **G** = live 64-sample time-domain waveform (`waveform_64`) |
 | `chroma_LevelTrail` | `sampler1D` | Planned | Per-band historical levels over time, newest sample at `u=0` |
 
 ## Time uniforms
@@ -156,7 +166,7 @@ zero-valued sample at render time.
 
 *Authored from `engine/render/src/audio_adapter.rs` (canonical
 `UNIFORM_NAME_*` constants), `engine/audio/src/uniforms.rs` (producer
-shape and band semantics), `docs/36-reactive-symbol-catalog.md`
+shape and band semantics), `docs/architecture/36-reactive-symbol-catalog.md`
 (reactive symbol catalog), and the
 `docs/adr/ADR-019-audio-uniform-ipc-bridge.md` IPC contract. Clean-room
-per `docs/29-cleanroom-legal-policy-baseline.md`.*
+per `docs/governance/29-cleanroom-legal-policy-baseline.md`.*

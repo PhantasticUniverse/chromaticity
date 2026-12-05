@@ -17,8 +17,8 @@ A pattern catalogue for scene authors. Three top-level sections:
 2. [GLSL pitfalls](#2-glsl-pitfalls) — common foot-guns when writing
    shaders against the `chroma_*` uniform surface.
 3. [GLSL performance](#3-glsl-performance) — cost considerations,
-   when to reach for Lygia, and the honest picture of what the V1
-   preview adapter does and doesn't render.
+   when to reach for Lygia, and how the live `wgpu`/Metal preview
+   pipeline renders your shader.
 
 Read top-down on the first pass; each subsection is a named pattern
 or pitfall and is independently citable. If you only have five
@@ -26,7 +26,7 @@ minutes, the four most leverage-y items are
 [Control surface composability](#13-snap-friendliness-and-the-control-surface-as-a-state-vector),
 **Coerce booleans through `> 0.5`** (§2.2),
 [Branchless over divergent branches](#32-prefer-branchless-arithmetic-over-uniform-branching),
-and [The canvas-2d preview is not your scene](#36-the-canvas-2d-preview-adapter-is-not-your-final-render).
+and [Live `wgpu`/Metal preview vs. stage output](#36-live-wgpumetal-preview-and-stage-output).
 
 ---
 
@@ -182,34 +182,19 @@ The `PARAMS` field on a control carries variant-specific smoothing
 payload (target half-life, smoothing window, etc.) when the variant
 uses one.
 
-### 1.8 How the preview adapter consumes named controls
+### 1.8 How controls bind into the live GPU renderer
 
-The Perform / Library / Author preview tiles render through the
-canvas-2d procedural adapter (`SceneCanvas.svelte`), not through a
-GPU GLSL pipeline. The preview is wireframe-faithful for procedural
-shapes but is **not** rasterising your scene's actual shader. The
-ADR-011 GPU pipeline lands in Phase-2+; until then, the preview
-adapter reads three named pre-multiplier control names verbatim:
+Perform, Library, and Author render your actual GLSL shader live on the
+GPU via `wgpu` (Metal on macOS, DX12/Vulkan on Windows and Linux). Every
+declared control in `CONTROLS` packs into the `chroma_Ctrl0..7` UBO
+slots (32 scalar channels total) and updates on the next frame when
+dragged in Perform or driven by `script.js`, MIDI, or OSC.
 
-- **`speed`** (slider in `[0, 1]`, nominal `0.5`) pre-multiplies the
-  renderer's time argument. `0.0` freezes the preview, `1.0` runs at
-  2x.
-- **`intensity`** (slider in `[0, 1]`, nominal `0.5`) pre-multiplies
-  the renderer's audio-level argument with the same 2x scaling.
-- **`tint`** (vec3 or vec4 in `[0, 1]` per channel) draws a
-  translucent overlay over the procedural vignette at 20% of the
-  supplied alpha.
-
-Plus four control-coverage extras: `invert`, `mirror`, `hor_mirror` /
-`horizontal_mirror`, `vert_mirror` / `vertical_mirror`. These render
-as post-pass overlays at the canvas-2d adapter level.
-
-**Pattern.** If you want your scene's preview tile to "do the right
-thing" without operators having to imagine the GPU render, name your
-top-level speed / intensity / tint controls exactly those three
-spellings. The preview adapter will respect them. Other controls
-still dispatch through the runtime command bus to the engine —
-they're just not visualised in the canvas-2d preview.
+Only scenes without a `main.glsl` shader fall back to a lightweight
+procedural placeholder. For normal `.chroma` scenes, name your controls
+for the operator (`speed`, `intensity`, `tint`, etc.) and bind them
+directly in GLSL — what you see in the preview is your real shader
+output.
 
 ---
 
@@ -491,8 +476,8 @@ composes against the `chroma_*` uniforms cleanly.
 - Performance-critical inner loops where the call boundary cost
   (or per-call uniform setup, if the helper expects extra
   arguments) is comparable to the helper's body.
-- Anything where you need exact control over WGSL transpile
-  semantics (Phase-2+ when the GPU pipeline lands).
+- Anything where you need exact control over Naga/WGSL transpile
+  semantics in the live `wgpu` pipeline.
 
 **License-trial caveat.** Lygia ships under Prosperity-3.0.0 with a
 30-day commercial trial. The trial does not bind Chromaticity's
@@ -528,40 +513,25 @@ precision; that doubles or quadruples the framebuffer memory
 footprint compared to a default 8-bit-per-channel target. Use
 `FLOAT` only when you need HDR or feedback accumulation precision.
 
-### 3.6 The canvas-2d preview adapter is not your final render
+### 3.6 Live `wgpu`/Metal preview and stage output
 
-The preview tiles in Perform / Library / Author are rendered by
-`src/lib/widgets/SceneCanvas.svelte` against the 16 procedural
-renderers in `scene-renderers.ts`. This is an **operator preview
-adapter**, not a GPU rasterisation of your shader. Specifically:
+Perform, Library thumbnails, and Author all render your actual
+`main.glsl` shader on the GPU through Chromaticity's live `wgpu`/Metal
+pipeline (`render_gpu_frame` and `render_scene_thumbnail`), including
+`chroma_*` audio uniforms, `chroma_Spectrum` (`64×1`), `chroma_Media`,
+`script.js` uniforms, and the GPU Meta Controls post-pass.
 
-- It runs on the main UI thread via `requestAnimationFrame` and
-  HTML `CanvasRenderingContext2D`.
-- It resolves a `SceneKind` from your scene's metadata (title,
-  tags, category) and picks one of 16 procedural patterns to
-  display.
-- It honours the three named pre-multipliers (`speed`,
-  `intensity`, `tint`) plus the four mirror / invert post-pass
-  flags described in §1.8 above.
-- It reads the live audio snapshot when present so the preview
-  pulse responds to real audio.
+The lightweight procedural fallback only runs when a scene has no
+`main.glsl` source at all. Keep two scaling differences in mind when
+polishing visuals:
 
-What it does **not** do:
-
-- Execute your `main.glsl` source.
-- Render your multipass chain.
-- Resolve `lygia/` includes.
-- Respect any uniform other than the named pre-multipliers above.
-
-ADR-011 Phase-2+ work will replace the preview adapter with a real
-wgpu-backed mini renderer that does run your shader. Until then,
-the preview communicates "this is what the scene's about" rather
-than "this is what your shader literally outputs at this moment."
-
-**Pattern.** Don't tune your scene's look against the preview tile.
-Tune it against the live render (Perform's main canvas, Author's
-live-preview pane in non-preview-tile mode). Use the preview tile
-as a visual table-of-contents.
+- **Preview vs. Stage resolution** — Perform preview tiles run at a
+  lower pixel count than a 1080p/4K fullscreen stage output. Always
+  verify fine line weights, noise frequencies, and fragment cost at
+  your target stage resolution using the `OUTPUT` window.
+- **Native output path** — Enabling **Settings → Native output** draws
+  directly from the GPU swap chain without CPU frame readback for full
+  display refresh rate and Retina sharpness.
 
 ### 3.7 Profile against the live runtime, not synthetic frames
 
@@ -618,7 +588,7 @@ attribution material, not ship-time content):
   licensed primitives for SDF, noise, palette, raymarching.
 - The Lygia shader library at `github.com/patriciogonzalezvivo/lygia`
   — currently trial-vendored, see the project's
-  in-repo `docs/56-shader-sourcing-research.md` for the license
+  in-repo `docs/research/56-shader-sourcing-research.md` for the license
   posture.
 - The Book of Shaders — excellent pedagogical reference. The
   example code in that repository ships under a proprietary
@@ -630,8 +600,8 @@ attribution material, not ship-time content):
 *Authored from `engine/scene/src/schema.rs` (control schema
 shape), `engine/scene/tests/fixtures/scenes/` (representative
 scene fixtures), `third_party/lygia/` (vendored shader library),
-`src/lib/widgets/SceneCanvas.svelte` (canvas-2d preview adapter),
-`docs/56-shader-sourcing-research.md` (Lygia license posture),
-and `docs/comparison/features/ssf-format.md` (best-practices
+`src/lib/widgets/SceneCanvas.svelte`,
+`docs/research/56-shader-sourcing-research.md` (Lygia license posture),
+and `docs/research/comparison/ssf-format.md` (best-practices
 parity gap). Clean-room per
-`docs/29-cleanroom-legal-policy-baseline.md`.*
+`docs/governance/29-cleanroom-legal-policy-baseline.md`.*

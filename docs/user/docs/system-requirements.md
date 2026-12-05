@@ -87,17 +87,18 @@ place, the UI banner is not yet wired.
 
 ## 4. Audio interface guidance
 
-Audio capture binds the host's **default input device** by default on
-each platform. On macOS that resolves to the built-in microphone (not
-system audio output); routing system audio through Chromaticity
-requires a virtual loopback driver (BlackHole, Loopback, or
-equivalent) configured as the default input. On Windows the equivalent
-is WASAPI loopback or Voicemeeter; on Linux, a PulseAudio /
-PipeWire monitor source.
+On macOS, Chromaticity ships zero-install **Core Audio Process Tap**
+system-audio loopback (`ADR-022`), selectable directly as **System
+Audio** in Settings → Audio without installing BlackHole or any third-party
+virtual driver. It also supports built-in microphones, class-compliant
+USB/Thunderbolt interfaces, and multi-channel DJ controller Master-vs-Cue
+stereo-pair isolation. On Windows, use WASAPI loopback or a virtual cable
+(VB-Cable / Voicemeeter); on Linux, use a PulseAudio / PipeWire monitor
+source.
 
 | Property      | Floor                       | Recommended                       |
 | ------------- | --------------------------- | --------------------------------- |
-| Interface     | Built-in input              | Class-compliant USB or Thunderbolt |
+| Interface     | Built-in input or System Audio Tap | Class-compliant USB or Thunderbolt |
 | Sample rate   | 44.1 kHz                    | 48 kHz                            |
 | Bit depth     | 16-bit                      | 24-bit                            |
 | Channel count | Mono (analysis is mono-mix) | Stereo                            |
@@ -107,9 +108,9 @@ The analysis pipeline mixes input down to mono before FFT / RMS / peak
 extraction so multichannel interfaces are not necessary for visual
 reactivity. The `latency_hint` field on the Audio settings (`low` /
 `balanced` / `high`) trades audio-to-visual response latency against
-buffer-underrun resilience under CPU pressure. Audio devices do not
-hot-swap mid-show — changes apply at the next analysis-thread restart
-(typically the next scene load).
+buffer-underrun resilience under CPU pressure. Input device selection,
+DJ stereo-pair routing, and pre-AGC gain **hot-swap live** mid-show
+without restarting Chromaticity or interrupting stage output.
 
 ## 5. MIDI device guidance
 
@@ -126,12 +127,13 @@ class-compliant USB MIDI controller works without a vendor driver.
 
 What the adapter parses and surfaces today: Note On / Off, Control
 Change (7-bit), Pitch Bend, Program Change, Channel Pressure,
-Polyphonic Aftertouch, and 14-bit CC pairs. MPE is intentionally
-deferred to V2 with a `diagnostic-fires-once` rejection. SysEx is
-logged-only.
+Polyphonic Aftertouch, 14-bit CC pairs, and real-time **`0xF8` MIDI
+Clock** sync (24 PPQN BPM tracking, surfaced in the TopBar `MIDI CLK`
+pill). MPE is intentionally deferred to V2 with a `diagnostic-fires-once`
+rejection. SysEx is logged-only.
 
-MIDI learn captures a single message at a time at this build; the
-binding-to-control wire is a known follow-up.
+MIDI learn binds incoming messages directly to live scene controls,
+meta controls, and transport actions from the MIDI mapping panel.
 
 ## 6. Network
 
@@ -176,6 +178,8 @@ Files written into that directory today:
 | ------------------------------------- | ------------------------------------------------------------------------ |
 | `settings.toml`                       | Persisted Audio / Graphics / Storage / General settings, theme, OSC ports. |
 | `settings.toml.malformed-<timestamp>` | Quarantined copy of an unparseable settings file. Hand-correctable.      |
+| `presets.json`                        | Scene-scoped user presets (`PresetStoreV2`) with custom names.           |
+| `scene-feedback.json`                 | Persisted operator scene ratings and feedback notes.                     |
 | `crash-resume.bin`                    | Crash-resume snapshot for next-launch state restoration.                 |
 
 Settings persistence uses TOML so operators can hand-correct a file
@@ -218,7 +222,7 @@ a refusal.
 | Crash-injection drill (`SIGKILL` / panic-in-render) | Pending | Restoration helpers shipped; full-injection harness is hardware-gated. |
 | Power-source-aware battery preference UI     | Pending       | Selection policy plumbs the flag; OS-side power query + banner deferred. |
 | TDR-history warning on Windows               | Pending       | Counter is plumbed in policy; warning surface deferred.                |
-| Camera input on Windows / Linux              | Pending       | macOS path lands first; per-platform `nokhwa` bindings are a Wave 1c-β follow-up. |
+| Camera input on Windows / Linux              | Pending       | macOS `nokhwa` webcam capture is wired today; Windows and Linux concrete bindings remain planned. |
 | Syphon output                                | macOS only    | Protocol constraint; cross-platform alternative (Spout on Windows) is a future widening. |
 | MPE MIDI                                     | Deferred (V2) | Rejection fires a one-time diagnostic.                                 |
 
@@ -230,4 +234,4 @@ network surface in full.
 
 ---
 
-<!-- Clean-room authored from Cargo.toml MSRV / edition pins, rust-toolchain.toml channel, app/shell/tauri.conf.json bundle target list, docs/adr/ADR-011 §7 GPU selection clauses, docs/adr/ADR-013 networking defaults, engine/render/src/adapter_selection.rs ranking contract, integrations/osc-adapter/src/defaults.rs constants, integrations/midi-adapter/src/lib.rs midir 0.10 surface, engine/runtime/src/settings.rs TOML persistence + quarantine model, and app/shell/src/lib.rs settings.toml + crash-resume.bin path conventions; never derived from Contents/ or chromaticity-planning/ per docs/29. -->
+<!-- Clean-room authored from Cargo.toml MSRV / edition pins, rust-toolchain.toml channel, app/shell/tauri.conf.json bundle target list, docs/adr/ADR-011 §7 GPU selection clauses, docs/adr/ADR-013 networking defaults, engine/render/src/adapter_selection.rs ranking contract, integrations/osc-adapter/src/defaults.rs constants, integrations/midi-adapter/src/lib.rs midir 0.10 surface, engine/runtime/src/settings.rs TOML persistence + quarantine model, and app/shell/src/lib.rs settings.toml + crash-resume.bin path conventions; never derived from Contents/ or chromaticity-planning/ per docs/governance/29-cleanroom-legal-policy-baseline.md. -->

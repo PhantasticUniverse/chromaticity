@@ -159,8 +159,9 @@ scenes) iChannel texture binding slots.
 | ------------ | ---------- | ---------------------------------------------- | -------------------------------------------------------------- |
 | PNG          | Wired      | Scene thumbnails, Library cover images         | Operator-supplied PNGs are loaded through the standard asset path. |
 | JPEG         | Wired      | Library cover images, iChannel texture binding | Standard `.jpg` / `.jpeg`.                                     |
-| GIF          | Deferred   | —                                              | No animated-GIF playback at MVP.                               |
-| HEIC / WebP  | Deferred   | —                                              | Not in scope; convert externally.                              |
+| GIF          | Wired (Mix) | Mix deck image/media layers                    | Decoded live in the Mix deck (`liveMediaStore`).               |
+| WebP         | Wired (Mix) | Mix deck image/media layers                    | Decoded live in the Mix deck (`liveMediaStore`).               |
+| HEIC         | Deferred    | —                                              | Not in scope; convert externally.                              |
 | Cubemaps     | Deferred   | —                                              | Shadertoy `mainCubemap` entrypoint is deferred to a future multipass-import pathway. |
 
 Scene thumbnails are rendered live on the GPU via `render_scene_thumbnail`
@@ -171,17 +172,18 @@ placeholder only when a scene has no `main.glsl`.
 
 ## Video
 
-Video input and output are partially scaffolded but **not wired
-end-to-end at MVP**.
+Video capture, scene media texture upload, Mix playback, and local
+recording are wired on macOS today; cross-process Syphon/Spout/NDI
+frame-sharing bridges remain follow-up work.
 
 | Surface                | Status       | Notes                                                              |
 | ---------------------- | ------------ | ------------------------------------------------------------------ |
-| Camera capture (input) | Synthetic    | `CameraAdapter` trait + `NokhwaInputAdapter` surface ship; per-platform concrete bindings (`input-avfoundation` on macOS, `input-msmf` on Windows) are deferred. `bind` returns `DeviceNotFound`; `enumerate` returns an empty list until the deferred backend lands. |
-| Webcam in scenes       | Deferred     | Shadertoy iChannel webcam mapping is reserved with a diagnostic; the body still compiles, but no live webcam feed binds at MVP. |
+| Camera capture (input) | Wired (macOS) | Live macOS `nokhwa` webcam enumeration and capture (`list_camera_devices`) are wired today; Windows (`input-msmf`) and Linux concrete bindings remain planned. |
+| `chroma_Media` GPU upload | Wired     | Webcam, display capture, loaded media files, and the test card upload live as a `sampler2D` (`chroma_Media`) to GPU shaders (downscaled to fit 640×360 at up to 30 fps). |
 | Syphon input (macOS)   | Synthetic    | `SyphonInputAdapter` surface ships per ADR-021. Concrete cross-process consumption is gated behind the Wave 1c-β `Send`-trait reconciliation + directory observer follow-ups. |
 | Syphon output (macOS)  | Synthetic    | `SyphonOutputAdapter` surface ships; `publish_syphon_output` real-impl is a deferred follow-up. |
 | Spout (Windows)        | Deferred     | Not yet scoped; the Syphon adapter is macOS-only by design.        |
-| Video file playback    | Wired (Mix)  | Local `.mp4` / `.webm` / image layers and Direct YouTube URL stream-in play live inside the **Mix** deck (`liveMediaStore`); native GPU texture decode for GLSL `chroma_Media` samplers remains planned. |
+| Video file playback    | Wired        | Local `.mp4` / `.webm` / image layers and Direct YouTube URL stream-in play live inside the **Mix** deck (`liveMediaStore`), and local media uploads to GLSL `chroma_Media`. |
 
 ### Camera pixel formats (planned)
 
@@ -210,9 +212,9 @@ universally supported across Syphon consumers on macOS.
 | ------------------------- | ---------- | ------------------------------------------------------------------------ |
 | `.chroma` scene export    | Wired      | Saving a scene from the in-app authoring environment is a free-tier capability. |
 | `.chromaShow` show bundle | Synthetic  | Format harness ships: tar container with a flat `manifest.json` plus per-file SHA-256 + manifest SHA-256. Recovery / rollback semantics are Phase-4+ scope; bundle-level ed25519 signing is `EV-ENTITLEMENT-ENFORCEMENT` scope and layers on top of the checksum surface. |
-| Output recording (video)  | Planned    | Crash-safe `Fmp4Muxer` + `ReplayBuffer` ship in `engine/runtime`; standalone hardware H.264/AAC packet encoding remains Phase 7a. |
-| Output recording (audio)  | Planned    | System audio capture (macOS Core Audio Process Tap) is wired for live analysis and Twitch RTMPS; standalone file recording muxing remains Phase 7a. |
-| Screenshot (PNG)          | Deferred   | Not yet wired through the rendering backend.                             |
+| Output recording (video + audio) | Wired | Crash-safe H.264 + AAC fragmented MP4 (`fMP4`) recording via TopBar `REC` with configurable CRF, FPS, and audio bitrate in Settings. |
+| Replay Buffer (5–120 s)   | Wired      | Rolling 5–120 s Replay Buffer (UI presets 15s / 30s / 60s) saved from anywhere with global `Shift+R`. |
+| Screenshot (PNG)          | Wired      | Author PNG screenshot export captures the live GPU frame directly to disk. |
 
 ### `.chromaShow` container shape
 
@@ -244,10 +246,9 @@ perturb the format-conformance corpus.
 - **GLSL dialects** — Shader-side format coverage (Shadertoy
   iChannel uniforms, native `chroma_*` symbols) is documented in
   [Chroma Uniforms](chroma-uniforms.md).
-- **Render-output codecs** — There is no rendered-output codec
-  surface at MVP; the live preview targets the in-app window, not
-  a file. Output capture is a deferred follow-up.
+- **Streaming protocols** — Direct Twitch RTMPS/RTMP broadcast and
+  Syphon/OBS routing are documented in [Livestreaming](livestream.md).
 
 ---
 
-<!-- Clean-room authored from engine/audio/src/cpal_source.rs module-level doc-prose, engine/scene/src/loader.rs slice-3a contract, engine/scene/src/show_bundle.rs Phase-3 wave PR 5 harness, integrations/camera-adapter/src/frames.rs ADR-020 pixel-format taxonomy, integrations/syphon-adapter/src/lib.rs ADR-021 surface, app/shell/tauri.conf.json bundle resources, docs/26-evidence-artifact-registry.md (EV-IMPORT-SHADERTOY / EV-IMPORT-ISF-REJECT / EV-SHOW-BUNDLE-RECOVERY / EV-ENTITLEMENT-FREE-FEATURES), and CLAUDE.md Live cross-seam dispatch section; never derived from Contents/ or chromaticity-planning/ per docs/29. -->
+<!-- Clean-room authored from engine/audio/src/cpal_source.rs module-level doc-prose, engine/scene/src/loader.rs slice-3a contract, engine/scene/src/show_bundle.rs, integrations/camera-adapter/src/frames.rs ADR-020 pixel-format taxonomy, integrations/syphon-adapter/src/lib.rs ADR-021 surface, app/shell/tauri.conf.json bundle resources, and docs/governance/26-evidence-artifact-registry.md; never derived from Contents/ or chromaticity-planning/ per docs/governance/29-cleanroom-legal-policy-baseline.md. -->

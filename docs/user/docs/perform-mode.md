@@ -77,17 +77,21 @@ The right-column scene rail surfaces:
   capability-gated by `authoring.edit`).
 - A Setlist selector pinning the active playlist.
 - A Prev / Next / Shuffle row mirroring the playlist transport
-  hotkeys (`<-` / `->` / `Space`).
+  hotkeys (`<-` / `->` / `Space`), plus the **`CYCLE` (`8B` / `16B` /
+  `32B`)** beat-synced auto-advance transport.
+- User-named scene presets persisted to disk (`PresetStoreV2`): click
+  to recall, `Cmd+click` / `Ctrl+click` to save, **right-click** for
+  inline rename, and **`Alt+click`** to clear.
 - A scrollable list of every scene in the active setlist, with the
   current scene highlighted.
 
 ## The Snap bar
 
-A Snap bar persists across the bottom of Perform mode: ten quick-recall
-slots, addressed by `1` through `0` in operator focus. Saving uses
-`Shift+1` through `Shift+0`; clearing uses `Alt+Shift+1` through
-`Alt+Shift+0`. Slot zero is the "gold preset" and is recallable through
-`Cmd+0` / `Ctrl+0` as a guaranteed safe state.
+A Snap bar persists across the bottom of Perform mode with **8**
+quick-recall slots in the UI bar, addressed by `1` through `8` in
+operator focus (the underlying engine supports 16 slots). Click a slot
+to recall, `Cmd+click` / `Ctrl+click` to save the current control
+state, `Alt+click` to clear, and right-click to rename inline.
 
 The Snap surface is the chromaticity-native naming for what the
 `compat-syn-v1` OSC routes still call `favslots` — see
@@ -96,9 +100,18 @@ The Snap surface is the chromaticity-native naming for what the
 ## TopBar adapter pills
 
 The persistent TopBar HUD across the top of Chromaticity renders live
-status pills for the active runtime surfaces — `OUT`, `AUDIO`, `MIDI`,
-and `OSC` (camera and Syphon pills are not surfaced in the HUD yet).
-Each pill surfaces:
+status pills and quick-action controls:
+
+- Always-present runtime pills: **`AUDIO`**, **`MIDI`**, and **`OSC`**.
+- Conditional session pills: **`MIDI CLK`** (when external MIDI Clock
+  sync is active), **`● TWITCH`** and **`CHAT`** (during a live
+  broadcast), and **`MONITOR`** (toggleable stage monitor dock on
+  secondary views; hidden on Perform, Mix, Welcome, and Settings).
+- Output & capture controls: **`REC`** (local fMP4 recording) and
+  **`OUTPUT`** (`OUTPUT · ON` / `CLOSE OUTPUT?` for the stage output
+  window).
+
+Each adapter pill surfaces:
 
 - A connectivity dot (online / degraded / offline).
 - The active target, device, or port state.
@@ -120,4 +133,4 @@ way around.
 
 ---
 
-<!-- Clean-room authored from src/lib/views/Perform.svelte (W18 PR1 + W26 PR1 layout commentary), src/lib/data/hotkeys.ts (operator hotkey vocabulary), docs/42-operator-hotkey-map.md, and docs/29-cleanroom-legal-policy-baseline.md sec.Wave-1c-β threat-model addendum (adapter-pill semantics); never derived from Contents/ or chromaticity-planning/ per docs/29. -->
+<!-- Clean-room authored from src/lib/views/Perform.svelte, src/lib/data/hotkeys.ts (operator hotkey vocabulary), docs/architecture/42-operator-hotkey-map.md, and docs/governance/29-cleanroom-legal-policy-baseline.md; never derived from Contents/ or chromaticity-planning/ per docs/governance/29. -->

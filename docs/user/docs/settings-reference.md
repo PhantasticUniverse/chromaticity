@@ -62,12 +62,18 @@ display:
   letterboxed if the window's shape differs). Blackout and strobe still
   apply. While the Mix view is open, the output shows the Mix program
   instead of the active scene. The output window has no controls of its own in this mode, as
-  in dedicated live-visuals apps: use the fullscreen button next to LIVE
-  OUT in the top bar, or View → Enter Full Screen (Ctrl-Cmd-F) with the
-  output window focused; F, Esc and double-click inside the output window
-  do nothing. The pointer is hidden over the output while it is
-  fullscreen. Close and reopen the output window (GO LIVE) after changing
-  it.
+  in dedicated live-visuals apps: use the fullscreen button next to
+  `OUTPUT` (`OUTPUT · ON`) in the top bar, or View → Enter Full Screen
+  (Ctrl-Cmd-F) with the output window focused; F, Esc and double-click
+  inside the output window do nothing. The pointer is hidden over the
+  output while it is fullscreen. Close and reopen the output window
+  (`OUTPUT` / `OUTPUT · ON`) after changing it.
+- **Stage Output Window** — open, close, assign target display, and
+  toggle fullscreen for the dedicated stage output window directly from
+  Settings or the TopBar `OUTPUT` control.
+- **Recording Quality** — configures local H.264 + AAC fMP4 recording
+  (`REC`) and Replay Buffer (`Shift+R`) parameters: video **CRF**
+  quality factor, target **FPS**, and **audio bitrate**.
 - When Mix pauses (off by default) — with native output, what the output
   shows if Mix stops sending frames while it is still open (for example,
   on one screen, its fullscreen window is out of sight and macOS pauses
@@ -79,7 +85,7 @@ display:
     All Graphics preferences above persist cleanly to `settings.toml`
     across restarts. Live runtime enforcement for Resolution, Render
     scale, Target FPS, V-Sync, and HDR swap-chain output remains
-    planned (see `52-parity-coverage-matrix.md`).
+    planned (see `docs/governance/52-parity-coverage-matrix.md`).
 
 ## 3. Storage
 
@@ -135,7 +141,7 @@ hardening defaults the OSC adapter enforces.
     Network and live-source preferences persist cleanly to
     `settings.toml`. OSC inbound/outbound transport is live; live
     runtime enforcement for NDI and Syphon/Spout texture transport
-    remains planned (see `52-parity-coverage-matrix.md`).
+    remains planned (see `docs/governance/52-parity-coverage-matrix.md`).
 
 ## 5. Entitlement and capabilities
 
@@ -161,7 +167,20 @@ the in-app authoring environment (`authoring.ide`), Shadertoy and
 ISF import (`authoring.import`), scene editing (`authoring.edit`),
 and the custom-resolution surface (`render.custom-resolution`).
 
-## 6. Theme
+## 6. Diagnostics
+
+The Diagnostics section provides operator and developer troubleshooting
+tools without sending any telemetry off-machine:
+
+- **Dev Mode — Session Diagnostics Logger** — opt-in structured session
+  logger that records runtime state transitions, adapter health, and
+  shader/IPC diagnostics to a **secret-redacted `.json` export** (stream
+  keys, OAuth tokens, and sensitive paths are scrubbed automatically).
+- **Support Bundle** — exports a self-contained diagnostic archive
+  (redacted settings, session logs, and environment metadata) for bug
+  reports and support triage.
+
+## 7. Theme
 
 The Theme switcher cycles among the three shipped themes (Pulse,
 Atelier, Console). Themes are aesthetic options — they swap colour
@@ -169,4 +188,4 @@ palettes and surface treatments without changing layout or workflow.
 
 ---
 
-<!-- Clean-room authored from src/lib/views/Settings.svelte (W21 PR1 layout commentary), docs/adr/ADR-013-networking-defaults-and-security.md sections 1-6, docs/adr/ADR-009-activation-and-entitlements.md sections on capability namespace + explicitly-free, and integrations/osc-adapter/src/defaults.rs; never derived from Contents/ or chromaticity-planning/ per docs/29. -->
+<!-- Clean-room authored from src/lib/views/Settings.svelte, docs/adr/ADR-013-networking-defaults-and-security.md sections 1-6, docs/adr/ADR-009-activation-and-entitlements.md sections on capability namespace + explicitly-free, and integrations/osc-adapter/src/defaults.rs; never derived from Contents/ or chromaticity-planning/ per docs/governance/29-cleanroom-legal-policy-baseline.md. -->

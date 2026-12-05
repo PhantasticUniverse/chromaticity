@@ -71,6 +71,7 @@ surface uses the name "Snap".
 | Key | Action | cap |
 | --- | --- | --- |
 | `F` | Toggle fullscreen on the primary output | free |
+| `Shift+R` | Save Replay Buffer (15s / 30s / 60s, global — guarded so it never triggers Perform's `R` randomize) | free |
 | `Shift+F` | Toggle fullscreen on the secondary output (multi-display) *(planned)* | free |
 | `Cmd+Shift+F`, `Ctrl+Shift+F` | Cycle output window placement across displays *(planned)* | free |
 | `Cmd+\`, `Ctrl+\` | Swap primary and secondary output *(planned)* | free |
@@ -98,7 +99,8 @@ the binding maps onto.
 | Key | Action | glsl |
 | --- | --- | --- |
 | `M` | Master *(planned)* | `_Master` |
-| `B` | Brightness | `_Brightness` |
+| `B` | Toggle instant Blackout | `_Blackout` |
+| `S` (hold) | Momentary Strobe | `_Strobe` |
 | `G` | Gamma *(planned)* | `_Gamma` |
 | `C` | Contrast *(planned)* | `_Contrast` |
 | `H` | Hue *(planned)* | `_Hue` |
@@ -149,7 +151,7 @@ the binding maps onto.
 
 ---
 
-*Authored from `src/lib/data/hotkeys.ts` (canonical 57-row chromaticity
+*Authored from `src/lib/data/hotkeys.ts` (canonical chromaticity
 hotkey vocabulary, mirrored from the upstream
-`docs/42-operator-hotkey-map.md` spec). Clean-room per
-`docs/29-cleanroom-legal-policy-baseline.md`.*
+`docs/architecture/42-operator-hotkey-map.md` spec). Clean-room per
+`docs/governance/29-cleanroom-legal-policy-baseline.md`.*

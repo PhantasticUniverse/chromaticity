@@ -14,22 +14,22 @@ to "I have an audio-reactive scene running and I'm dragging a control to
 confirm it reacts." Allow ten to fifteen minutes end-to-end.
 
 The recipe is honest about which surfaces are live in production today
-and which are scheduled follow-ups. Where the engine is still synthetic
-or partially wired, the page calls that out plainly rather than
-pretending the final surface is in place. The companion
-[Pre-Alpha Smoke Checklist][smoke] in the release-eng tree carries the
-exhaustive verification matrix; this page is the operator-facing
-narrative.
+and which are scheduled follow-ups. Where an integration or feature is
+still partial or planned, the page calls that out plainly rather than
+pretending the final surface is in place. The companion Pre-Alpha Smoke
+Checklist (`docs/governance/pre-alpha-smoke-checklist.md`) carries the
+verification matrix; this page is the operator-facing narrative.
 
 ## 1. First launch — the Welcome view
 
 When Chromaticity opens for the first time it routes to **Welcome**.
-You see a centred hero with three quick-start cards:
+You see a centred hero with three quick-start cards plus a **Run Setup
+Wizard** button to walk through audio, display, and MIDI bring-up:
 
-- **Quick Start** — routes to the Library view so you can pick a
-  bundled scene.
-- **Import Setlist** — disabled today. The Import view ports in a
-  later wave; the card is reserved for that surface.
+- **Quick Start** — routes to the Library view so you can pick from the
+  31 bundled scenes.
+- **Import Setlist** — opens the Import workflow to bring in existing
+  setlists or scenes.
 - **Empty Project** — routes to the Perform view with a blank scene
   loaded.
 
@@ -43,15 +43,12 @@ Onboard, Settings, Help. Each rail icon shows a tooltip on hover. The
 status bar across the bottom carries the active tier badge, adapter
 state pills, and the theme name.
 
-!!! note "If the bundled Library looks empty"
+!!! note "31 bundled `.chroma` scenes included"
 
-    On a fresh install where the Tauri bundle's `bundle.resources` widening
-    has not yet landed (this widens the bundled scene corpus into the app
-    package), the Library may show no built-in scenes. The clean-room
-    corpus exists under `engine/scene/tests/fixtures/scenes/` in the
-    repository; once the resources path widens, the Library auto-
-    discovers them. Until that lands, point Settings → Storage at your
-    own scene folder to populate the grid.
+    Chromaticity ships with **31 bundled `.chroma` scenes** right out of
+    the box — ready to launch immediately from the Library with no extra
+    setup. You can also add your own custom scene folders under
+    **Settings → Storage** to merge them alongside the bundled catalog.
 
 ## 2. Audio setup
 
@@ -70,37 +67,28 @@ device you want the analysis pipeline to read from. The picker
 persists across restarts through the TOML-backed Settings store
 under Tauri's `app_data_dir`.
 
-The dropdown's selection takes effect when the analysis thread next
-restarts — typically the next scene load. The thread does not
-hot-swap devices mid-show to keep the snapshot pipeline deterministic.
+The dropdown's selection **hot-swaps live** without restarting
+Chromaticity or interrupting stage output. You can switch between a
+microphone, System Audio loopback, or a DJ controller interface mid-show
+and watch the analysis meters respond immediately.
 
 ### macOS — capturing system audio
 
-The producer uses cpal's default input device on macOS, which means
-the microphone, not system audio output. macOS doesn't expose
-system-output capture through standard audio APIs. The operator has
-three paths:
+macOS ships with zero-install **Core Audio Process Tap** System Audio
+loopback built directly into Chromaticity — no BlackHole or third-party
+virtual audio driver is required. The operator has three paths:
 
-**Easy path — acoustic mic pickup.** Play music on your computer
-speakers and let the built-in microphone hear it. Clap or speak
-near the mic to confirm the named band tiles respond.
+**Recommended path — built-in System Audio (Process Tap).** Open
+**Settings → Audio Device** and select **System Audio** in the Input
+Device dropdown. Chromaticity taps macOS system audio output directly
+(including DJ software such as Rekordbox `PC MASTER OUT`) with no extra
+driver installation.
 
-**Cleaner path — virtual loopback.** Install a virtual audio device
-that routes system output to a virtual input:
-
-```bash
-# BlackHole (free, MIT-licensed) — install with Homebrew:
-brew install blackhole-2ch
-
-# or grab the installer from existential.audio/blackhole/
-```
-
-After installing BlackHole, configure macOS to send system audio to
-it (Audio MIDI Setup → create a Multi-Output Device that includes
-your speakers and BlackHole, then route system output there).
-Restart Chromaticity, open Settings → Audio Device, and pick
-**BlackHole 2ch** in the Input Device dropdown. Loopback (paid, more
-flexible) is the GUI-driven alternative.
+**Alternative path — microphone, DJ interface, or virtual loopback.**
+You can also pick your built-in microphone, a class-compliant USB DJ
+interface (with multi-channel Master-vs-Cue stereo-pair isolation), or
+an optional virtual loopback such as BlackHole or Loopback if you are
+already routing audio to other apps.
 
 **No-mic path — silent fallback.** If the machine has no input
 device at all, the producer falls back to a silent source and emits
@@ -138,12 +126,12 @@ shipped inside the app bundle, user scenes under your registered
 storage folders, and the active Author workspace. See
 [Library Workflow](library-workflow.md) for the full source taxonomy.
 
-Scenes are arranged as a card grid. Each card shows a thumbnail
-(canvas-2d procedural — see the honesty note below), a title, a
-source pill, and a few tag chips. Single-click any card to surface its
-detail in the right-pane sidebar with a `<SceneCanvas>` preview, the
-description, credit, and the controls-count badge. Double-click —
-or hit Enter on a focused card — to load the scene into the runtime.
+Scenes are arranged as a card grid. Each card shows a live GPU-rendered
+thumbnail, a title, a source pill, and a few tag chips. Single-click any
+card to surface its detail in the right-pane sidebar with a live
+`<SceneCanvas>` preview, the description, credit, and the controls-count
+badge. Double-click — or hit Enter on a focused card — to load the scene
+into the runtime.
 
 The four bundled welcome scenes you'll see first:
 
@@ -164,19 +152,13 @@ After loading, the app routes to **Perform**. The Scene Controls
 header binds to the loaded scene's NAME and the Scene Controls plus
 Meta Controls panels render against the loaded control schema.
 
-!!! warning "Preview is canvas-2d procedural, not live GPU render"
+!!! tip "Live `wgpu` / Metal GPU rendering"
 
-    The Perform preview pane and every `<SceneCanvas>` instance render
-    through a canvas-2d procedural adapter — sixteen built-in scene
-    "kinds" mapped from each scene's metadata (kaleido, rings, plasma,
-    orbit, tunnel, fluid, lattice, bars, and friends). The live GPU
-    render pipeline is ADR-011 Phase-2-plus deferred. Dragging a
-    control fires the dispatch through to the engine and the engine
-    commits the value — that path is live — but what you see in the
-    preview is the procedural visualisation, not the actual GLSL
-    output. The procedural preview is wireframe-faithful for
-    structural feedback (rotation, warp, audio reactivity); it is not
-    the final rendered image.
+    The Perform preview pane, stage output, and Library thumbnails render
+    live on your GPU via `wgpu` (Metal on macOS, DX12/Vulkan on Windows
+    and Linux) across all 31 bundled `.chroma` scenes as well as your
+    custom shaders. Dragging any scene control dispatches straight to the
+    engine and updates the live shader uniforms on the next frame.
 
 ## 4. Drag a control
 
@@ -190,27 +172,9 @@ Drag a Fader. Three things happen in order:
 
 1. The widget's local drag position moves under your pointer.
 2. The dispatch through `set_control` IPC fires.
-3. The engine commits the value through its command bus and returns
-   it; the widget snaps to the engine-committed value (which, for
-   un-clamped controls, equals what you dragged to).
-
-If the control name maps to one of the renderer's known
-pre-multiplier axes — `speed`, `intensity`, `tint`, `rotation_speed`,
-`warp_amount`, `invert`, `mirror` — the canvas-2d procedural preview
-responds visibly. The Wave 2.8/2.9 SC.A widening added the
-`pulse(lvl) = 0.6 + lvl * 0.4` coupling envelope so the procedural
-visuals couple to the live audio level (sixty percent intensity at
-silent audio, full intensity at peak).
-
-Controls whose names are NOT in the renderer's known set still fire
-the engine dispatch correctly but produce no visible change in the
-preview. Those controls render with a **`data-preview-wired="false"`
-affordance** — the row dims to seventy percent opacity and a hover
-tooltip explains: "engine-only — preview adapter not implemented."
-That is the honest signal that the engine sees the value but the
-canvas-2d preview adapter has no visualisation for that name. The
-GPU render pipeline (ADR-011 Phase-2-plus) is where those controls
-will land their visible effect.
+3. The engine commits the value through its command bus and updates the
+   live GPU shader uniforms; the widget snaps to the engine-committed
+   value (which, for un-clamped controls, equals what you dragged to).
 
 ### Quick action buttons
 
@@ -265,33 +229,26 @@ elsewhere, click slot 1 to ping back to the saved state.
 
 ### Preset and playlist transport
 
-The right-column scene rail carries a Prev / Next / Shuffle row
-that mirrors playlist transport. Click **Next** to advance one slot;
-click **Previous** to step back. The preset rail above it lets you
-click a preset to recall it; Cmd-click an empty preset slot to save
-the current control state to it (in-process snapshot — see the
-honesty note).
+The right-column scene rail carries a Prev / Next / Shuffle row plus a
+**`CYCLE` (`8B` / `16B` / `32B`)** auto-advance transport that steps
+through the active playlist every 8, 16, or 32 beats automatically.
+Click **Next** to advance one slot; click **Previous** to step back.
 
-!!! warning "Shuffle advances by +1, not random"
+The preset rail above it uses scene-scoped disk persistence
+(`PresetStoreV2`, stored in `presets.json` under `app_data_dir`):
 
-    The engine does not yet carry a shuffle command. The Perform
-    Shuffle button advances by +1 like Next; the label parity with
-    the bundle is preserved but the ordering is not randomised.
-    A future-wave engine `Command::Shuffle` widening is on the
-    follow-up list.
-
-!!! note "Preset save is in-process only"
-
-    Cmd-click preset save captures the current control state into an
-    in-memory preset bank. Settings-TOML disk persistence is a
-    deferred follow-up; quit and relaunch will not restore the saved
-    preset.
+- **Click a preset** — recalls the saved control state.
+- **Cmd+click** (macOS) / **Ctrl+click** (Windows) — saves the current
+  control state to that slot on disk so it persists across restarts.
+- **Right-click a preset** — opens an inline rename input for a custom
+  name.
+- **Alt+click a preset** — clears the slot.
 
 ## 6. Confirm audio reactivity
 
-Make sure your audio source is playing (music near the mic, or
-system-output routed through BlackHole / VB-Cable). Watch the
-top-bar HUD and the Audio Reactivity panel below the preview hero.
+Make sure your audio source is playing (macOS System Audio Process Tap,
+music near the mic, or system-output routed through VB-Cable on Windows).
+Watch the top-bar HUD and the Audio Reactivity panel below the preview hero.
 
 - The **VU meter** in the top bar pulses with the live RMS.
 - The **BpmRing** rotates phase-locked to the estimated tempo.
@@ -306,14 +263,13 @@ FFT bands via a documented pairwise average — see
 [Audio Reactivity](audio-reactivity.md) for the reduction formula
 and the full uniform catalog.
 
-!!! note "Some audio surfaces stay synthetic"
+!!! tip "Live 64-band spectrum and 64-sample waveform"
 
-    The forty-eight bar FFT visualizer inside the Audio Reactivity
-    panel and the inline sixty-four bar Spectrum surface in the Audio
-    Uniforms view both stay synthetic-driven in the V1 release. They
-    paint a deterministic visual placeholder, not the live FFT — that
-    retrofit is post-MVP UX work. The four named band tiles and the
-    BPM strip are the live-driven surfaces today.
+    The Audio Reactivity spectrum and the Audio Uniforms 64-bar Spectrum
+    surface are driven live by the audio runtime's 64-band `spectrum_64`
+    FFT and 64-sample `waveform_64` time-domain waveform — matching the
+    `chroma_Spectrum` sampler exposed to shaders. When no audio input is
+    active, the visualizers gracefully fall back to a quiet baseline.
 
 ### Set the noise-floor threshold
 
@@ -348,21 +304,16 @@ The rest of the help corpus expands on each surface:
   the Settings view, with the audio / graphics / storage / network /
   entitlement sections enumerated.
 
-For an exhaustive verification checklist of every Wave 2.x
-acceptance gate plus the known synthetic surfaces, the release-eng
-pre-alpha smoke checklist (in the repository at
-`release-eng/pre-alpha-smoke-checklist.md`) is the source of truth.
-This quickstart is the operator-facing narrative; the smoke checklist
-is the test matrix.
+For an exhaustive verification checklist of acceptance gates, see the
+pre-alpha smoke checklist in the repository at
+`docs/governance/pre-alpha-smoke-checklist.md`. This quickstart is the
+operator-facing narrative; the smoke checklist is the test matrix.
 
 ---
 
-<!-- Clean-room authored from src/lib/views/Welcome.svelte (W16 PR3 Welcome view content),
-src/lib/views/Settings.svelte (Wave 2.7 Settings layout), src/lib/views/Library.svelte
-(Wave 2.5 LIB.A-E wiring), src/lib/views/Perform.svelte (Wave 2.4 PERF.A-F wiring),
-engine/scene/tests/fixtures/scenes/welcome/README.md (welcome scene corpus),
-src/lib/widgets/SceneCanvas.svelte + scene-renderers.ts (canvas-2d procedural adapter
-+ Wave 2.8/2.9 SC.A pre-multiplier),
-release-eng/pre-alpha-smoke-checklist.md (verification matrix),
-and docs/29-cleanroom-legal-policy-baseline.md (clean-room SOP);
-never derived from Contents/ or chromaticity-planning/ per docs/29. -->
+<!-- Clean-room authored from src/lib/views/Welcome.svelte,
+src/lib/views/Settings.svelte, src/lib/views/Library.svelte,
+src/lib/views/Perform.svelte, src/lib/widgets/SceneCanvas.svelte,
+docs/governance/pre-alpha-smoke-checklist.md, and
+docs/governance/29-cleanroom-legal-policy-baseline.md (clean-room SOP);
+never derived from Contents/ or chromaticity-planning/ per docs/governance/29. -->

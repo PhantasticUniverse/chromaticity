@@ -82,11 +82,13 @@ chromaticity/
 ├── resources/
 │   ├── help/                    # built MkDocs help corpus bundled by Tauri (decoupled from dist/)
 │   └── scenes/                  # bundled production .chroma scenes (library, welcome, examples, shadertoy-fixtures)
+├── DESIGN.md                    # root symlink to docs/architecture/design-system.md
 ├── dist/                        # ephemeral Vite build output (only .gitkeep tracked)
 ├── docs/                        # unified documentation root (see docs/README.md)
 │   ├── adr/                     # Architecture Decision Records (MADR 4.0.0)
 │   ├── user/                    # Diátaxis in-app help corpus MkDocs source
 │   ├── architecture/            # active engine, runtime, symbol, and design-system specs
+│   ├── reference/               # bundled scene & internal GPU shader reference (scenes-and-shaders.md)
 │   ├── governance/              # policies, standards, evidence registry, checklists, evidence-runs
 │   ├── research/                # non-normative comparison and sourcing memos
 │   └── archive/                 # completed phase/wave snapshots

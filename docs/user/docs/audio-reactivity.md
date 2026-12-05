@@ -52,6 +52,8 @@ Each tick publishes the following fields:
 | `rms` | `[0, 1]` | Root-mean-square energy of the mono-mixed frame, clamped at 1 for out-of-range PCM input |
 | `peak` | `[0, 1]` | Peak absolute magnitude of the mono-mixed frame |
 | `fft_bands[8]` | `[0, 1]` per band | Eight log-spaced FFT magnitudes covering 20 Hz to 20 kHz |
+| `spectrum_64[64]` | `[0, 1]` per bin | Live 64-band FFT spectrum feeding the 64-bar Spectrum HUD and `chroma_Spectrum.r` |
+| `waveform_64[64]` | `[-1, 1]` per sample | Live 64-sample time-domain waveform feeding the Audio HUD and `chroma_Spectrum.g` |
 
 The snapshot is a `#[derive(Debug, Clone, Copy, PartialEq)]` value
 type; consumers can copy it freely without coordination. The default
@@ -97,10 +99,11 @@ mode is what lets the widgets ship as wireframe-faithful chrome before
 the live engine wiring lands and continue to work after the audio
 input source is silent.
 
-The 48-bar FFT visualizer inside `AudioReactivity` and the inline
-64-bar Spectrum surface in the Audio Uniforms view both stay
-synthetic-driven in the V1 release; live-driven retrofits are post-MVP
-UX work.
+The Audio Reactivity spectrum and the inline 64-bar Spectrum surface in
+the Audio Uniforms view are driven live by the audio runtime's
+`spectrum_64` (64-band FFT) and `waveform_64` (64-sample time-domain
+waveform), matching the `64×1` `chroma_Spectrum` GPU texture. When no
+audio input is active, both fall back gracefully to a quiet baseline.
 
 ## Worked example: a radial pulse shader
 
@@ -156,4 +159,4 @@ quiet sections of a show.
 the `docs/adr/ADR-019-audio-uniform-ipc-bridge.md` IPC contract
 combined with the `docs/adr/ADR-006-thread-and-process-model.md`
 thread-affinity invariants. Clean-room per
-`docs/29-cleanroom-legal-policy-baseline.md`.*
+`docs/governance/29-cleanroom-legal-policy-baseline.md`.*

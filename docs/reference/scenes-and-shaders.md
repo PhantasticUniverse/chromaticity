@@ -348,8 +348,17 @@ In addition to the 31 `.chroma` GLSL 4.50 scene packages above, Chromaticity's `
 
 | Shader / Pass | File | Purpose |
 | --- | --- | --- |
-| Program Compositor | `engine/render/src/program_compositor.rs` | Up to 16-layer Mix GPU compositor with transforms, program-space crop, mirror, box-filtered minification, full-res YCbCr chroma key & Rec. 709 luma key, CSS-matched colour grade, and W3C blend modes (`p50 = 2.65 ms` at 720p with keyed 1080p + 4K minified layers on Metal). |
+| Program Compositor | `engine/render/src/program_compositor.rs` | Up to 16-layer Mix GPU compositor with transforms, program-space crop, mirror, quad mirror, box-filtered minification, full-res YCbCr chroma key & Rec. 709 luma key, CSS-matched colour grade, W3C blend modes, 9-tap Gaussian blur, 8-tap bloom, stylize FX (vignette, chromatic aberration, scanlines), and Studio Mode GPU transitions (A/B dissolve, Wipe L/R/U/D, Slide L/R) (`p50 = 2.65 ms` at 720p with keyed 1080p + 4K minified layers on Metal). |
 | Multi-Layer Compositor | `engine/render/src/compositor.rs` | Core wgpu blend/keying stack (`normal`, `screen`, `add`, `multiply`, `overlay`, `hard-light`, `difference`, `exclusion`, `luma-key`, `chroma-key`). |
 | Meta Controls Post-Pass | `engine/render/src/meta_pass.rs` | Real-time GPU colour post-processing (hue shift, saturation, contrast, brightness, strobe/blackout). |
 | Transition Crossfade Pass | `engine/render/src/composition.rs` | Zero-readback GPU crossfade pass for ADR-007 warm scene switching. |
 | BGRA→NV12 Compute Pass | `engine/render/src/nv12_convert.rs` | BT.709 limited/full-range GPU compute shader converting RGBA/BGRA frames to NV12 planes for hardware encoders. |
+
+## Shader & Script Runtime Surface
+
+Native `.chroma` scenes share a deterministic GPU + QuickJS runtime contract across preview, native stage output, and Mix program rendering:
+
+- **Shader controls (32 channels):** Packed into `chroma_Ctrl0..7` (`vec4` × 8) so scenes with up to 32 controls bind directly without truncation.
+- **Custom script uniforms (16 slots):** `script.js` `setUniform` writes into a 16-float UBO table exposed to shaders as `chroma_ScriptUniform0..3`.
+- **Audio spectrum & waveform (`64×1` `chroma_Spectrum`):** Two-channel live GPU texture (`R` = 64-band FFT magnitude, `G` = 64-sample time-domain waveform).
+- **QuickJS runtime helpers:** `setControl`, range-scaled deterministic `randomizeControl`, `defaultControl`, `BPMCounter`, `Timer`, `Vec2`, and `Vec3`.

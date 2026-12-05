@@ -16,7 +16,7 @@ pick up the next item.
 | 1 | Native `wgpu` stage swapchain + GPU meta post-pass | In progress | Replaces readback + CPU `apply_meta_color_pass` + IPC Canvas2D blit. `MultipassRenderer::instance()` already exposed for surfaces. Split into slices below. |
 | 3 | Real audio in local REC/replay + 4-bus `BroadcastMixer` | Done (slices 3a–3e) | Re-surveyed 2026-11-29; slices and deferred items below. |
 | 4 | GPU crossfades, Syphon/Spout/NDI, native compositor in Mix | Done (4a, 4b, 4c-1..4c-5) | All 4c slices + quad mirror & stylize GPU FX complete; see below. |
-| 5 | Mix production features + fixture cleanup | In progress | Scene collections (`videoMixerStore` + `Mix.svelte`) and GPU quad mirror/vignette/chromatic aberration/scanlines landed; remaining: per-layer capture selector, scene-scoped presets, >16 controls. |
+| 5 | Mix production features + fixture cleanup | Done (5a–5d + Wave 7) | Scene collections, 32 shader controls (`chroma_Ctrl0..7`), scene-scoped user-named presets (`PresetStoreV2`), per-layer webcam index sync, GPU quad mirror/blur/bloom/stylize FX + Studio Mode A/B dissolve, Wipe (L/R/U/D) & Slide (L/R) transitions, 10 Hz backend `BroadcastMixer` meters + dual-tap mic capture (`set_broadcast_mic_device`), 24 PPQN MIDI Clock (`0xF8`), Playlist automation, `64×1` `chroma_Spectrum` (FFT + waveform), QuickJS helpers, global `Shift+R` 15s/30s/60s Replay Buffer, Twitch Chat Dock, Live Stream & REC Stats HUD, and Dev Mode diagnostics logger. |
 
 ## Platform verification policy (AO decision 2026-11-29)
 
@@ -115,8 +115,8 @@ black window, because the webview is drawn above wgpu-hal's Metal
 sublayer. Native mode now hides the output webview once the surface is
 running (and falls back to the canvas page if the surface cannot start).
 With it hidden the AO confirmed: the picture shows, colours match the
-preview, and fullscreen works from the new top-bar toggle next to LIVE
-OUT and from Ctrl-Cmd-F (View → Enter Full Screen) on the focused output.
+preview, and fullscreen works from the new top-bar toggle next to OUTPUT
+and from Ctrl-Cmd-F (View → Enter Full Screen) on the focused output.
 The output window's own F / Esc / double-click go with the webview.
 
 Cursor: Tauri's `set_cursor_visible` has no effect here, because wry
@@ -847,10 +847,11 @@ What changes in the design:
   `Syphon.framework` requires Xcode or a prebuilt framework at
   `SYPHON_FRAMEWORK_PATH`.
 
-Deferred, recorded here: simultaneous mic + system capture (one source
-today); a separate Media bus (the macOS tap already captures the app's
-own webview audio, so it would double); Mix meters from the backend
-mixer instead of the frontend snapshot.
+Deferred, recorded here: a separate Media bus (the macOS tap already captures
+the app's own webview audio, so it would double). ~~Simultaneous mic + system
+capture~~ (shipped via `set_broadcast_mic_device` dual-tap in
+`broadcast_audio.rs`) and ~~Mix meters from the backend mixer~~ (shipped via
+10 Hz `BroadcastMixer` meters in `Mix.svelte`).
 
 ## Known gaps carried by 2b
 
