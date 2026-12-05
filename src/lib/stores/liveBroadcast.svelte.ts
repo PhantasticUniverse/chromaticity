@@ -32,7 +32,7 @@ import {
 } from '../ipc/stream';
 import { registerStateMachine } from '../state/diagnostics';
 
-export const DEFAULT_BROADCAST_INGEST_URL = 'rtmps://live.twitch.tv/app';
+export const DEFAULT_BROADCAST_INGEST_URL = 'rtmp://live.twitch.tv/app';
 export const DEFAULT_BROADCAST_WIDTH = 1280;
 export const DEFAULT_BROADCAST_HEIGHT = 720;
 export const DEFAULT_BROADCAST_FPS = 30;
@@ -41,7 +41,7 @@ export const DEFAULT_BROADCAST_BITRATE_KBPS = 6000;
 export const DEFAULT_BROADCAST_STATUS: StreamStatusDto = {
   state: 'offline',
   is_live: false,
-  protocol: 'rtmps',
+  protocol: 'rtmp',
   ingest_url: DEFAULT_BROADCAST_INGEST_URL,
   bitrate_kbps: DEFAULT_BROADCAST_BITRATE_KBPS,
   width: DEFAULT_BROADCAST_WIDTH,

@@ -211,7 +211,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   let broadcastDelayMs = $state<number>(0);
   let streamAudioDevices = $state<readonly StreamAudioDeviceDto[]>([]);
   let streamStatus = $state<StreamStatusDto | null>(null);
-  let twitchIngestUrl = $state<string>('rtmps://live.twitch.tv/app');
+  let twitchIngestUrl = $state<string>('rtmp://live.twitch.tv/app');
   let twitchStreamKey = $state<string>('');
   let recordingProbe = $state<RecordingProbeState>({ kind: 'idle' });
   const recordingTestActive = $derived(recordingProbe.kind !== 'idle');

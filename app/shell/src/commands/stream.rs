@@ -34,7 +34,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::State;
 
 /// Default Twitch RTMPS ingest URL displayed when idle.
-pub const DEFAULT_TWITCH_INGEST_URL: &str = "rtmps://live.twitch.tv/app";
+pub const DEFAULT_TWITCH_INGEST_URL: &str = "rtmp://live.twitch.tv/app";
 
 /// Default steady-state broadcast video bitrate in kbps (6 Mbps).
 pub const DEFAULT_STREAM_BITRATE_KBPS: u32 = 6_000;
@@ -1204,7 +1204,7 @@ impl TwitchStreamProcess {
     pub fn new() -> Self {
         Self {
             lifecycle: StreamLifecycle::Offline { last_error: None },
-            protocol: IngestProtocol::Rtmps,
+            protocol: IngestProtocol::Rtmp,
             ingest_url: DEFAULT_TWITCH_INGEST_URL.to_owned(),
             bitrate_kbps: DEFAULT_STREAM_BITRATE_KBPS,
             width: DEFAULT_STREAM_WIDTH,
@@ -2373,7 +2373,7 @@ mod tests {
         let status = get_stream_status_impl(&app).unwrap();
         assert_eq!(status.state, "offline");
         assert!(!status.is_live);
-        assert_eq!(status.protocol, "rtmps");
+        assert_eq!(status.protocol, "rtmp");
         assert_eq!(status.frames_pushed, 0);
         assert_eq!(status.encoder, selected_video_encoder());
         assert!(status.last_error.is_none());

@@ -213,7 +213,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   let twitchIngestUrl = $state(DEFAULT_BROADCAST_INGEST_URL);
   let twitchStreamKey = $state('');
   let twitchBitrateKbps = $state<number>(6000);
-  let twitchAudioDevice = $state<string | null>(null);
+  let twitchAudioDevice = $state<string | null>(PROGRAM_MIX_AUDIO_OPTION.value);
   let simulcastTargets = $state<string[]>(['', '', '']);
 
   const streamStatus = $derived(liveBroadcastStore.status);
@@ -1337,8 +1337,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           PROGRAM_MIX_AUDIO_OPTION,
           ...devices,
         ];
-        if (twitchAudioDevice === null && devices[0]) {
-          twitchAudioDevice = devices[0].value;
+        if (twitchAudioDevice === null) {
+          twitchAudioDevice = PROGRAM_MIX_AUDIO_OPTION.value;
         }
       }
     })();
@@ -2440,7 +2440,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
                   type="url"
                   class="mix__text-input"
                   bind:value={twitchIngestUrl}
-                  placeholder="rtmps://live.twitch.tv/app or srt://host:9000"
+                  placeholder="rtmp://live.twitch.tv/app or srt://host:9000"
                   title="Supports rtmps://, rtmp://, or srt:// ingest URLs"
                   autocomplete="off"
                   spellcheck={false}

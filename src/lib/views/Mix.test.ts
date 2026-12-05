@@ -196,13 +196,13 @@ describe('Mix view', () => {
     expect(vi.mocked(setBroadcastAudioDelay)).toHaveBeenLastCalledWith(500);
   });
 
-  it('offers the program mix as a stream audio source without selecting it by default', async () => {
+  it('selects the program mix as the default stream audio source', async () => {
     const { getByTestId } = render(Mix);
     await fireEvent.click(getByTestId('mix-twitch-toggle'));
     const select = getByTestId('mix-twitch-audio') as HTMLSelectElement;
     const values = Array.from(select.options).map((o) => o.value);
     expect(values).toContain('program-mix');
-    expect(select.value).not.toBe('program-mix');
+    expect(select.value).toBe('program-mix');
   });
 
   it('adds a Syphon / Synesthesia layer from the + Add Source menu and selects it', async () => {
@@ -550,12 +550,13 @@ describe('Mix view', () => {
 
     await waitFor(() => {
       expect(mockStartTwitchStream).toHaveBeenCalledWith({
-        ingestUrl: 'rtmps://live.twitch.tv/app',
+        ingestUrl: 'rtmp://live.twitch.tv/app',
         streamKey: 'live_test_secret_999',
         bitrateKbps: 4500,
         width: 1280,
         height: 720,
         fps: 30,
+        audioDevice: 'program-mix',
       });
       const liveBadge = getByTestId('mix-twitch-live-badge');
       expect(liveBadge).toHaveTextContent('LIVE · TWITCH');
@@ -707,7 +708,7 @@ describe('Mix view', () => {
 
     await waitFor(() => {
       expect(mockStartTwitchStream).toHaveBeenCalledWith({
-        ingestUrl: 'rtmps://live.twitch.tv/app',
+        ingestUrl: 'rtmp://live.twitch.tv/app',
         streamKey: 'live_audio_key',
         bitrateKbps: 6000,
         width: 1280,

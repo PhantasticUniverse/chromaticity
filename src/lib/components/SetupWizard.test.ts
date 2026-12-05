@@ -84,7 +84,7 @@ describe('SetupWizard component', () => {
     expect(getByRole('heading', { level: 3, name: 'Recording & Broadcast' })).toBeInTheDocument();
 
     const keyInput = getByRole('textbox', { name: /Twitch RTMPS Ingest URL/ });
-    expect(keyInput).toHaveValue('rtmps://live.twitch.tv/app');
+    expect(keyInput).toHaveValue('rtmp://live.twitch.tv/app');
 
     // Finish -> Summary & Launchpad
     await fireEvent.click(getByRole('button', { name: 'Finish Setup' }));
