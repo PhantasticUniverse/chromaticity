@@ -36,3 +36,13 @@ platforms = [
     "x86_64-apple-darwin",
     "x86_64-pc-windows-msvc",
 ]
+
+# Never unify `tauri` or `tauri-macros` into workspace-hack: unifying
+# `tauri/custom-protocol` overrides `tauri dev`'s `--no-default-features`
+# and causes dev builds to embed stale `dist/` instead of connecting to
+# Vite's `devUrl` (http://localhost:1420).
+[final-excludes]
+third-party = [
+    { name = "tauri" },
+    { name = "tauri-macros" },
+]
