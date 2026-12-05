@@ -190,19 +190,30 @@ void main() {
 
     // Luminous opal crest shimmer
     float crest = smoothstep(0.35, 0.95, fC.y) * (0.28 + 0.65 * rms + 0.4 * beat);
-    col += thinFilmOpal(opd + 0.32, 0.12) * crest * 0.52 * ao;
+    col += thinFilmOpal(opd + 0.32, 0.12) * crest * 0.50 * ao;
 
-    // Razor-sharp wet chrome specular glints
-    col += vec3(1.0, 0.88, 0.52) * spec1;
-    col += vec3(0.22, 0.98, 1.0) * spec2;
-    col += vec3(1.0, 0.28, 0.86) * spec3;
-    col += opalCol * fresnel * (0.38 + 0.48 * peak);
+    // Subtle FFT-coupled harmonic interference veins along curl flow contours
+    float harmonicSpec = sampleFFT(fract(opd * 0.55 + fC.y * 0.35));
+    float veinWave = abs(sin((fC.x * 5.4 + fC.y * 3.8) - ts * 1.45));
+    float veinLine = exp(-veinWave * 16.0) * smoothstep(0.18, 0.82, fC.y);
+    vec3 veinCol = thinFilmOpal(opd * 1.15 + 0.48, ts * 0.06 + harmonicSpec * 0.25);
+    col += veinCol * veinLine * (0.18 + harmonicSpec * 0.65 + peak * 0.35) * (0.45 + 0.55 * iridAmt) * ao;
+
+    // Razor-sharp wet chrome & iridescent pearlescent specular glints
+    float specIridescent = pow(max(dot(N, normalize(L1 + L3 + V)), 0.0001), 220.0) * (1.5 + peak * 1.1);
+    col += vec3(1.0, 0.88, 0.52) * spec1 * 0.92;
+    col += vec3(0.22, 0.98, 1.0) * spec2 * 0.92;
+    col += vec3(1.0, 0.28, 0.86) * spec3 * 0.92;
+    col += mix(opalCol, vec3(1.0, 0.98, 0.96), 0.55) * specIridescent;
+    col += opalCol * fresnel * (0.36 + 0.45 * peak);
 
     float vig = 1.0 - smoothstep(0.75, 2.15, length(p));
     col *= (0.42 + 0.58 * vig) * intensity;
 
+    // Soft HDR knee + ACES filmic highlight polish (keeps specular glints crisp without clipping)
+    col = col / (1.0 + col * 0.08);
     col = acesToneMap(col);
-    col = pow(max(col, vec3(0.0001)), vec3(0.92));
+    col = pow(max(col, vec3(0.0001)), vec3(0.94));
 
     fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }

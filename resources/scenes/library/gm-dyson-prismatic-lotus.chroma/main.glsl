@@ -31,7 +31,15 @@ float smin(float a, float b, float k) {
 }
 
 vec3 thinFilm(float x) {
-    return 0.52 + 0.48 * cos(6.28318 * (x + vec3(0.0, 0.30, 0.64)));
+    vec3 c = 0.5 + 0.5 * cos(6.28318 * (x + vec3(0.0, 0.30, 0.64)));
+    return pow(clamp(c, 0.0, 1.0), vec3(1.42));
+}
+
+float sampleSpectrum(float u) {
+    float x = clamp(u, 0.0, 1.0) * 7.0;
+    int i0 = int(floor(x));
+    int i1 = min(i0 + 1, 7);
+    return mix(chroma_AudioFFT[i0], chroma_AudioFFT[i1], fract(x));
 }
 
 vec3 polarFold(vec3 p, float n) {
@@ -101,16 +109,16 @@ vec3 sampleEnv(vec3 rd, float t, float high, float accentPhase) {
     float y = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
     vec3 bg = mix(vec3(0.006, 0.010, 0.024), vec3(0.022, 0.012, 0.048), y);
 
-    float arc1 = smoothstep(0.93, 0.995, dot(rd, normalize(vec3(0.55, 0.65, 0.52))));
-    float arc2 = smoothstep(0.92, 0.994, dot(rd, normalize(vec3(-0.72, 0.45, 0.52))));
+    float arc1 = smoothstep(0.956, 0.997, dot(rd, normalize(vec3(0.55, 0.65, 0.52))));
+    float arc2 = smoothstep(0.954, 0.997, dot(rd, normalize(vec3(-0.72, 0.45, 0.52))));
     float horizon = exp(-abs(rd.y) * 14.0) * (0.4 + 0.6 * sin(atan(rd.z, rd.x) * 4.0 + t * 0.6));
 
-    vec3 tintA = mix(vec3(0.35, 1.15, 1.45), thinFilm(accentPhase) * 1.5, 0.45);
-    vec3 tintB = mix(vec3(1.35, 0.35, 0.95), thinFilm(accentPhase + 0.42) * 1.45, 0.45);
+    vec3 tintA = mix(vec3(0.20, 1.05, 1.48), thinFilm(accentPhase) * 1.45, 0.48);
+    vec3 tintB = mix(vec3(1.32, 0.22, 0.92), thinFilm(accentPhase + 0.42) * 1.42, 0.48);
 
-    bg += tintA * arc1 * 2.4;
-    bg += tintB * arc2 * 2.0;
-    bg += thinFilm(atan(rd.z, rd.x) * 0.32 + t * 0.08 + accentPhase) * horizon * (0.28 + 0.25 * high);
+    bg += tintA * arc1 * 1.85;
+    bg += tintB * arc2 * 1.65;
+    bg += thinFilm(atan(rd.z, rd.x) * 0.32 + t * 0.08 + accentPhase) * horizon * (0.30 + 0.26 * high);
     return bg;
 }
 
@@ -162,15 +170,24 @@ vec3 traceLotus(
                 sampleEnv(rB, t, high, accentPhase).b
             );
             float thickness = clamp(1.0 - ndv * 0.72, 0.18, 1.0);
-            vec3 beer = exp(-vec3(0.85, 0.28, 0.12) * thickness * 1.6);
+            vec3 beer = exp(-vec3(0.95, 0.32, 0.14) * thickness * 1.75);
             vec3 reflCol = sampleEnv(reflect(rd, n), t, high, accentPhase);
-            vec3 irid = thinFilm(ndv * 1.25 + length(p.xz) * 0.45 - t * 0.12 + accentPhase);
+
+            // Delicate spectrum harmonic shimmer along the prismatic lotus petals
+            float petalR = length(p.xz);
+            float petalAng = atan(p.z, p.x) * 0.15915494 + 0.5;
+            float petalSpec = sampleSpectrum(fract(petalR * 0.55 + petalAng - t * 0.10));
+            float shimmerWave = pow(0.5 + 0.5 * sin(petalR * 18.0 - t * 4.2 + petalAng * 12.566), 3.0)
+                              * (0.22 + 0.85 * petalSpec + 0.35 * high);
+            vec3 irid = thinFilm(ndv * 1.32 + petalR * 0.48 + 0.16 * petalSpec - t * 0.12 + accentPhase);
 
             vec3 l1 = normalize(vec3(0.55, 0.88, 0.55));
-            float spec = pow(max(dot(reflect(-l1, n), v), 0.0), 72.0);
+            float spec = pow(max(dot(reflect(-l1, n), v), 0.0), 80.0);
 
-            col = mix(refrCol * beer * 1.6 + irid * 0.24, reflCol * 1.45 + irid * (0.82 + 0.4 * flare), 0.20 + 0.78 * fres)
-                + vec3(1.4, 1.28, 1.1) * spec * 1.65;
+            col = mix(refrCol * beer * 1.65 + irid * (0.26 + 0.28 * shimmerWave),
+                      reflCol * 1.38 + irid * (0.86 + 0.42 * shimmerWave + 0.38 * flare),
+                      0.22 + 0.76 * fres)
+                + vec3(1.35, 1.24, 1.08) * spec * 1.45;
         }
     }
 
@@ -243,9 +260,10 @@ void main() {
         vec3 reflCol = traceLotus(fp + nPool * 0.02, reflDir, t, bloomFold, dispersion, causticGlow, accentPhase, flare, bass, mid, high);
 
         float caustic = pow(max(0.0, sin(rPool * 8.0 - t * 2.4 + atan(fp.z, fp.x) * 4.0)), 6.0) * exp(-rPool * 0.48);
-        float flareRing = exp(-abs(rPool - (0.6 + 2.8 * (1.0 - flare))) * 6.5) * flare;
-        vec3 causticCol = thinFilm(rPool * 0.32 - t * 0.14 + accentPhase)
-                        * (caustic * (0.48 + 0.55 * bass) + flareRing * 1.4) * causticGlow;
+        float flareRing = exp(-abs(rPool - (0.6 + 2.8 * (1.0 - flare))) * 16.0) * flare;
+        float poolSpec = sampleSpectrum(fract(rPool * 0.28 - t * 0.12)) * audioDrive;
+        vec3 causticCol = thinFilm(rPool * 0.32 - t * 0.14 + 0.12 * poolSpec + accentPhase)
+                        * (caustic * (0.52 + 0.58 * bass + 0.32 * poolSpec) + flareRing * 0.95) * causticGlow;
 
         float fresPool = 0.30 + 0.70 * pow(1.0 - max(dot(nPool, -rd), 0.0), 3.2);
         float fog = exp(-tPool * 0.075);
@@ -268,8 +286,10 @@ void main() {
         col = traceLotus(ro, rd, t, bloomFold, dispersion, causticGlow, accentPhase, flare, bass, mid, high);
     }
 
-    col *= intensity * (1.0 + 0.18 * flare);
+    col *= intensity * (1.0 + 0.16 * flare);
     col = aces(col);
+    float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    col = mix(vec3(luma), col, 1.14);
     col = mix(col, vec3(1.0) - col * 0.92, invertFlash);
     col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2));
     fragColor = vec4(col, 1.0);

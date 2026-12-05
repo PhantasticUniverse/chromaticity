@@ -18,7 +18,15 @@ layout(set = 0, binding = 0) uniform Uniforms {
 };
 
 vec3 opalPalette(float x) {
-    return 0.52 + 0.48 * cos(6.28318 * (x + vec3(0.02, 0.33, 0.67)));
+    vec3 c = 0.5 + 0.5 * cos(6.28318 * (x + vec3(0.02, 0.33, 0.67)));
+    return pow(clamp(c, 0.0, 1.0), vec3(1.55));
+}
+
+float sampleSpectrum(float u) {
+    float x = clamp(u, 0.0, 1.0) * 7.0;
+    int i0 = int(floor(x));
+    int i1 = min(i0 + 1, 7);
+    return mix(chroma_AudioFFT[i0], chroma_AudioFFT[i1], fract(x));
 }
 
 float gyroid(vec3 p) {
@@ -99,7 +107,7 @@ float calcAO(vec3 p, vec3 n, float t, float foldMorph, float ribScale, float bas
         occ += (h - d) * sca;
         sca *= 0.65;
     }
-    return clamp(1.0 - 2.2 * occ, 0.14, 1.0);
+    return clamp(1.0 - 2.65 * occ, 0.06, 1.0);
 }
 
 vec3 aces(vec3 x) {
@@ -121,7 +129,7 @@ void main() {
     float godRays     = mix(0.15, 1.45, clamp(chroma_Ctrl1.z, 0.0, 1.0));
     float accentPhase = chroma_Ctrl1.w;
 
-    float intensity   = mix(0.55, 1.50, clamp(chroma_Ctrl2.x, 0.0, 1.0));
+    float intensity   = mix(0.45, 1.24, clamp(chroma_Ctrl2.x, 0.0, 1.0));
     float strobeGate  = step(0.55, chroma_Ctrl2.y);
     float bangTrig    = clamp((chroma_Ctrl2.z - 0.5) * 2.0, 0.0, 1.0);
     vec2 look         = (vec2(chroma_Ctrl2.w, chroma_Ctrl3.x) - 0.5) * 2.0;
@@ -138,6 +146,7 @@ void main() {
     float bass = 0.5 * (chroma_AudioFFT[0] + chroma_AudioFFT[1]) * audioDrive;
     float mid  = 0.5 * (chroma_AudioFFT[3] + chroma_AudioFFT[4]) * audioDrive;
     float high = 0.5 * (chroma_AudioFFT[6] + chroma_AudioFFT[7]) * audioDrive;
+    float beatHit = pow(clamp(chroma_BPM.z, 0.0, 1.0), 1.4);
 
     float zPos = t * 1.25;
     vec3 ro = vec3(sin(zPos * 0.24) * 0.30, -0.18 + scriptDrift.y * 0.08, zPos);
@@ -161,11 +170,12 @@ void main() {
         vec2 res = mapCathedral(pos, t, foldMorph, ribScale, bass);
 
         // Prismatic stained-glass clerestory light shafts descending diagonally
-        float bayPulse = pow(sin(pos.z * 1.309) * 0.5 + 0.5, 4.0);
+        float bayPulse = pow(sin(pos.z * 1.309) * 0.5 + 0.5, 5.0);
         float cx = pos.x - sin(pos.z * 0.24) * 0.35;
-        float shaft = exp(-abs(cx - 0.38 * pos.y) * 4.2) * smoothstep(-0.8, 1.2, pos.y) * bayPulse;
-        vec3 rayCol = opalPalette(pos.z * 0.12 + t * 0.06 + 0.15 + accentPhase);
-        volShafts += rayCol * shaft * 0.024 * godRays * (0.75 + 0.55 * mid + 0.65 * surge);
+        float shaft = exp(-abs(cx - 0.38 * pos.y) * 5.2) * smoothstep(-0.75, 1.15, pos.y) * bayPulse;
+        float specBand = sampleSpectrum(fract(pos.z * 0.11 + 0.25)) * audioDrive;
+        vec3 rayCol = opalPalette(pos.z * 0.12 + t * 0.07 + 0.12 * specBand + 0.15 + accentPhase);
+        volShafts += rayCol * shaft * 0.017 * godRays * (0.60 + 0.65 * mid + 0.55 * specBand + 0.55 * surge + 0.35 * beatHit);
 
         if (res.x < 0.0024) {
             hit = true;
@@ -176,7 +186,7 @@ void main() {
         if (dist > 18.0) break;
     }
 
-    vec3 fogCol = vec3(0.010, 0.014, 0.032) + opalPalette(t * 0.05 + 0.4 + accentPhase) * 0.035;
+    vec3 fogCol = vec3(0.004, 0.006, 0.016) + opalPalette(t * 0.05 + 0.4 + accentPhase) * 0.016;
     vec3 col = fogCol;
 
     if (hit) {
@@ -184,52 +194,65 @@ void main() {
         vec3 n = calcNormal(pos, t, foldMorph, ribScale, bass);
         vec3 v = -rd;
         float ndv = max(dot(n, v), 0.0);
-        float fres = pow(1.0 - ndv, 3.2);
+        float fres = pow(1.0 - ndv, 3.6);
         float ao = calcAO(pos, n, t, foldMorph, ribScale, bass);
 
         vec3 l1 = normalize(vec3(0.4, 0.9, -0.35));
         vec3 l2 = normalize(vec3(-0.5, 0.4, 0.75));
         float diff1 = max(dot(n, l1), 0.0);
-        float spec1 = pow(max(dot(reflect(-l1, n), v), 0.0), 52.0);
-        float spec2 = pow(max(dot(reflect(-l2, n), v), 0.0), 28.0);
+        float spec1 = pow(max(dot(reflect(-l1, n), v), 0.0), 72.0);
+        float spec2 = pow(max(dot(reflect(-l2, n), v), 0.0), 36.0);
 
-        float film = ndv * 1.2 + gyroid(pos * 2.2) * 0.22 + pos.z * 0.08 + accentPhase;
+        float specHere = sampleSpectrum(fract(pos.z * 0.14 + abs(pos.x) * 0.22)) * audioDrive;
+        float film = ndv * 1.35 + gyroid(pos * 2.2) * 0.22 + pos.z * 0.09 + 0.18 * specHere + accentPhase;
         vec3 opal = opalPalette(film);
 
-        // Forward-surging energy wave down the nave on vaultPulse bang
-        float surgeWave = exp(-abs((pos.z - zPos) - (1.5 + 10.0 * (1.0 - surge))) * 1.4) * surge;
+        // Forward-surging energy wave down the nave on vaultPulse bang / beat hit
+        float surgeWave = exp(-abs((pos.z - zPos) - (1.5 + 10.0 * (1.0 - surge))) * 1.5) * surge;
 
         if (hitTrap < 0.0) {
             float cx = abs(pos.x - sin(pos.z * 0.24) * 0.35);
             float canal = smoothstep(0.42, 0.04, cx);
-            float rail = exp(-abs(cx - 0.44) * 28.0);
-            vec3 refl = opalPalette(reflect(rd, n).x * 1.5 + pos.z * 0.14 - t * 0.1 + accentPhase);
-            col = vec3(0.014, 0.018, 0.034) * ao
-                + refl * (0.18 + 0.95 * fres) * opalSheen * (0.35 + 0.65 * canal)
-                + mix(vec3(0.32, 0.98, 1.38), opalPalette(accentPhase + 0.2) * 1.4, 0.45) * rail * (1.1 + 0.9 * bass + 1.2 * surgeWave)
-                + vec3(1.2, 1.1, 0.95) * spec1 * 1.1;
+            float rail = exp(-abs(cx - 0.44) * 32.0);
+            vec3 refl = opalPalette(reflect(rd, n).x * 1.5 + pos.z * 0.14 - t * 0.11 + 0.15 * specHere + accentPhase);
+            col = vec3(0.006, 0.008, 0.018) * ao
+                + refl * (0.06 + 0.72 * fres) * opalSheen * (0.28 + 0.72 * canal)
+                + mix(vec3(0.18, 0.85, 1.35), opalPalette(accentPhase + 0.2 + 0.1 * specHere) * 1.35, 0.48)
+                  * rail * (0.85 + 0.95 * bass + 0.55 * beatHit + 1.1 * surgeWave)
+                + vec3(1.15, 0.95, 0.62) * spec1 * 0.95;
         } else {
-            float goldMask = smoothstep(0.42, 0.12, hitTrap);
-            vec3 goldAccent = mix(vec3(1.18, 0.84, 0.36), opalPalette(accentPhase) * 1.35, 0.32);
-            vec3 base = mix(vec3(0.035, 0.045, 0.082), goldAccent, goldMask * 0.85);
-            float vein = exp(-hitTrap * 8.5) * (0.5 + 0.9 * high + 1.4 * surgeWave);
-            vec3 veinCol = opalPalette(pos.z * 0.16 + t * 0.14 + accentPhase) * vein * 1.35;
+            // Deep obsidian cathedral stone with burnished golden gothic rib ridges
+            float ribCrest = smoothstep(0.22, 0.03, hitTrap);
+            float fluteRidge = pow(clamp(abs(sin(pos.y * 5.2 + pos.z * 2.618)), 0.0, 1.0), 6.0);
+            float goldMask = clamp(ribCrest * 0.85 + fluteRidge * 0.28 * smoothstep(0.35, 0.10, hitTrap), 0.0, 1.0);
+            vec3 obsidian = vec3(0.012, 0.016, 0.034);
+            vec3 goldAccent = mix(vec3(1.05, 0.68, 0.18), opalPalette(accentPhase) * 1.15, 0.22);
+            vec3 base = mix(obsidian, goldAccent, goldMask * 0.78);
 
-            col = base * (0.20 + 0.85 * diff1) * ao
-                + opal * (0.18 + 1.25 * fres) * opalSheen * ao
+            // Audio-reactive stained-glass filigree veins pulsing on bass/hits/spectrum
+            float ribPulse = 0.42 + 0.85 * high + 0.75 * specHere + 0.55 * bass + 0.45 * beatHit + 1.3 * surgeWave;
+            float vein = exp(-hitTrap * 11.5) * ribPulse;
+            vec3 veinCol = opalPalette(pos.z * 0.16 + t * 0.15 + 0.16 * specHere + accentPhase) * vein * 1.25;
+
+            // Crisp golden rib speculars + Fresnel-gated stained-glass opal reflection
+            vec3 goldSpecCol = mix(vec3(1.25, 0.96, 0.52), vec3(1.35, 1.18, 0.88), 0.35);
+            col = base * (0.12 + 0.76 * diff1) * ao
+                + opal * (0.04 + 0.78 * fres) * opalSheen * ao
                 + veinCol
-                + vec3(1.3, 1.18, 0.98) * spec1 * 1.3
-                + vec3(0.32, 0.95, 1.32) * spec2 * 0.72;
+                + goldSpecCol * spec1 * (0.75 + 0.95 * goldMask + 0.35 * beatHit)
+                + opalPalette(accentPhase + 0.45) * spec2 * 0.55;
         }
 
-        float fog = exp(-dist * 0.115);
+        float fog = exp(-dist * 0.125);
         col = mix(fogCol, col, fog);
     }
 
     col += volShafts;
-    float beatStrobe = mix(1.0, 0.42 + 1.28 * pow(clamp(chroma_BPM.z, 0.0, 1.0), 1.5), strobeGate);
-    col *= beatStrobe * intensity * (1.0 + 0.20 * surge);
+    float beatStrobe = mix(1.0, 0.40 + 1.22 * pow(clamp(chroma_BPM.z, 0.0, 1.0), 1.5), strobeGate);
+    col *= beatStrobe * intensity * (1.0 + 0.18 * surge + 0.08 * beatHit);
     col = aces(col);
-    col = pow(col, vec3(1.0 / 2.2));
+    float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    col = mix(vec3(luma), col, 1.16);
+    col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2));
     fragColor = vec4(col, 1.0);
 }

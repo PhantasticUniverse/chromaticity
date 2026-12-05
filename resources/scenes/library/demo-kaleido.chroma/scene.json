@@ -2,8 +2,8 @@
   "SCHEMA_VERSION": 1,
   "TITLE": "Demo Kaleido",
   "CREDIT": "chromaticity demo",
-  "DESCRIPTION": "Six-fold radial mirror with drifting hue and a soft warp envelope.",
-  "TAGS": ["abstract", "geometric"],
+  "DESCRIPTION": "Prismatic crystal kaleidoscope with domain-warped stained glass facets, chromatic dispersion edges, specular glints, and harmonic spectrum shimmer.",
+  "TAGS": ["abstract", "geometric", "crystal", "audio"],
   "CATEGORIES": ["BUILT-IN", "ABSTRACT", "GEOMETRIC"],
   "CONTROLS": [
     {
@@ -41,6 +41,68 @@
       "NAME": "focus",
       "TYPE": "xy",
       "DEFAULT": [0.5, 0.5]
+    }
+  ],
+  "PRESETS": [
+    {
+      "NAME": "Default",
+      "DESCRIPTION": "Balanced six-fold prismatic stained glass with sapphire-amethyst dispersion and crisp specular facet glints.",
+      "VALUES": {
+        "segments": 6.0,
+        "rotation_speed": 0.25,
+        "warp_amount": 0.4,
+        "invert": false,
+        "tint": [0.62, 0.31, 0.88, 1.0],
+        "focus": [0.5, 0.5]
+      }
+    },
+    {
+      "NAME": "Cathedral Rose",
+      "DESCRIPTION": "Twelve-fold gothic rose window with slow meditative spin and warm ruby-gold jewel harmonics.",
+      "VALUES": {
+        "segments": 12.0,
+        "rotation_speed": 0.14,
+        "warp_amount": 0.26,
+        "invert": false,
+        "tint": [0.92, 0.34, 0.42, 1.0],
+        "focus": [0.5, 0.5]
+      }
+    },
+    {
+      "NAME": "Obsidian Prism",
+      "DESCRIPTION": "Tight four-fold diamond shards with strong liquid-glass warp and electric cyan-cobalt dispersion.",
+      "VALUES": {
+        "segments": 4.0,
+        "rotation_speed": 0.42,
+        "warp_amount": 0.78,
+        "invert": false,
+        "tint": [0.18, 0.76, 0.96, 1.0],
+        "focus": [0.52, 0.48]
+      }
+    },
+    {
+      "NAME": "Hyper Shatter",
+      "DESCRIPTION": "High-symmetry eighteen-fold kaleidoscope with rapid orbital rotation and intense peak-time facet turbulence.",
+      "VALUES": {
+        "segments": 18.0,
+        "rotation_speed": 0.82,
+        "warp_amount": 0.92,
+        "invert": false,
+        "tint": [0.88, 0.22, 0.78, 1.0],
+        "focus": [0.5, 0.5]
+      }
+    },
+    {
+      "NAME": "Solar Opal",
+      "DESCRIPTION": "Inverted high-key opalescent crystal mode with luminous pearlescent edges and emerald-gold tints.",
+      "VALUES": {
+        "segments": 8.0,
+        "rotation_speed": 0.32,
+        "warp_amount": 0.54,
+        "invert": true,
+        "tint": [0.24, 0.88, 0.62, 1.0],
+        "focus": [0.48, 0.52]
+      }
     }
   ],
   "PASSES": []

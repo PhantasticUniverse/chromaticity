@@ -2,8 +2,8 @@
   "SCHEMA_VERSION": 1,
   "TITLE": "Dichroic Monolith",
   "CREDIT": "Chromaticity Original Library",
-  "DESCRIPTION": "Floating beveled dichroic crystal monolith suspended inside an iridescent holographic prism tunnel with bass-driven facet refraction and chromatic rim glow.",
-  "TAGS": ["hologram", "monolith", "dichroic", "tunnel", "3d", "audio-reactive"],
+  "DESCRIPTION": "Floating razor-sharp beveled dichroic glass monolith in dramatic gallery chiaroscuro with thin-film Fresnel refraction, orbital prism rings, and beat-pulsing floor caustics.",
+  "TAGS": ["hologram", "monolith", "dichroic", "caustics", "3d", "audio-reactive"],
   "CATEGORIES": ["MY-SCENES", "HOLOGRAM", "3D", "AUDIO-REACTIVE"],
   "CONTROLS": [
     {
@@ -14,7 +14,7 @@
       "MIN": -1.0,
       "MAX": 1.0,
       "UI_GROUP": "Motion",
-      "DESCRIPTION": "Tunnel drift and monolith precession velocity."
+      "DESCRIPTION": "Monolith precession and orbital prism ring velocity."
     },
     {
       "NAME": "audioDrive",
@@ -24,7 +24,7 @@
       "MIN": 0.0,
       "MAX": 1.0,
       "UI_GROUP": "Motion",
-      "DESCRIPTION": "Audio reactivity coupling into monolith pulse and prism iridescence."
+      "DESCRIPTION": "Audio reactivity coupling into monolith pulse, caustics, and prism iridescence."
     },
     {
       "NAME": "dispersion",
@@ -48,5 +48,56 @@
     }
   ],
   "PASSES": [],
-  "PRESETS": []
+  "PRESETS": [
+    {
+      "NAME": "Default",
+      "DESCRIPTION": "Balanced dichroic glass monolith suspended over obsidian floor caustics in dramatic gallery lighting.",
+      "VALUES": {
+        "speed": 0.4,
+        "audioDrive": 0.7,
+        "dispersion": 0.65,
+        "intensity": 0.75
+      }
+    },
+    {
+      "NAME": "Gallery Chiaroscuro",
+      "DESCRIPTION": "Slow museum-grade precession with deep obsidian shadows and refined sapphire-violet Fresnel edges.",
+      "VALUES": {
+        "speed": 0.22,
+        "audioDrive": 0.55,
+        "dispersion": 0.45,
+        "intensity": 0.68
+      }
+    },
+    {
+      "NAME": "Prism Overdrive",
+      "DESCRIPTION": "Rapidly spinning monolith and rings with maximum thin-film spectrum fire and surging floor caustics.",
+      "VALUES": {
+        "speed": 0.85,
+        "audioDrive": 0.96,
+        "dispersion": 0.92,
+        "intensity": 0.9
+      }
+    },
+    {
+      "NAME": "Infrared Monolith",
+      "DESCRIPTION": "Molten magenta, gold, and crimson glass refraction driven hard by sub-bass hits.",
+      "VALUES": {
+        "speed": 0.52,
+        "audioDrive": 0.82,
+        "dispersion": 0.18,
+        "intensity": 0.84
+      }
+    },
+    {
+      "NAME": "Zero-G Reverse",
+      "DESCRIPTION": "Counter-rotating prism sculpture with icy cyan-emerald caustics for hypnotic techno builds.",
+      "VALUES": {
+        "speed": -0.48,
+        "audioDrive": 0.75,
+        "dispersion": 0.78,
+        "intensity": 0.78
+      }
+    }
+  ]
 }

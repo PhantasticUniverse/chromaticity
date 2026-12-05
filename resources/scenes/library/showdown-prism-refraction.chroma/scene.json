@@ -2,7 +2,7 @@
   "SCHEMA_VERSION": 1,
   "TITLE": "Spectral Prism Refraction",
   "CREDIT": "Chromaticity Showdown",
-  "DESCRIPTION": "Raymarches a faceted floating crystal octahedron over a dark obsidian mirror plane, splitting a sweeping white-cyan laser beam into a 7-band volumetric RGB dispersion fan with anisotropic floor caustics and planar crystal reflections. Visually special for its per-channel RGB internal refraction sparkle and crisp Pink-Floyd-meets-optics caustic projections. Controls: speed (crystal & laser sweep speed), intensity (HDR bloom), dispersion (spectral fan spread & IOR separation), invert (negative mode), hue_shift (spectrum offset), beam_angle XY (camera orbit & elevation).",
+  "DESCRIPTION": "Raymarches a faceted floating crystal prism over a dark obsidian mirror plane, splitting a sweeping white-cyan laser beam into a 10-band analytical volumetric RGB dispersion fan driven live by 64-band chroma_Spectrum with beat-synced floor caustics and planar crystal reflections.",
   "TAGS": ["3d", "raymarching", "prism", "optics", "refraction"],
   "CATEGORIES": ["MY-SCENES", "GEOMETRIC", "AUDIO-REACTIVE"],
   "CONTROLS": [
@@ -45,5 +45,67 @@
       "DEFAULT": [0.5, 0.5]
     }
   ],
-  "PASSES": []
+  "PASSES": [],
+  "PRESETS": [
+    {
+      "NAME": "Default",
+      "DESCRIPTION": "Balanced floating crystal prism with full-spectrum 10-band dispersion fan and mirror caustics.",
+      "VALUES": {
+        "speed": 0.45,
+        "intensity": 0.8,
+        "dispersion": 0.65,
+        "invert": false,
+        "hue_shift": 0.5,
+        "beam_angle": [0.5, 0.5]
+      }
+    },
+    {
+      "NAME": "Dark Side Sweep",
+      "DESCRIPTION": "Wide-angle Pink Floyd rainbow fan with slow hypnotic prism tumble and deep obsidian contrast.",
+      "VALUES": {
+        "speed": 0.28,
+        "intensity": 0.78,
+        "dispersion": 0.94,
+        "invert": false,
+        "hue_shift": 0.52,
+        "beam_angle": [0.42, 0.46]
+      }
+    },
+    {
+      "NAME": "Diamond Strobe",
+      "DESCRIPTION": "Fast-spinning crystal facets with high-energy laser sweep and blazing spectral bloom.",
+      "VALUES": {
+        "speed": 0.85,
+        "intensity": 0.95,
+        "dispersion": 0.78,
+        "invert": false,
+        "hue_shift": 0.18,
+        "beam_angle": [0.58, 0.56]
+      }
+    },
+    {
+      "NAME": "Ultraviolet Caustics",
+      "DESCRIPTION": "Cyan-violet-magenta shifted optical spectrum from an elevated vantage over the caustic ripples.",
+      "VALUES": {
+        "speed": 0.55,
+        "intensity": 0.84,
+        "dispersion": 0.82,
+        "invert": false,
+        "hue_shift": 0.82,
+        "beam_angle": [0.35, 0.72]
+      }
+    },
+    {
+      "NAME": "Laser Cathedral",
+      "DESCRIPTION": "Low dramatic hero angle with tight focused dispersion beams and rich specular sparkle.",
+      "VALUES": {
+        "speed": 0.38,
+        "intensity": 0.88,
+        "dispersion": 0.32,
+        "invert": false,
+        "hue_shift": 0.35,
+        "beam_angle": [0.65, 0.28]
+      }
+    }
+  ]
 }

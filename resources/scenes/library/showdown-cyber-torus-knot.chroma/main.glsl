@@ -7,7 +7,7 @@ layout(location = 0) out vec4 fragColor;
 layout(set = 0, binding = 0) uniform Uniforms {
     vec4 chroma_Time;        // .x = elapsed seconds, .y = dt, .z = frame, .w = aspect
     vec4 chroma_Resolution;  // .x = width, .y = height, .z = 1/w, .w = 1/h
-    vec4 chroma_BPM;            // .x = BPM
+    vec4 chroma_BPM;         // .x = BPM
     vec4 chroma_AudioRMS;    // .x = RMS [0..1]
     vec4 chroma_AudioPeak;   // .x = Peak [0..1]
     float chroma_AudioFFT[8];// 8 log-spaced FFT bands [0..1]
@@ -15,91 +15,141 @@ layout(set = 0, binding = 0) uniform Uniforms {
     vec4 chroma_Ctrl1;       // .x..w = controls 4..7 [0..1]
 };
 
+layout(set = 1, binding = 3) uniform texture2D _chroma_spectrum_tex;
+layout(set = 1, binding = 4) uniform sampler _chroma_spectrum_samp;
+#define chroma_Spectrum sampler2D(_chroma_spectrum_tex, _chroma_spectrum_samp)
+
+const float TAU = 6.28318530;
+
 vec2 rot2(vec2 v, float a) {
     float c = cos(a);
     float s = sin(a);
     return vec2(v.x * c - v.y * s, v.x * s + v.y * c);
 }
 
-// Seamless (3,5) torus knot SDF by evaluating all 3 modular winding branches
-float sdTorusKnot35(vec3 p, float ts, float ribTwist, float bass, float mid) {
+float sampleSpec(float x) {
+    return texture(chroma_Spectrum, vec2(clamp(x, 0.0, 1.0), 0.5)).r;
+}
+
+// Seamless (3,5) torus knot SDF returning vec3(distance, parametricU, localTubeAngle)
+vec3 mapTorusKnot35(vec3 p, float ts, float ribTwist, float bass, float mid) {
     vec3 q = p;
-    q.xz = rot2(q.xz, ts * 0.38);
-    q.xy = rot2(q.xy, ts * 0.24);
+    q.xz = rot2(q.xz, ts * 0.52);
+    q.xy = rot2(q.xy, ts * 0.34);
 
     float majorR = 1.42;
-    float minorR = 0.56 + 0.08 * bass;
-    float tubeR = 0.21 + 0.03 * mid;
+    float minorR = 0.56 + 0.09 * bass;
+    float tubeR = 0.215 + 0.032 * mid;
 
     float a = atan(q.z, q.x + 0.00001);
     vec2 cp = vec2(length(q.xz) - majorR, q.y);
 
     float dMin = 100.0;
+    float bestU = 0.0;
+    float bestAng = 0.0;
     for (int k = 0; k < 3; k++) {
-        float branchAngle = (a + 6.2831853 * float(k)) * (5.0 / 3.0) + ts * 0.7;
+        float fk = float(k);
+        float fullAng = a + TAU * fk;
+        float branchAngle = fullAng * (5.0 / 3.0) + ts * 0.85;
         vec2 lp = rot2(cp, branchAngle);
         vec2 offset = lp - vec2(minorR, 0.0);
         float localAng = atan(offset.y, offset.x + 0.00001);
-        float ribs = 0.026 * ribTwist * sin(localAng * 6.0 + a * 9.0 - ts * 3.0) * (0.7 + 0.9 * mid);
-        float dBranch = length(offset) - (tubeR + ribs);
-        dMin = min(dMin, dBranch);
+        // Sharp chamfered metallic bevel ribs along the helical tube
+        float ribWave = sin(localAng * 6.0 + a * 9.0 - ts * 3.8);
+        float bevel = 0.03 * ribTwist * (ribWave * 0.72 + 0.28 * sin(localAng * 12.0 + a * 18.0 - ts * 7.6)) * (0.75 + 0.85 * mid);
+        float dBranch = length(offset) - (tubeR + bevel);
+        if (dBranch < dMin) {
+            dMin = dBranch;
+            bestU = fract(fullAng / (TAU * 3.0));
+            bestAng = localAng;
+        }
     }
-    return dMin * 0.72;
+    return vec3(dMin * 0.72, bestU, bestAng);
 }
 
 vec3 calcKnotNormal(vec3 p, float ts, float ribTwist, float bass, float mid) {
-    float e = 0.0022;
+    float e = 0.0020;
     vec2 h = vec2(1.0, -1.0);
     return normalize(
-        h.xyy * sdTorusKnot35(p + h.xyy * e, ts, ribTwist, bass, mid) +
-        h.yyx * sdTorusKnot35(p + h.yyx * e, ts, ribTwist, bass, mid) +
-        h.yxy * sdTorusKnot35(p + h.yxy * e, ts, ribTwist, bass, mid) +
-        h.xxx * sdTorusKnot35(p + h.xxx * e, ts, ribTwist, bass, mid)
+        h.xyy * mapTorusKnot35(p + h.xyy * e, ts, ribTwist, bass, mid).x +
+        h.yyx * mapTorusKnot35(p + h.yyx * e, ts, ribTwist, bass, mid).x +
+        h.yxy * mapTorusKnot35(p + h.yxy * e, ts, ribTwist, bass, mid).x +
+        h.xxx * mapTorusKnot35(p + h.xxx * e, ts, ribTwist, bass, mid).x
     );
 }
 
 vec3 thinFilmIridescence(float phase, float hueShift) {
-    return 0.52 + 0.48 * cos(6.2831853 * (phase + hueShift + vec3(0.0, 0.33, 0.67)));
+    vec3 c = 0.5 + 0.5 * cos(TAU * (phase + hueShift + vec3(0.0, 0.33, 0.67)));
+    return pow(max(c, vec3(0.0)), vec3(1.12));
 }
 
-vec3 studioEnv(vec3 rd, float ts, float hueShift, float high) {
+// Sleek dark obsidian cyber-cathedral environment with crisp architectural light strips
+vec3 studioEnv(vec3 rd, float ts, float hueShift, float high, float beatPulse) {
     float up = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
-    vec3 bg = mix(vec3(0.015, 0.012, 0.032), vec3(0.04, 0.06, 0.13), up);
+    vec3 bg = mix(vec3(0.004, 0.004, 0.012), vec3(0.014, 0.018, 0.042), up);
 
-    // Dual studio neon softbox strips
-    float stripA = exp(-pow((rd.y - 0.55) * 7.0, 2.0)) * smoothstep(-0.2, 0.6, cos(rd.x * 3.2 + ts * 0.4));
-    float stripB = exp(-pow((rd.y - 0.18) * 11.0, 2.0)) * smoothstep(0.1, 0.85, sin(rd.z * 4.0 - ts * 0.5));
-    bg += thinFilmIridescence(0.15 + ts * 0.04, hueShift) * stripA * (1.8 + 0.8 * high);
-    bg += thinFilmIridescence(0.62 - ts * 0.03, hueShift) * stripB * 1.4;
+    // Crisp angled architectural neon light bars (sharp reflections on chrome bevels!)
+    float az = atan(rd.z, rd.x);
+    float pillar = pow(max(0.5 + 0.5 * cos(az * 6.0 + ts * 0.35), 0.0001), 24.0) * smoothstep(-0.05, 0.75, rd.y);
+    float stripA = exp(-pow((rd.y - 0.58) * 18.0, 2.0)) * smoothstep(0.15, 0.75, cos(rd.x * 3.8 + ts * 0.55));
+    float stripB = exp(-pow((rd.y - 0.16) * 26.0, 2.0)) * smoothstep(0.25, 0.85, sin(rd.z * 4.4 - ts * 0.65));
+
+    bg += thinFilmIridescence(0.14 + ts * 0.06, hueShift) * stripA * (2.6 + 1.2 * high + 0.7 * beatPulse);
+    bg += thinFilmIridescence(0.62 - ts * 0.05, hueShift) * stripB * (2.1 + 0.8 * high);
+    bg += thinFilmIridescence(0.38 + az * 0.12, hueShift) * pillar * (1.25 + 0.65 * beatPulse);
     return bg;
 }
 
-vec3 shadeKnot(vec3 pos, vec3 rd, float ts, float ribTwist, float hueShift, float bass, float mid, float high, float beatPulse) {
+vec3 shadeKnot(
+    vec3 pos,
+    vec3 rd,
+    float knotU,
+    float localAng,
+    float ts,
+    float ribTwist,
+    float hueShift,
+    float bass,
+    float mid,
+    float high,
+    float beatPulse
+) {
     vec3 n = calcKnotNormal(pos, ts, ribTwist, bass, mid);
     vec3 viewDir = -rd;
     float ndv = clamp(dot(n, viewDir), 0.0, 1.0);
-    float fresnel = pow(clamp(1.0 - ndv, 0.0001, 1.0), 3.6);
+    float fresnel = pow(clamp(1.0 - ndv, 0.0001, 1.0), 3.2);
 
     vec3 reflDir = reflect(rd, n);
-    vec3 envRefl = studioEnv(reflDir, ts, hueShift, high);
+    vec3 envRefl = studioEnv(reflDir, ts, hueShift, high, beatPulse);
 
-    // Thin-film interference chrome color
-    vec3 irid = thinFilmIridescence(fresnel * 1.35 + ndv * 0.55 + pos.y * 0.18 + ts * 0.05, hueShift);
+    // Liquid-chrome thin-film interference
+    vec3 irid = thinFilmIridescence(fresnel * 1.45 + ndv * 0.5 + pos.y * 0.22 + ts * 0.07, hueShift);
 
-    // Key & rim directional lights
-    vec3 l1 = normalize(vec3(0.65, 0.85, 0.55));
-    vec3 l2 = normalize(vec3(-0.75, 0.35, -0.55));
-    float spec1 = pow(max(dot(n, normalize(l1 + viewDir)), 0.0001), 64.0);
-    float spec2 = pow(max(dot(n, normalize(l2 + viewDir)), 0.0001), 42.0);
+    // Live 64-band chroma_Spectrum neon plasma pulses racing along the knot's parametric UV!
+    float pulseCoord = fract(knotU * 3.0 - ts * 0.42);
+    float specVal = sampleSpec(0.05 + pulseCoord * 0.90);
+    float grooveMask = pow(max(0.5 + 0.5 * sin(localAng * 6.0), 0.0001), 6.0);
+    float packet = pow(max(0.5 + 0.5 * sin(knotU * TAU * 6.0 - ts * 6.5), 0.0001), 5.0);
+    vec3 plasmaCol = thinFilmIridescence(knotU * 1.5 + 0.35 - ts * 0.12, hueShift);
+    vec3 plasmaVein = plasmaCol * grooveMask * (0.28 + 1.85 * specVal + 1.25 * packet * (0.5 + bass));
 
-    // Subsurface neon glow through translucent liquid-glass body
-    float sss = pow(clamp(1.0 - ndv, 0.0001, 1.0), 1.8) * (0.45 + 0.85 * bass + 0.45 * beatPulse);
-    vec3 sssCol = thinFilmIridescence(0.45 + pos.x * 0.22 - ts * 0.08, hueShift);
+    // Razor-sharp studio metallic specular bevel highlights
+    vec3 l1 = normalize(vec3(0.68, 0.86, 0.52));
+    vec3 l2 = normalize(vec3(-0.78, 0.38, -0.52));
+    vec3 l3 = normalize(vec3(0.0, -0.75, 0.65));
+    float spec1 = pow(max(dot(n, normalize(l1 + viewDir)), 0.0001), 128.0);
+    float spec2 = pow(max(dot(n, normalize(l2 + viewDir)), 0.0001), 72.0);
+    float spec3 = pow(max(dot(n, normalize(l3 + viewDir)), 0.0001), 48.0);
 
-    vec3 col = mix(vec3(0.05, 0.06, 0.11), envRefl * (0.65 + 0.85 * irid), 0.35 + 0.65 * fresnel);
-    col += sssCol * sss * 0.72;
-    col += vec3(1.1, 0.96, 1.0) * spec1 * 1.25;
-    col += irid * spec2 * (0.9 + 0.7 * mid);
+    // Beat-synced subsurface neon rim bloom
+    float rim = pow(clamp(1.0 - ndv, 0.0001, 1.0), 2.1) * (0.55 + 1.15 * bass + 0.85 * beatPulse);
+    vec3 rimCol = thinFilmIridescence(0.48 + pos.x * 0.24 - ts * 0.1, hueShift);
+
+    vec3 col = mix(vec3(0.018, 0.022, 0.042), envRefl * (0.72 + 1.05 * irid), 0.32 + 0.68 * fresnel);
+    col += plasmaVein * (0.85 + 0.55 * mid);
+    col += rimCol * rim * 0.92;
+    col += vec3(1.45, 1.38, 1.55) * spec1 * (1.55 + 0.85 * high);
+    col += irid * spec2 * (1.25 + 0.85 * mid);
+    col += plasmaCol * spec3 * (0.65 + 0.65 * bass);
     return col;
 }
 
@@ -115,11 +165,11 @@ void main() {
 
     float t = chroma_Time.x;
     float bpm = chroma_BPM.x > 1.0 ? chroma_BPM.x : 120.0;
-    float beatPulse = pow(max(0.5 + 0.5 * sin(t * (bpm / 60.0) * 6.2831853), 0.0001), 4.0);
+    float beatPulse = pow(max(0.5 + 0.5 * sin(t * (bpm / 60.0) * TAU), 0.0001), 4.0);
 
-    float speed = 0.4 + chroma_Ctrl0.x * 1.3;
-    float intensity = 0.78 + chroma_Ctrl0.y * 0.85;
-    float ribTwist = 0.35 + chroma_Ctrl0.z * 1.4;
+    float speed = 0.48 + chroma_Ctrl0.x * 1.35;
+    float intensity = 0.84 + chroma_Ctrl0.y * 0.85;
+    float ribTwist = 0.4 + chroma_Ctrl0.z * 1.45;
     float invertFlag = chroma_Ctrl0.w;
     float hueShift = chroma_Ctrl1.x - 0.5;
 
@@ -130,12 +180,14 @@ void main() {
     float high = 0.5 * (chroma_AudioFFT[6] + chroma_AudioFFT[7]);
 
     float ts = t * speed;
-    float floorY = -2.25;
+    float floorY = -2.22;
 
-    float orbitAng = ts * 0.22 + (chroma_Ctrl1.y - 0.5) * 3.0;
-    float camY = 0.55 + (chroma_Ctrl1.z - 0.5) * 1.6;
-    vec3 ro = vec3(sin(orbitAng) * 5.3, camY, cos(orbitAng) * 5.3);
-    vec3 ta = vec3(0.0, -0.25, 0.0);
+    // Beat-synced dynamic camera orbit & subtle bass-hit zoom punch
+    float orbitAng = ts * 0.42 + (chroma_Ctrl1.y - 0.5) * 3.14;
+    float camY = 0.52 + 0.34 * sin(ts * 0.32) + (chroma_Ctrl1.z - 0.5) * 1.5;
+    float camRad = 5.15 - 0.38 * bass - 0.20 * beatPulse;
+    vec3 ro = vec3(sin(orbitAng) * camRad, camY, cos(orbitAng) * camRad);
+    vec3 ta = vec3(0.0, -0.22, 0.0);
 
     vec3 fwd = normalize(ta - ro);
     vec3 right = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)));
@@ -145,77 +197,88 @@ void main() {
     // Primary raymarch for torus knot
     float tKnot = 0.0;
     bool hitKnot = false;
+    vec2 hitUV = vec2(0.0);
     float neonGlow = 0.0;
 
-    for (int i = 0; i < 58; i++) {
+    for (int i = 0; i < 56; i++) {
         vec3 pos = ro + rd * tKnot;
-        float d = sdTorusKnot35(pos, ts, ribTwist, bass, mid);
-        neonGlow += exp(-max(d, 0.0) * 6.5) * 0.022;
+        vec3 res = mapTorusKnot35(pos, ts, ribTwist, bass, mid);
+        float d = res.x;
+        neonGlow += exp(-max(d, 0.0) * 6.2) * 0.025;
         if (d < 0.0022) {
             hitKnot = true;
+            hitUV = res.yz;
             break;
         }
         tKnot += max(d, 0.012);
-        if (tKnot > 15.0) break;
+        if (tKnot > 14.5) break;
     }
 
-    // Analytical mirror floor intersection
+    // Analytical obsidian mirror floor intersection
     float tFloor = (rd.y < -0.001) ? (floorY - ro.y) / rd.y : 1000.0;
     bool hitFloor = (tFloor > 0.0 && tFloor < 36.0 && (!hitKnot || tFloor < tKnot));
 
-    vec3 col = studioEnv(rd, ts, hueShift, high) * 0.25;
+    // Deep moody architectural backdrop (high contrast against luminous knot!)
+    vec3 col = studioEnv(rd, ts, hueShift, high, beatPulse) * 0.16;
 
     if (hitKnot && !hitFloor) {
         vec3 pos = ro + rd * tKnot;
-        col = shadeKnot(pos, rd, ts, ribTwist, hueShift, bass, mid, high, beatPulse);
+        col = shadeKnot(pos, rd, hitUV.x, hitUV.y, ts, ribTwist, hueShift, bass, mid, high, beatPulse);
     } else if (hitFloor) {
         vec3 fPos = ro + rd * tFloor;
         vec3 fNorm = vec3(0.0, 1.0, 0.0);
-        float fFresnel = pow(clamp(1.0 - max(dot(fNorm, -rd), 0.0), 0.0001, 1.0), 4.0);
+        float fFresnel = pow(clamp(1.0 - max(dot(fNorm, -rd), 0.0), 0.0001, 1.0), 3.6);
+        float fDist = length(fPos.xz);
+        float radFade = exp(-fDist * 0.13);
 
-        // Floor cybernetic grid lines
-        vec2 grid = abs(fract(fPos.xz * 0.65 - 0.5) - 0.5) / 0.035;
-        float line = exp(-min(grid.x, grid.y) * 1.4);
-        float radFade = exp(-length(fPos.xz) * 0.14);
+        // Crisp cybernetic grid + live chroma_Spectrum concentric energy pulse waves
+        vec2 grid = abs(fract(fPos.xz * 0.65 - 0.5) - 0.5) / 0.028;
+        float line = exp(-min(grid.x, grid.y) * 1.7);
+        float ringSpec = sampleSpec(clamp(fDist * 0.12, 0.04, 0.94));
+        float shockRing = pow(max(0.5 + 0.5 * sin(fDist * 3.8 - ts * 5.2), 0.0001), 6.0);
 
-        vec3 floorCol = vec3(0.012, 0.014, 0.024);
-        floorCol += thinFilmIridescence(length(fPos.xz) * 0.08 - ts * 0.06, hueShift) * line * radFade * (0.28 + 0.45 * mid);
+        vec3 floorCol = vec3(0.006, 0.007, 0.016);
+        vec3 gridTint = thinFilmIridescence(fDist * 0.09 - ts * 0.08, hueShift);
+        floorCol += gridTint * line * radFade * (0.28 + 0.62 * mid + 0.55 * ringSpec);
+        floorCol += gridTint * shockRing * radFade * (0.14 + 0.45 * bass + 0.35 * beatPulse);
 
         // 1-bounce reflection raymarch of the floating torus knot
         vec3 rRd = reflect(rd, fNorm);
         vec3 rRo = fPos + fNorm * 0.01;
         float rt = 0.0;
         bool rHit = false;
+        vec2 rHitUV = vec2(0.0);
         float rGlow = 0.0;
-        for (int j = 0; j < 36; j++) {
+        for (int j = 0; j < 34; j++) {
             vec3 rp = rRo + rRd * rt;
-            float rdDist = sdTorusKnot35(rp, ts, ribTwist, bass, mid);
-            rGlow += exp(-max(rdDist, 0.0) * 5.0) * 0.02;
+            vec3 rRes = mapTorusKnot35(rp, ts, ribTwist, bass, mid);
+            float rdDist = rRes.x;
+            rGlow += exp(-max(rdDist, 0.0) * 5.0) * 0.022;
             if (rdDist < 0.005) {
                 rHit = true;
+                rHitUV = rRes.yz;
                 break;
             }
             rt += max(rdDist, 0.02);
             if (rt > 14.0) break;
         }
 
-        vec3 reflCol = studioEnv(rRd, ts, hueShift, high) * 0.4;
+        vec3 reflCol = studioEnv(rRd, ts, hueShift, high, beatPulse) * 0.25;
         if (rHit) {
-            reflCol = shadeKnot(rRo + rRd * rt, rRd, ts, ribTwist, hueShift, bass, mid, high, beatPulse);
+            reflCol = shadeKnot(rRo + rRd * rt, rRd, rHitUV.x, rHitUV.y, ts, ribTwist, hueShift, bass, mid, high, beatPulse);
         } else {
-            reflCol += thinFilmIridescence(0.35 + ts * 0.05, hueShift) * rGlow * 0.6;
+            reflCol += thinFilmIridescence(0.35 + ts * 0.07, hueShift) * rGlow * 0.72;
         }
 
-        // Subtle contact shadow directly beneath the knot
-        float underShadow = 1.0 - 0.55 * exp(-length(fPos.xz) * 0.55);
-        col = mix(floorCol * underShadow, reflCol, clamp(0.28 + 0.65 * fFresnel, 0.0, 0.92) * radFade);
+        float underShadow = 1.0 - 0.62 * exp(-fDist * 0.55);
+        col = mix(floorCol * underShadow, reflCol, clamp(0.28 + 0.66 * fFresnel, 0.0, 0.92) * radFade);
     }
 
-    // Subsurface halo bloom around knot
-    vec3 haloCol = thinFilmIridescence(0.55 + length(p) * 0.4 - ts * 0.07, hueShift);
-    col += haloCol * neonGlow * (0.35 + 0.7 * bass + 0.45 * peak);
+    // Punchy beat-synced subsurface neon halo around knot
+    vec3 haloCol = thinFilmIridescence(0.55 + length(p) * 0.38 - ts * 0.09, hueShift);
+    col += haloCol * neonGlow * (0.42 + 0.85 * bass + 0.62 * peak + 0.45 * beatPulse);
 
-    col *= intensity * (0.95 + 0.28 * rms);
+    col *= intensity * (0.94 + 0.26 * rms);
     col = acesToneMap(col);
     col = pow(clamp(col, 0.0, 1.0), vec3(0.4545));
     col = mix(col, vec3(1.0) - col, step(0.5, invertFlag));

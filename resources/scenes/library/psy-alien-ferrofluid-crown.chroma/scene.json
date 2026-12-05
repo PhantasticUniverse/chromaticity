@@ -2,7 +2,7 @@
   "SCHEMA_VERSION": 1,
   "TITLE": "Alien Ferrofluid Crown",
   "CREDIT": "Chromaticity Original Library",
-  "DESCRIPTION": "Audio-reactive 3D magnetic ferrofluid crown with harmonic Rosensweig spikes, thin-film iridescence, and liquid chrome reflections.",
+  "DESCRIPTION": "Audio-reactive 3D magnetic ferrofluid crown with living bass-erupting Rosensweig spikes, iridescent liquid-chrome rim lighting, and an FFT spectrum magnetic corona.",
   "TAGS": ["ferrofluid", "fluid", "metallic", "3d", "psychedelic", "audio-reactive"],
   "CATEGORIES": ["MY-SCENES", "FLUID", "3D", "AUDIO-REACTIVE"],
   "CONTROLS": [
@@ -48,5 +48,56 @@
     }
   ],
   "PASSES": [],
-  "PRESETS": []
+  "PRESETS": [
+    {
+      "NAME": "Default",
+      "DESCRIPTION": "Balanced obsidian-chrome ferrofluid crown erupting with vivid oil-slick rim highlights.",
+      "VALUES": {
+        "speed": 0.45,
+        "spikeGain": 0.65,
+        "iridescence": 0.6,
+        "intensity": 0.78
+      }
+    },
+    {
+      "NAME": "Obsidian Mercury",
+      "DESCRIPTION": "Dark sculptural liquid silver with restrained spikes and razor-sharp white studio reflections.",
+      "VALUES": {
+        "speed": 0.3,
+        "spikeGain": 0.52,
+        "iridescence": 0.22,
+        "intensity": 0.74
+      }
+    },
+    {
+      "NAME": "Magnetic Eruption",
+      "DESCRIPTION": "Maximum Rosensweig spike aggression and rapid magnetic tumble for peak bass drops.",
+      "VALUES": {
+        "speed": 0.88,
+        "spikeGain": 0.96,
+        "iridescence": 0.85,
+        "intensity": 0.92
+      }
+    },
+    {
+      "NAME": "Alien Oil Slick",
+      "DESCRIPTION": "Full-spectrum psychedelic thin-film iridescence shimmering across organic magnetic crests.",
+      "VALUES": {
+        "speed": 0.58,
+        "spikeGain": 0.78,
+        "iridescence": 0.98,
+        "intensity": 0.86
+      }
+    },
+    {
+      "NAME": "Sub-Bass Reverse",
+      "DESCRIPTION": "Counter-spinning deep magnetic core with heavy bass-coupled crown spikes and cyan-violet aura.",
+      "VALUES": {
+        "speed": -0.52,
+        "spikeGain": 0.82,
+        "iridescence": 0.55,
+        "intensity": 0.8
+      }
+    }
+  ]
 }

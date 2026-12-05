@@ -3455,6 +3455,282 @@ void main() {
         }
     }
 
+    /// Captures real-audio-driven 3x2 Metal GPU filmstrips (`1440x540` PNG) and
+    /// objective visual/performance telemetry for bundled library scenes.
+    ///
+    /// Env vars:
+    /// - `CHROMA_FILMSTRIP_WAV`: path to 48 kHz mono 16-bit PCM WAV.
+    /// - `CHROMA_FILMSTRIP_OUT`: output directory for `<slug>.png` filmstrips.
+    /// - `CHROMA_FILMSTRIP_SCENE`: `"all"` (default) or comma-separated slugs.
+    /// - `CHROMA_FILMSTRIP_THUMBS`: if `"1"`, also writes `public/scene-thumbs/<slug>.jpg`.
+    #[test]
+    #[ignore = "manual audio-driven Metal filmstrip capture"]
+    fn capture_scene_filmstrips() {
+        let wav_path = PathBuf::from(
+            std::env::var("CHROMA_FILMSTRIP_WAV")
+                .expect("set CHROMA_FILMSTRIP_WAV to a 48 kHz mono s16le WAV"),
+        );
+        let out_dir = PathBuf::from(
+            std::env::var("CHROMA_FILMSTRIP_OUT")
+                .expect("set CHROMA_FILMSTRIP_OUT to an output directory"),
+        );
+        std::fs::create_dir_all(&out_dir).expect("create filmstrip out_dir");
+        let filter = std::env::var("CHROMA_FILMSTRIP_SCENE").unwrap_or_else(|_| "all".into());
+        let write_thumbs = std::env::var("CHROMA_FILMSTRIP_THUMBS").as_deref() == Ok("1");
+
+        // Parse standard 16-bit PCM WAV data chunk (48 kHz mono).
+        let wav_bytes = std::fs::read(&wav_path).expect("read WAV");
+        let mut data_offset = 44usize;
+        let mut pos = 12usize;
+        while pos + 8 <= wav_bytes.len() {
+            let chunk_id = &wav_bytes[pos..pos + 4];
+            let chunk_len = u32::from_le_bytes([
+                wav_bytes[pos + 4],
+                wav_bytes[pos + 5],
+                wav_bytes[pos + 6],
+                wav_bytes[pos + 7],
+            ]) as usize;
+            if chunk_id == b"data" {
+                data_offset = pos + 8;
+                break;
+            }
+            pos = pos.saturating_add(8 + chunk_len + (chunk_len % 2));
+        }
+        let pcm: Vec<f32> = wav_bytes[data_offset..]
+            .chunks_exact(2)
+            .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32768.0)
+            .collect();
+
+        // Precompute 60 FPS real AudioMeterEngine frames across the track.
+        let samples_per_frame = 800usize; // 48000 / 60
+        let total_frames = (pcm.len() / samples_per_frame).min(1080);
+        let mut meter = chromaticity_audio::AudioMeterEngine::new();
+        let mut audio_timeline: Vec<(AudioUniformSnapshot, [f32; 64], [f32; 64])> =
+            Vec::with_capacity(total_frames);
+        for f in 0..total_frames {
+            let slice = &pcm[f * samples_per_frame..(f + 1) * samples_per_frame];
+            let frame = chromaticity_audio::frame::AudioFrame::new(48_000, 1, slice.to_vec());
+            let ext = meter.process_frame(&frame);
+            audio_timeline.push((ext.uniform_snapshot, ext.spectrum_64, ext.waveform_64));
+        }
+
+        let lib_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources/scenes/library");
+        let thumbs_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../public/scene-thumbs");
+        let mut scenes: Vec<PathBuf> = std::fs::read_dir(&lib_dir)
+            .expect("read library dir")
+            .filter_map(|e| e.ok().map(|d| d.path()))
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("chroma"))
+            .collect();
+        scenes.sort();
+
+        let wanted: Vec<String> = filter
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let tile_w = 480u32;
+        let tile_h = 270u32;
+        let capture_frames: [usize; 6] = [90, 270, 450, 630, 810, 990];
+        let bpm_override = BpmOverrideState::default();
+        let resource_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources");
+
+        for scene_dir in scenes {
+            let slug = scene_dir
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown")
+                .to_string();
+            if filter != "all" && !wanted.iter().any(|w| w == &slug) {
+                continue;
+            }
+
+            // Read authored control defaults and preset count from scene.json.
+            let mut controls = [0.5_f32; MAX_SHADER_CONTROLS];
+            let mut preset_count = 0usize;
+            if let Ok(json_str) = std::fs::read_to_string(scene_dir.join("scene.json")) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_str) {
+                    if let Some(arr) = val
+                        .get("PRESETS")
+                        .or_else(|| val.get("presets"))
+                        .and_then(|v| v.as_array())
+                    {
+                        preset_count = arr.len();
+                    }
+                    if let Some(ctls) = val
+                        .get("CONTROLS")
+                        .or_else(|| val.get("controls"))
+                        .and_then(|v| v.as_array())
+                    {
+                        for (idx, c) in ctls.iter().take(MAX_SHADER_CONTROLS).enumerate() {
+                            let min = c.get("MIN").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                            let max = c.get("MAX").and_then(|v| v.as_f64()).unwrap_or(1.0);
+                            if let Some(d) = c.get("DEFAULT") {
+                                if let Some(n) = d.as_f64() {
+                                    let norm = if max > min {
+                                        ((n - min) / (max - min)).clamp(0.0, 1.0)
+                                    } else {
+                                        n.clamp(0.0, 1.0)
+                                    };
+                                    controls[idx] = norm as f32;
+                                } else if let Some(b) = d.as_bool() {
+                                    controls[idx] = if b { 1.0 } else { 0.0 };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut engine = GpuPreviewEngine::new();
+            engine.set_resource_dir(resource_dir.clone());
+            engine.set_scene(slug.clone(), &scene_dir);
+
+            let mut script_host = crate::script_host::ScriptHost::new();
+            script_host.set_scene(slug.clone(), &scene_dir);
+
+            let mut sheet = image::RgbaImage::new(tile_w * 3, tile_h * 2);
+            let mut tiles_rgba: Vec<Vec<u8>> = Vec::with_capacity(6);
+            let mut gpu_times_ms: Vec<f64> = Vec::new();
+            let mut frame_idx_out = 0u64;
+
+            for (slot_i, &target_f) in capture_frames.iter().enumerate() {
+                let start_f = target_f.saturating_sub(14);
+                let end_f = target_f.min(audio_timeline.len().saturating_sub(1));
+                let mut last_rgba = Vec::new();
+                for (f, (snap, spec64, wave64)) in audio_timeline
+                    .iter()
+                    .enumerate()
+                    .take(end_f + 1)
+                    .skip(start_f)
+                {
+                    engine.set_spectrum_64(*spec64);
+                    engine.set_waveform_64(wave64);
+                    let elapsed = f as f32 / 60.0;
+                    let emitted = script_host.tick_at(elapsed, frame_idx_out, snap);
+                    let table = pack_script_uniforms(&emitted);
+                    engine.set_script_uniforms(table);
+                    let t0 = Instant::now();
+                    if f == end_f {
+                        last_rgba = engine
+                            .render_frame(tile_w, tile_h, elapsed, frame_idx_out, snap, controls)
+                            .unwrap_or_else(|e| panic!("render failed for {slug}: {e}"));
+                    } else {
+                        let _ = engine.render_frame_visit(
+                            tile_w,
+                            tile_h,
+                            elapsed,
+                            frame_idx_out,
+                            snap,
+                            controls,
+                            &bpm_override,
+                            |r, _| {
+                                let _ = r.device().poll(chromaticity_render::wgpu::PollType::Wait);
+                            },
+                        );
+                        gpu_times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    frame_idx_out += 1;
+                }
+
+                let col = (slot_i % 3) as u32;
+                let row = (slot_i / 3) as u32;
+                for y in 0..tile_h {
+                    for x in 0..tile_w {
+                        let o = ((y * tile_w + x) * 4) as usize;
+                        sheet.put_pixel(
+                            col * tile_w + x,
+                            row * tile_h + y,
+                            image::Rgba([last_rgba[o], last_rgba[o + 1], last_rgba[o + 2], 255]),
+                        );
+                    }
+                }
+                tiles_rgba.push(last_rgba);
+            }
+
+            sheet
+                .save(out_dir.join(format!("{slug}.png")))
+                .expect("save filmstrip png");
+
+            if write_thumbs {
+                if let Some(hero) = tiles_rgba.get(2) {
+                    let mut thumb = image::RgbImage::new(tile_w, tile_h);
+                    for y in 0..tile_h {
+                        for x in 0..tile_w {
+                            let o = ((y * tile_w + x) * 4) as usize;
+                            thumb.put_pixel(x, y, image::Rgb([hero[o], hero[o + 1], hero[o + 2]]));
+                        }
+                    }
+                    let _ = std::fs::create_dir_all(&thumbs_dir);
+                    let _ = thumb.save(thumbs_dir.join(format!("{slug}.jpg")));
+                }
+            }
+
+            // Compute objective metrics across all 6 tiles.
+            let mut lumas: Vec<f32> = Vec::new();
+            let mut sat_sum = 0.0_f64;
+            let mut dark_px = 0usize;
+            let mut clip_px = 0usize;
+            for tile in &tiles_rgba {
+                for px in tile.chunks_exact(4) {
+                    let r = f32::from(px[0]) / 255.0;
+                    let g = f32::from(px[1]) / 255.0;
+                    let b = f32::from(px[2]) / 255.0;
+                    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    let max_c = r.max(g).max(b);
+                    let min_c = r.min(g).min(b);
+                    let sat = if max_c > 0.001 {
+                        (max_c - min_c) / max_c
+                    } else {
+                        0.0
+                    };
+                    lumas.push(luma);
+                    sat_sum += f64::from(sat);
+                    if luma < 0.04 {
+                        dark_px += 1;
+                    }
+                    if max_c > 0.98 {
+                        clip_px += 1;
+                    }
+                }
+            }
+            lumas.sort_by(f32::total_cmp);
+            let total_px = lumas.len().max(1);
+            let mean_luma = lumas.iter().copied().sum::<f32>() / total_px as f32;
+            let p95_luma = lumas[(total_px * 95) / 100];
+            let mean_sat = sat_sum / total_px as f64;
+            let dark_pct = (dark_px as f64 / total_px as f64) * 100.0;
+            let clip_pct = (clip_px as f64 / total_px as f64) * 100.0;
+
+            let mut motion_sum = 0.0_f64;
+            let mut motion_pairs = 0usize;
+            for pair in tiles_rgba.windows(2) {
+                let diff: f64 = pair[0]
+                    .chunks_exact(4)
+                    .zip(pair[1].chunks_exact(4))
+                    .map(|(a, b)| {
+                        (f64::from(a[0]) - f64::from(b[0])).abs()
+                            + (f64::from(a[1]) - f64::from(b[1])).abs()
+                            + (f64::from(a[2]) - f64::from(b[2])).abs()
+                    })
+                    .sum::<f64>()
+                    / (f64::from(tile_w * tile_h) * 3.0 * 255.0);
+                motion_sum += diff;
+                motion_pairs += 1;
+            }
+            let mean_motion = motion_sum / motion_pairs.max(1) as f64;
+            gpu_times_ms.sort_by(f64::total_cmp);
+            let med_ms = gpu_times_ms
+                .get(gpu_times_ms.len() / 2)
+                .copied()
+                .unwrap_or(0.0);
+
+            eprintln!(
+                "FILMSTRIP {slug:<30} | gpu={med_ms:5.2}ms | luma={mean_luma:.2} p95={p95_luma:.2} | dark={dark_pct:4.1}% clip={clip_pct:4.1}% | sat={mean_sat:.2} | motion={mean_motion:.3} | presets={preset_count}"
+            );
+        }
+    }
+
     #[test]
     fn multipass_include_error_transitions_engine_to_error_state() {
         let tmp_dir = std::env::temp_dir().join(format!(

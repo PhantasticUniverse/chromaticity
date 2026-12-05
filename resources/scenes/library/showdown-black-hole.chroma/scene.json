@@ -2,7 +2,7 @@
   "SCHEMA_VERSION": 1,
   "TITLE": "Showdown Black Hole",
   "CREDIT": "Chromaticity Original Library",
-  "DESCRIPTION": "Relativistic gravitational-lensing singularity with Doppler-shifted accretion disk, warped starfield, and beat-reactive photon ring.",
+  "DESCRIPTION": "Relativistic gravitational-lensing singularity with turbulent Keplerian accretion plasma, Doppler-shifted orange/cyan/violet Einstein lensing arcs, orbiting starfield, and 64-band spectrum photon-ring flares.",
   "TAGS": ["black-hole", "space", "rings", "lensing", "audio-reactive"],
   "CATEGORIES": ["MY-SCENES", "SPACE", "3D", "AUDIO-REACTIVE"],
   "CONTROLS": [
@@ -48,5 +48,56 @@
     }
   ],
   "PASSES": [],
-  "PRESETS": []
+  "PRESETS": [
+    {
+      "NAME": "Default",
+      "DESCRIPTION": "Balanced relativistic singularity with amber-gold and cyan-violet Doppler lensing arcs.",
+      "VALUES": {
+        "spin": 0.5,
+        "lensing": 0.65,
+        "temperature": 0.55,
+        "intensity": 0.8
+      }
+    },
+    {
+      "NAME": "Gargantua Gold",
+      "DESCRIPTION": "Cinematic solar-amber accretion inferno with heavy gravitational curvature and stately orbit.",
+      "VALUES": {
+        "spin": 0.35,
+        "lensing": 0.88,
+        "temperature": 0.14,
+        "intensity": 0.86
+      }
+    },
+    {
+      "NAME": "Quasar Cyan",
+      "DESCRIPTION": "High-energy blue-shifted synchrotron plasma spinning fast with blazing electric-cyan arcs.",
+      "VALUES": {
+        "spin": 0.88,
+        "lensing": 0.72,
+        "temperature": 0.92,
+        "intensity": 0.9
+      }
+    },
+    {
+      "NAME": "Event Horizon Pulse",
+      "DESCRIPTION": "Deep dark-room minimal singularity with tight lensing and punchy beat-driven photon ring.",
+      "VALUES": {
+        "spin": 0.25,
+        "lensing": 0.42,
+        "temperature": 0.48,
+        "intensity": 0.62
+      }
+    },
+    {
+      "NAME": "Reverse Singularity",
+      "DESCRIPTION": "Counter-rotating relativistic vortex with inverted Doppler beaming and dramatic violet corona.",
+      "VALUES": {
+        "spin": -0.78,
+        "lensing": 0.82,
+        "temperature": 0.76,
+        "intensity": 0.84
+      }
+    }
+  ]
 }

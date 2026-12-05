@@ -1,10 +1,10 @@
 {
   "SCHEMA_VERSION": 1,
   "TITLE": "Wind-Carved Dunes",
-  "CREDIT": "operator demo",
-  "DESCRIPTION": "Slow sand dunes shifting under desert wind",
-  "TAGS": ["dune", "sand", "wave"],
-  "CATEGORIES": ["MY-SCENES", "ORGANIC"],
+  "CREDIT": "Chromaticity Original Library",
+  "DESCRIPTION": "Cinematic twilight and golden-hour desert flyover with Rayleigh-Mie atmospheric scattering, smooth limb-darkened sun disc, 7-layer parallax sculpted dunes, wind-swept glowing sand ribbons pulsing on hi-hats, and bass-synced horizon glow.",
+  "TAGS": ["dune", "sand", "desert", "atmospheric", "audio-reactive"],
+  "CATEGORIES": ["MY-SCENES", "ORGANIC", "AUDIO-REACTIVE"],
   "CONTROLS": [
     { "NAME": "speed", "TYPE": "slider", "DEFAULT": 0.5, "MIN": 0.0, "MAX": 1.0 },
     { "NAME": "intensity", "TYPE": "slider", "DEFAULT": 0.6, "MIN": 0.0, "MAX": 1.0 },
@@ -13,5 +13,67 @@
     { "NAME": "tint", "TYPE": "color", "DEFAULT": [0.4, 0.7, 0.95, 1.0] },
     { "NAME": "focus", "TYPE": "xy", "DEFAULT": [0.5, 0.5] }
   ],
-  "PASSES": []
+  "PASSES": [],
+  "PRESETS": [
+    {
+      "NAME": "Default",
+      "DESCRIPTION": "Balanced golden-hour desert glide with warm amber-indigo twilight contrast and wind-swept crests.",
+      "VALUES": {
+        "speed": 0.5,
+        "intensity": 0.6,
+        "warp": 0.3,
+        "invert": false,
+        "tint": [0.4, 0.7, 0.95, 1.0],
+        "focus": [0.5, 0.5]
+      }
+    },
+    {
+      "NAME": "Arrakis Sunset",
+      "DESCRIPTION": "Molten terracotta and deep spice-gold desert ridges under a blazing crimson-amber horizon.",
+      "VALUES": {
+        "speed": 0.42,
+        "intensity": 0.78,
+        "warp": 0.48,
+        "invert": false,
+        "tint": [0.05, 0.35, 0.85, 1.0],
+        "focus": [0.58, 0.52]
+      }
+    },
+    {
+      "NAME": "Sahara Midnight",
+      "DESCRIPTION": "Cool cobalt-indigo nocturnal dunes with silver-violet moonlight mist and slow hypnotic drift.",
+      "VALUES": {
+        "speed": 0.28,
+        "intensity": 0.56,
+        "warp": 0.22,
+        "invert": false,
+        "tint": [0.95, 0.45, 0.92, 1.0],
+        "focus": [0.45, 0.62]
+      }
+    },
+    {
+      "NAME": "Solar Sirocco",
+      "DESCRIPTION": "High-velocity desert storm with sharply sculpted dunes and racing ember-gold sand ribbons.",
+      "VALUES": {
+        "speed": 0.92,
+        "intensity": 0.86,
+        "warp": 0.85,
+        "invert": false,
+        "tint": [0.12, 0.55, 0.9, 1.0],
+        "focus": [0.5, 0.44]
+      }
+    },
+    {
+      "NAME": "Amethyst Twilight",
+      "DESCRIPTION": "Velvet violet-rose dusk sky over undulating dunes with crisp starlight and warm horizon glow.",
+      "VALUES": {
+        "speed": 0.58,
+        "intensity": 0.72,
+        "warp": 0.55,
+        "invert": false,
+        "tint": [0.68, 0.32, 0.88, 1.0],
+        "focus": [0.52, 0.56]
+      }
+    }
+  ]
 }

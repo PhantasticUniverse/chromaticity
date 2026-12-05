@@ -2,8 +2,8 @@
   "SCHEMA_VERSION": 1,
   "TITLE": "Demo Spectrum",
   "CREDIT": "chromaticity demo",
-  "DESCRIPTION": "Three-band spectrum bars with a palette selector and gain trim.",
-  "TAGS": ["audio", "reactive"],
+  "DESCRIPTION": "Studio-grade 3D perspective mirror spectrum analyzer with real 64-band FFT bars, peak-hold caps, live oscilloscope ribbon, radial halo, and glossy reflection floor.",
+  "TAGS": ["audio", "reactive", "spectrum", "oscilloscope"],
   "CATEGORIES": ["BUILT-IN", "AUDIO REACTIVE"],
   "CONTROLS": [
     {
@@ -33,6 +33,58 @@
       "DEFAULT": 0.0,
       "LABELS": ["sunrise", "midnight", "lab"],
       "VALUES": [0, 1, 2]
+    }
+  ],
+  "PRESETS": [
+    {
+      "NAME": "Default",
+      "DESCRIPTION": "Balanced 3-band mastering response in warm Sunrise amber, coral, and gold with glossy studio floor reflection.",
+      "VALUES": {
+        "low_band": 0.5,
+        "mid_band": 0.5,
+        "high_band": 0.5,
+        "palette": 0
+      }
+    },
+    {
+      "NAME": "Midnight Club",
+      "DESCRIPTION": "Punchy low-end boost in electric cyan, cobalt, and ultraviolet built for techno and house sets.",
+      "VALUES": {
+        "low_band": 0.82,
+        "mid_band": 0.52,
+        "high_band": 0.64,
+        "palette": 1
+      }
+    },
+    {
+      "NAME": "Precision Lab",
+      "DESCRIPTION": "Flat analytical emerald-teal mastering view highlighting high-frequency transients and crisp oscilloscope traces.",
+      "VALUES": {
+        "low_band": 0.45,
+        "mid_band": 0.58,
+        "high_band": 0.78,
+        "palette": 2
+      }
+    },
+    {
+      "NAME": "Sub-Bass Sculpt",
+      "DESCRIPTION": "Heavy sub-bass emphasis with controlled highs for dubstep, drum and bass, and warehouse kicks.",
+      "VALUES": {
+        "low_band": 0.96,
+        "mid_band": 0.36,
+        "high_band": 0.34,
+        "palette": 0
+      }
+    },
+    {
+      "NAME": "Shimmer Air",
+      "DESCRIPTION": "Elevated mid and high harmonic shimmer in cool ultraviolet-cyan for ambient and synthwave passages.",
+      "VALUES": {
+        "low_band": 0.32,
+        "mid_band": 0.76,
+        "high_band": 0.94,
+        "palette": 1
+      }
     }
   ],
   "PASSES": []

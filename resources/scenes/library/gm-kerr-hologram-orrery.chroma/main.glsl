@@ -49,6 +49,13 @@ float hash21(vec2 p) {
     return fract(p.x * p.y);
 }
 
+float sampleSpectrum(float u) {
+    float x = clamp(u, 0.0, 1.0) * 7.0;
+    int i0 = int(floor(x));
+    int i1 = min(i0 + 1, 7);
+    return mix(chroma_AudioFFT[i0], chroma_AudioFFT[i1], fract(x));
+}
+
 float sdTorus(vec3 p, vec2 t) {
     vec2 q = vec2(length(p.xz) - t.x, p.y);
     return length(q) - t.y;
@@ -67,35 +74,35 @@ vec2 mapOrrery(vec3 p, float t, float ringScale, float shock, float bass, float 
 
     // Outer calibrated holographic ring
     vec3 p1 = p;
-    p1.xy = rot2(p1.xy, t * 0.40 + 0.35);
-    p1.yz = rot2(p1.yz, 0.58 + 0.14 * sin(t * 0.6));
-    float ring1 = sdTorus(p1, vec2(1.42 * scaleK + 0.05 * bass, 0.038 + 0.008 * shock));
+    p1.xy = rot2(p1.xy, t * 0.68 + 0.35 + 0.08 * bass);
+    p1.yz = rot2(p1.yz, 0.58 + 0.22 * sin(t * 0.95));
+    float ring1 = sdTorus(p1, vec2(1.42 * scaleK + 0.07 * bass, 0.038 + 0.009 * shock));
     if (ring1 < d) { d = ring1; mat = 1.0; }
 
     // Middle dichroic gyro ring
     vec3 p2 = p;
-    p2.xz = rot2(p2.xz, -t * 0.62);
-    p2.xy = rot2(p2.xy, 1.08 + 0.20 * cos(t * 0.5));
-    float ring2 = sdTorus(p2, vec2(1.12 * scaleK + 0.045 * mid, 0.032 + 0.006 * shock));
+    p2.xz = rot2(p2.xz, -t * 1.02 - 0.08 * mid);
+    p2.xy = rot2(p2.xy, 1.08 + 0.26 * cos(t * 0.82));
+    float ring2 = sdTorus(p2, vec2(1.12 * scaleK + 0.065 * mid, 0.032 + 0.007 * shock));
     if (ring2 < d) { d = ring2; mat = 2.0; }
 
     // Inner fast harmonic ring
     vec3 p3 = p;
-    p3.yz = rot2(p3.yz, t * 0.88);
-    p3.xz = rot2(p3.xz, 0.72 + t * 0.25);
-    float ring3 = sdTorus(p3, vec2(0.84 * scaleK + 0.04 * high, 0.025 + 0.005 * shock));
+    p3.yz = rot2(p3.yz, t * 1.45 + 0.09 * high);
+    p3.xz = rot2(p3.xz, 0.72 + t * 0.48);
+    float ring3 = sdTorus(p3, vec2(0.84 * scaleK + 0.055 * high, 0.025 + 0.006 * shock));
     if (ring3 < d) { d = ring3; mat = 3.0; }
 
     // 3 orbiting faceted crystal planets
     for (int i = 0; i < 3; i++) {
         float fi = float(i);
-        float ang = t * (0.75 + 0.22 * fi) + fi * 2.0944;
+        float ang = t * (1.18 + 0.34 * fi) + fi * 2.0944;
         float rad = (1.12 + 0.30 * mod(fi, 2.0)) * scaleK;
-        vec3 mp = vec3(cos(ang) * rad, 0.28 * sin(ang * 1.5 + fi), sin(ang) * rad);
+        vec3 mp = vec3(cos(ang) * rad, 0.34 * sin(ang * 1.5 + fi), sin(ang) * rad);
         vec3 q = p - mp;
-        q.xy = rot2(q.xy, t * 1.5 + fi);
-        q.yz = rot2(q.yz, t * 1.0);
-        float moon = sdOcta(q, (0.13 + 0.03 * bass + 0.03 * shock) * mix(0.85, 1.15, ringScale));
+        q.xy = rot2(q.xy, t * 2.2 + fi);
+        q.yz = rot2(q.yz, t * 1.5);
+        float moon = sdOcta(q, (0.13 + 0.035 * bass + 0.035 * shock) * mix(0.85, 1.15, ringScale));
         if (moon < d) { d = moon; mat = 4.0; }
     }
 
@@ -147,9 +154,10 @@ void main() {
     float mid  = 0.5 * (chroma_AudioFFT[3] + chroma_AudioFFT[4]) * audioDrive;
     float high = 0.5 * (chroma_AudioFFT[6] + chroma_AudioFFT[7]) * audioDrive;
     float rms  = chroma_AudioRMS.x * audioDrive;
+    float beatHit = pow(clamp(chroma_BPM.z, 0.0, 1.0), 1.4);
 
-    // Accent tint color derived from accentTint control
-    vec3 accentCol = 0.58 + 0.42 * cos(6.28318 * (accentPhase + vec3(0.0, 0.30, 0.64)));
+    // Accent tint color derived from accentTint control (jewel-saturated)
+    vec3 accentCol = pow(clamp(0.5 + 0.5 * cos(6.28318 * (accentPhase + vec3(0.0, 0.30, 0.64))), 0.0, 1.0), vec3(1.35));
 
     // Physical optical-plate coordinates at z = 0 (museum dark crown-glass frame)
     vec2 plateHalf = vec2(0.465 * aspect, 0.445);
@@ -163,30 +171,32 @@ void main() {
     vec2 p = mix(pRaw, abs(pRaw) * vec2(1.0, 1.0) - vec2(0.08 * aspect, 0.06), mirrorFold);
 
     // Off-axis observer parallax combining user XY pad + beat-synced script.js drift
-    vec2 obs = vec2(sin(t * 0.55) * 0.34, cos(t * 0.38) * 0.20)
+    vec2 obs = vec2(sin(t * 0.85) * 0.48, cos(t * 0.62) * 0.28)
              + tiltCtrl * 0.52
-             + scriptDrift * 0.22;
-    vec3 ro = vec3(obs.x, obs.y, 4.35 - 0.18 * shock);
+             + scriptDrift * 0.30;
+    vec3 ro = vec3(obs.x, obs.y, 4.30 - 0.22 * shock - 0.12 * bass);
     vec3 rd = normalize(vec3(p.x * 1.42 - obs.x * 0.18, p.y * 1.42 - obs.y * 0.18, -1.78));
 
-    // Seamless deep-cavity Bragg sheen + subtle precision optical coordinate grid
-    float braggCoord = p.x * 0.55 + p.y * 0.38 + obs.x * 0.45 + 0.08 * sin(t * 0.35) + accentPhase * 0.6;
+    // Deep-space holographic cavity with subtle precision Bragg sheen
+    float braggCoord = p.x * 0.55 + p.y * 0.38 + obs.x * 0.55 + 0.14 * sin(t * 0.55) + accentPhase * 0.6;
     float braggWl = 430.0 + 240.0 * fract(braggCoord * 0.65 * dispersion + 0.35);
-    float fineSheen = exp(-pow(p.x * 0.8 + p.y * 0.6 - 0.15 * sin(t * 0.5), 2.0) * 6.0);
-    vec3 cavityBg = vec3(0.007, 0.010, 0.018)
-                  + mix(spectralRGB(braggWl), accentCol, 0.28) * (0.025 + 0.048 * fineSheen) * insidePlate;
+    float fineSheen = exp(-pow(p.x * 0.85 + p.y * 0.62 - 0.22 * sin(t * 0.72), 2.0) * 8.0);
+    vec3 cavityBg = vec3(0.004, 0.006, 0.014)
+                  + mix(spectralRGB(braggWl), accentCol, 0.32) * (0.009 + 0.026 * fineSheen) * insidePlate;
 
-    // Expanding gravitational shockwave ring on bang / beat peak
+    // Expanding beat-synced gravitational shockwave ring on bang / beat peak
     float waveR = length(p);
-    float shockRing = exp(-abs(waveR - (0.14 + 0.65 * (1.0 - shock))) * 26.0) * shock;
-    cavityBg += mix(spectralRGB(480.0 + 180.0 * shock), accentCol, 0.5) * shockRing * 0.65 * insidePlate;
+    float shockPhase = clamp(max(shock, beatHit * 0.65), 0.0, 1.0);
+    float shockRing = exp(-abs(waveR - (0.14 + 0.68 * (1.0 - shockPhase))) * 30.0) * shockPhase;
+    cavityBg += mix(spectralRGB(470.0 + 190.0 * shockPhase), accentCol, 0.45) * shockRing * 0.82 * insidePlate;
 
-    // Subtle starry background inside the holographic cavity
-    vec2 starCell = floor((p + obs * 0.12) * 34.0);
-    vec2 starUv = fract((p + obs * 0.12) * 34.0) - 0.5;
+    // Crisp starry deep-space background inside the holographic cavity
+    vec2 starCell = floor((p + obs * 0.16) * 36.0);
+    vec2 starUv = fract((p + obs * 0.16) * 36.0) - 0.5;
     float sh = hash21(starCell);
-    float star = smoothstep(0.12, 0.01, length(starUv)) * step(0.955, sh);
-    cavityBg += mix(vec3(0.65, 0.88, 1.0), accentCol, 0.35) * star * 0.55 * insidePlate;
+    float twinkle = 0.72 + 0.28 * sin(t * 4.5 + sh * 40.0);
+    float star = smoothstep(0.11, 0.01, length(starUv)) * step(0.952, sh) * twinkle;
+    cavityBg += mix(vec3(0.65, 0.88, 1.0), accentCol, 0.35) * star * 0.72 * insidePlate;
 
     // Curved-spacetime geodesic raymarch through central Kerr singularity + tilted accretion disk + orrery
     vec3 pos = ro;
@@ -204,7 +214,7 @@ void main() {
             transmittance = 0.0;
             break;
         }
-        float bend = (0.18 * lensing * rs * rs) / max(r * r * r, 0.022);
+        float bend = (0.19 * lensing * (1.0 + 0.22 * beatHit + 0.18 * bass) * rs * rs) / max(r * r * r, 0.022);
         dir = normalize(dir - pos * bend * 0.09);
 
         vec2 res = mapOrrery(pos, t, ringScale, shock, bass, mid, high);
@@ -215,29 +225,32 @@ void main() {
             break;
         }
 
-        // Dramatic tilted relativistic accretion disk
+        // Dramatic tilted relativistic accretion disk with live spectrum swirl
         vec3 dp = pos;
         dp.xy = rot2(dp.xy, 0.24);
         dp.yz = rot2(dp.yz, 0.30);
         float diskR = length(dp.xz);
         float diskY = abs(dp.y);
-        float diskBand = exp(-diskY * 22.0) * smoothstep(rs * 1.15, rs * 1.55, diskR) * smoothstep(1.42, 0.56, diskR);
+        float diskBand = exp(-diskY * 24.0) * smoothstep(rs * 1.18, rs * 1.58, diskR) * smoothstep(1.48, 0.56, diskR);
         if (diskBand > 0.002) {
-            float ang = atan(dp.z, dp.x) + t * 2.4 + 3.8 / max(diskR, 0.22);
-            float filaments = 0.45 + 0.55 * sin(ang * 6.0 + diskR * 15.0) * cos(ang * 3.0 - diskR * 8.0);
-            float doppler = clamp(0.5 + 0.55 * (dp.x / max(diskR, 0.01)), 0.0, 1.0);
-            vec3 receding = mix(vec3(1.25, 0.28, 0.14), accentCol * 1.35, 0.28);
-            vec3 approaching = mix(vec3(0.45, 0.92, 1.45), accentCol * 1.45, 0.38);
+            float ang = atan(dp.z, dp.x) + t * 3.8 + 4.0 / max(diskR, 0.22);
+            float diskSpec = sampleSpectrum(fract(diskR * 0.85 - t * 0.18)) * audioDrive;
+            float filaments = 0.40 + 0.60 * sin(ang * 6.0 + diskR * 16.0) * cos(ang * 3.0 - diskR * 9.0);
+            float doppler = clamp(0.5 + 0.58 * (dp.x / max(diskR, 0.01)), 0.0, 1.0);
+            vec3 receding = mix(vec3(1.35, 0.24, 0.08), accentCol * 1.35, 0.24);
+            vec3 approaching = mix(vec3(0.22, 0.88, 1.55), accentCol * 1.45, 0.34);
             vec3 diskCol = mix(receding, approaching, doppler);
-            diskCol = mix(diskCol, vec3(1.45, 1.25, 0.95), smoothstep(0.76, 0.46, diskR));
-            float density = diskBand * filaments * (0.28 + 0.22 * rms + 0.18 * bass + 0.22 * shock);
+            diskCol = mix(diskCol, vec3(1.55, 1.28, 0.86), smoothstep(0.76, 0.46, diskR));
+            float density = diskBand * filaments * (0.24 + 0.22 * rms + 0.24 * bass + 0.22 * diskSpec + 0.28 * shock + 0.20 * beatHit);
             accum += transmittance * diskCol * density;
-            transmittance *= exp(-density * 0.65);
+            transmittance *= exp(-density * 0.70);
         }
 
-        // Razor-sharp Einstein photon ring right outside the horizon
-        float photonRing = exp(-abs(r - rs * 1.22) * 38.0);
-        accum += transmittance * mix(vec3(1.25, 0.95, 0.65), accentCol * 1.5, 0.35) * photonRing * (0.075 + 0.06 * shock);
+        // Grazing-gated Einstein photon ring: pitch-black event horizon center + blazing beat-synced rim
+        float grazing = pow(1.0 - abs(dot(pos / max(r, 0.001), dir)), 2.8);
+        float photonRing = exp(-abs(r - rs * 1.24) * 42.0) * grazing;
+        accum += transmittance * mix(vec3(1.42, 0.96, 0.52), accentCol * 1.55, 0.35)
+               * photonRing * (0.14 + 0.14 * shock + 0.12 * beatHit + 0.08 * bass);
 
         float stepLen = clamp(min(res.x * 0.85, max(0.028, (r - rs) * 0.20)), 0.022, 0.15);
         pos += dir * stepLen;
@@ -255,18 +268,23 @@ void main() {
         float ndv = max(dot(n, v), 0.0);
         float fres = pow(1.0 - ndv, 3.4);
 
-        float wl = 420.0 + 265.0 * fract(ndv * 0.78 * dispersion + hitMat * 0.24 + obs.x * 0.45 + t * 0.06 + accentPhase * 0.5);
-        vec3 bragg = mix(spectralRGB(wl), accentCol, 0.24);
-        vec3 baseMetal = mix(vec3(0.05, 0.07, 0.11), vec3(0.95, 0.78, 0.42), step(3.5, hitMat) * 0.55 + 0.22);
+        float ringTheta = atan(hitPos.z, hitPos.x) * 0.15915494 + 0.5;
+        float ringSpec = sampleSpectrum(fract(ringTheta * 2.0 + hitMat * 0.27 - t * 0.28)) * audioDrive;
+        float energyArc = pow(0.5 + 0.5 * sin(ringTheta * 18.8495 - t * (3.2 + hitMat * 1.4)), 4.0)
+                        * (0.35 + 1.35 * ringSpec + 0.55 * beatHit);
+
+        float wl = 420.0 + 265.0 * fract(ndv * 0.78 * dispersion + hitMat * 0.24 + obs.x * 0.45 + t * 0.09 + 0.14 * ringSpec + accentPhase * 0.5);
+        vec3 bragg = mix(spectralRGB(wl), accentCol, 0.22);
+        vec3 baseMetal = mix(vec3(0.035, 0.048, 0.085), vec3(0.92, 0.72, 0.32), step(3.5, hitMat) * 0.58 + 0.18);
 
         float diff1 = max(dot(n, l1), 0.0);
-        float spec1 = pow(max(dot(reflect(-l1, n), v), 0.0), 56.0);
-        float spec2 = pow(max(dot(reflect(-l2, n), v), 0.0), 32.0);
+        float spec1 = pow(max(dot(reflect(-l1, n), v), 0.0), 64.0);
+        float spec2 = pow(max(dot(reflect(-l2, n), v), 0.0), 36.0);
 
-        vec3 surf = baseMetal * (0.20 + 0.80 * diff1)
-                  + bragg * (0.45 + 1.55 * fres + 0.45 * shock)
-                  + vec3(1.3, 1.22, 1.1) * spec1 * 1.45
-                  + mix(vec3(0.35, 0.95, 1.25), accentCol, 0.45) * spec2 * 0.75;
+        vec3 surf = baseMetal * (0.16 + 0.80 * diff1)
+                  + bragg * (0.36 + 1.48 * fres + 0.45 * shock + 0.88 * energyArc)
+                  + vec3(1.3, 1.22, 1.1) * spec1 * 1.35
+                  + mix(vec3(0.25, 0.92, 1.32), accentCol, 0.45) * spec2 * 0.72;
 
         col = accum + surf * transmittance;
     }
@@ -290,8 +308,10 @@ void main() {
     vec3 frameBg = vec3(0.009, 0.011, 0.016);
     col = mix(frameBg, col + frontGlass, insidePlate) + bezelCol;
 
-    col *= intensity * (1.0 + 0.22 * shock);
+    col *= intensity * (1.0 + 0.20 * shock + 0.08 * beatHit);
     col = aces(col);
-    col = pow(col, vec3(1.0 / 2.2));
+    float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    col = mix(vec3(luma), col, 1.16);
+    col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2));
     fragColor = vec4(col, 1.0);
 }

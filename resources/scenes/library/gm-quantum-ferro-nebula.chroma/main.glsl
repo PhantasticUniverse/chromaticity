@@ -29,7 +29,21 @@ float smin(float a, float b, float k) {
 }
 
 vec3 oilSlick(float x) {
-    return 0.52 + 0.48 * cos(6.28318 * (x + vec3(0.0, 0.31, 0.65)));
+    vec3 c = 0.5 + 0.5 * cos(6.28318 * (x + vec3(0.0, 0.31, 0.65)));
+    return pow(clamp(c, 0.0, 1.0), vec3(1.60));
+}
+
+float sampleSpectrum(float u) {
+    float x = clamp(u, 0.0, 1.0) * 7.0;
+    int i0 = int(floor(x));
+    int i1 = min(i0 + 1, 7);
+    return mix(chroma_AudioFFT[i0], chroma_AudioFFT[i1], fract(x));
+}
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(234.34, 435.345));
+    p += dot(p, p + 34.23);
+    return fract(p.x * p.y);
 }
 
 float gyroid(vec3 p) {
@@ -44,8 +58,8 @@ float quantumField(vec3 p, float t, float warp) {
     float psi1 = sin(q.x * 3.4 + t * 1.4) * cos(q.y * 3.4 - t * 1.1);
     float psi2 = sin(q.y * 3.6 - t * 1.2) * cos(q.z * 3.6 + t * 1.5);
     float psi3 = gyroid(q * (2.4 + 1.1 * warp) - vec3(0.0, t * 0.8, 0.0)) * 0.65;
-    float prob = abs(psi1 + psi2 + psi3) * 0.36;
-    float filament = pow(clamp(prob, 0.0, 1.0), 3.2) * exp(-length(p) * 0.48);
+    float prob = abs(psi1 + psi2 + psi3) * 0.35;
+    float filament = pow(clamp(prob, 0.0, 1.0), 4.5) * exp(-length(p) * 0.62);
     return filament;
 }
 
@@ -83,25 +97,25 @@ vec3 calcNormal(vec3 p, float t, float warp, float ribbonMix, float surge, float
     );
 }
 
-// High-contrast obsidian studio chrome environment (dark base + razor-sharp neon softbox strips)
+// High-contrast obsidian studio chrome environment (dark void + razor-sharp neon softbox strips)
 vec3 studioChromeEnv(vec3 rd, float t, float high, float accentPhase) {
-    vec3 env = vec3(0.006, 0.008, 0.022);
+    vec3 env = vec3(0.003, 0.005, 0.014);
     vec3 s1 = normalize(vec3(cos(t * 0.7), 0.72, sin(t * 0.7)));
     vec3 s2 = normalize(vec3(-cos(t * 0.55), -0.42, sin(t * 0.55)));
     vec3 s3 = normalize(vec3(sin(t * 0.45), 0.25, -cos(t * 0.45)));
 
-    float strip1 = smoothstep(0.92, 0.996, abs(dot(rd, s1)));
-    float strip2 = smoothstep(0.93, 0.996, abs(dot(rd, s2)));
-    float strip3 = smoothstep(0.94, 0.997, abs(dot(rd, s3)));
+    float strip1 = smoothstep(0.952, 0.997, abs(dot(rd, s1)));
+    float strip2 = smoothstep(0.956, 0.997, abs(dot(rd, s2)));
+    float strip3 = smoothstep(0.960, 0.998, abs(dot(rd, s3)));
 
-    vec3 c1 = mix(vec3(0.28, 1.18, 1.55), oilSlick(accentPhase) * 1.55, 0.45);
-    vec3 c2 = mix(vec3(1.48, 0.28, 1.05), oilSlick(accentPhase + 0.38) * 1.50, 0.45);
-    vec3 c3 = mix(vec3(1.52, 0.98, 0.28), oilSlick(accentPhase + 0.72) * 1.50, 0.35);
+    vec3 c1 = mix(vec3(0.14, 0.95, 1.45), oilSlick(accentPhase) * 1.45, 0.48);
+    vec3 c2 = mix(vec3(1.38, 0.16, 0.92), oilSlick(accentPhase + 0.38) * 1.40, 0.48);
+    vec3 c3 = mix(vec3(1.42, 0.78, 0.16), oilSlick(accentPhase + 0.72) * 1.40, 0.38);
 
-    env += c1 * strip1 * 2.8;
-    env += c2 * strip2 * 2.4;
-    env += c3 * strip3 * (2.1 + 0.6 * high);
-    env += oilSlick(rd.y * 0.8 + atan(rd.z, rd.x) * 0.25 + t * 0.08 + accentPhase) * 0.09;
+    env += c1 * strip1 * 1.85;
+    env += c2 * strip2 * 1.65;
+    env += c3 * strip3 * (1.45 + 0.45 * high);
+    env += oilSlick(rd.y * 0.85 + atan(rd.z, rd.x) * 0.25 + t * 0.08 + accentPhase) * 0.032;
     return env;
 }
 
@@ -124,7 +138,7 @@ void main() {
     float chromeSheen = mix(0.30, 1.38, clamp(chroma_Ctrl1.z, 0.0, 1.0));
     float accentPhase = chroma_Ctrl1.w;
 
-    float intensity   = mix(0.55, 1.58, clamp(chroma_Ctrl2.x, 0.0, 1.0));
+    float intensity   = mix(0.44, 1.22, clamp(chroma_Ctrl2.x, 0.0, 1.0));
     float invertSolar = step(0.55, chroma_Ctrl2.y);
     float bangTrig    = clamp((chroma_Ctrl2.z - 0.5) * 2.0, 0.0, 1.0);
     vec2 focus        = (vec2(chroma_Ctrl2.w, chroma_Ctrl3.x) - 0.5) * 2.0;
@@ -162,11 +176,12 @@ void main() {
         float d = mapSculpture(pos, t, warp, ribbonMix, surge, bass, mid, high);
 
         float qd = quantumField(pos, t, warp);
-        if (qd > 0.003) {
-            vec3 qTint = oilSlick(length(pos) * 0.42 - t * 0.14 + qd * 2.4 + accentPhase);
-            float dens = qd * 0.22 * quantumGlow * (0.75 + 0.65 * rms + 0.5 * mid + 0.75 * surge);
-            volCol += trans * qTint * dens * 1.75;
-            trans *= exp(-dens * 0.42);
+        if (qd > 0.0025) {
+            float specFil = sampleSpectrum(fract(length(pos) * 0.32 + atan(pos.z, pos.x) * 0.15915 + t * 0.05)) * audioDrive;
+            vec3 qTint = oilSlick(length(pos) * 0.44 - t * 0.15 + qd * 2.6 + 0.18 * specFil + accentPhase);
+            float dens = qd * 0.15 * quantumGlow * (0.55 + 0.55 * rms + 0.60 * specFil + 0.45 * mid + 0.60 * surge);
+            volCol += trans * qTint * dens * 1.22;
+            trans *= exp(-dens * 0.26);
         }
 
         if (d < 0.0025) {
@@ -177,8 +192,12 @@ void main() {
         if (dist > 7.8) break;
     }
 
-    vec3 bg = vec3(0.006, 0.008, 0.020)
-            + oilSlick(rd.y * 0.65 + t * 0.05 + accentPhase) * 0.03 * exp(-abs(rd.y) * 3.0);
+    vec2 starCell = floor((p + vec2(yaw * 0.12, pitch * 0.12)) * 38.0);
+    vec2 starUv = fract((p + vec2(yaw * 0.12, pitch * 0.12)) * 38.0) - 0.5;
+    float star = smoothstep(0.10, 0.01, length(starUv)) * step(0.962, hash21(starCell));
+    vec3 bg = vec3(0.004, 0.006, 0.016)
+            + oilSlick(rd.y * 0.65 + t * 0.05 + accentPhase) * 0.018 * exp(-abs(rd.y) * 3.4)
+            + vec3(0.55, 0.78, 1.0) * star * 0.42;
     vec3 col = bg * trans + volCol;
 
     if (hit) {
@@ -186,27 +205,30 @@ void main() {
         vec3 n = calcNormal(pos, t, warp, ribbonMix, surge, bass, mid, high);
         vec3 v = -rd;
         float ndv = max(dot(n, v), 0.0);
-        float fres = pow(1.0 - ndv, 3.4);
+        float fres = pow(1.0 - ndv, 3.6);
 
         vec3 reflDir = reflect(rd, n);
         vec3 refl = studioChromeEnv(reflDir, t, high, accentPhase);
 
-        float film = ndv * 1.4 + gyroid(pos * 2.4 - vec3(0.0, t * 0.6, 0.0)) * 0.28 + t * 0.08 + accentPhase;
+        float specSurf = sampleSpectrum(fract(ndv * 0.65 + atan(pos.z, pos.x) * 0.15915 + t * 0.06)) * audioDrive;
+        float film = ndv * 1.55 + gyroid(pos * 2.4 - vec3(0.0, t * 0.6, 0.0)) * 0.28 + 0.22 * specSurf + t * 0.09 + accentPhase;
         vec3 irid = oilSlick(film);
 
         vec3 l1 = normalize(vec3(0.65, 0.85, 0.55));
-        float spec = pow(max(dot(reflect(-l1, n), v), 0.0), 88.0);
+        float spec = pow(max(dot(reflect(-l1, n), v), 0.0), 96.0);
 
-        vec3 surf = vec3(0.018, 0.022, 0.042) * (0.35 + 0.65 * ndv)
-                  + refl * (0.42 + 0.95 * chromeSheen)
-                  + irid * (0.14 + (1.55 + 0.65 * surge) * fres)
-                  + vec3(1.5, 1.42, 1.3) * spec * 1.75;
+        vec3 surf = vec3(0.010, 0.013, 0.028) * (0.25 + 0.75 * ndv)
+                  + refl * (0.34 + 0.78 * chromeSheen)
+                  + irid * (0.05 + (1.12 + 0.45 * surge + 0.35 * specSurf) * fres)
+                  + vec3(1.28, 1.22, 1.15) * spec * 1.25;
 
-        col = volCol + surf * trans;
+        col = volCol * 0.55 + surf * trans;
     }
 
-    col *= intensity * (1.0 + 0.20 * surge);
+    col *= intensity * (1.0 + 0.15 * surge);
     col = aces(col);
+    float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    col = mix(vec3(luma), col, 1.18);
     col = mix(col, vec3(1.0) - col * 0.92, invertSolar);
     col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2));
     fragColor = vec4(col, 1.0);

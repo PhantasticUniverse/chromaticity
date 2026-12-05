@@ -2,7 +2,7 @@
   "SCHEMA_VERSION": 1,
   "TITLE": "Bioluminescent Alien Reef",
   "CREDIT": "Chromaticity Showdown",
-  "DESCRIPTION": "Raymarches an underwater alien seabed with smooth-blended swaying coral spires, pulsing hollow-bell jellyfish with undulating SDF tendrils, volumetric caustic light shafts from above, and sparkling plankton. Visually special for its translucent cyan-violet-amber subsurface jellyfish glow and deep abyssal atmospheric depth. Controls: speed (swim & drift pace), intensity (bioluminescent gain), current (tentacle & coral sway strength), invert (negative mode), hue_shift (bioluminescent palette), drift XY (camera aim).",
+  "DESCRIPTION": "Raymarches a deep midnight-abyssal alien seabed with swaying electric-cyan, hot-magenta, and bioluminescent-lime coral spires, pulsing translucent hollow-bell jellyfish with undulating SDF tendrils, sharp volumetric caustic shafts, and sparkling plankton.",
   "TAGS": ["3d", "raymarching", "underwater", "bioluminescent", "organic"],
   "CATEGORIES": ["MY-SCENES", "ORGANIC", "AUDIO-REACTIVE"],
   "CONTROLS": [
@@ -45,5 +45,67 @@
       "DEFAULT": [0.5, 0.5]
     }
   ],
-  "PASSES": []
+  "PASSES": [],
+  "PRESETS": [
+    {
+      "NAME": "Default",
+      "DESCRIPTION": "Deep midnight abyssal reef with electric cyan, magenta, and lime bioluminescent blooms.",
+      "VALUES": {
+        "speed": 0.45,
+        "intensity": 0.78,
+        "current": 0.5,
+        "invert": false,
+        "hue_shift": 0.5,
+        "drift": [0.5, 0.5]
+      }
+    },
+    {
+      "NAME": "Midnight Trench",
+      "DESCRIPTION": "Slow deep-water drift with low moody exposure and intensely glowing sapphire-violet jellyfish.",
+      "VALUES": {
+        "speed": 0.25,
+        "intensity": 0.62,
+        "current": 0.32,
+        "invert": false,
+        "hue_shift": 0.36,
+        "drift": [0.48, 0.44]
+      }
+    },
+    {
+      "NAME": "Neon Coral Bloom",
+      "DESCRIPTION": "Vibrant acid-lime and hot-magenta psychedelic reef with heightened bioluminescent gain.",
+      "VALUES": {
+        "speed": 0.58,
+        "intensity": 0.92,
+        "current": 0.68,
+        "invert": false,
+        "hue_shift": 0.78,
+        "drift": [0.54, 0.54]
+      }
+    },
+    {
+      "NAME": "Abyssal Storm",
+      "DESCRIPTION": "Fast rushing undercurrent with wildly whipping jellyfish tendrils and surging caustic shafts.",
+      "VALUES": {
+        "speed": 0.88,
+        "intensity": 0.86,
+        "current": 0.96,
+        "invert": false,
+        "hue_shift": 0.52,
+        "drift": [0.42, 0.58]
+      }
+    },
+    {
+      "NAME": "Electric Pelagic",
+      "DESCRIPTION": "Upward-tilted pelagic vista focusing on glowing jellyfish bells and descending god-rays.",
+      "VALUES": {
+        "speed": 0.38,
+        "intensity": 0.82,
+        "current": 0.45,
+        "invert": false,
+        "hue_shift": 0.18,
+        "drift": [0.5, 0.76]
+      }
+    }
+  ]
 }

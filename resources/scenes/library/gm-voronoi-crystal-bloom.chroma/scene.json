@@ -2,7 +2,7 @@
   "SCHEMA_VERSION": 1,
   "TITLE": "Voronoi Crystal Bloom",
   "CREDIT": "Chromaticity Original Library",
-  "DESCRIPTION": "Faceted luminous Voronoi crystal cells with internal caustic ridges, pearlescent shading, and beat-synchronized crystalline bloom.",
+  "DESCRIPTION": "Faceted luminous Voronoi gemstones carved with deep obsidian crevices, internal refracted caustics, specular bevel glints, and bass-hit fracture bloom.",
   "TAGS": ["voronoi", "crystal", "cells", "caustics", "audio-reactive"],
   "CATEGORIES": ["MY-SCENES", "GEOMETRIC", "ORGANIC", "AUDIO-REACTIVE"],
   "CONTROLS": [
@@ -48,5 +48,56 @@
     }
   ],
   "PASSES": [],
-  "PRESETS": []
+  "PRESETS": [
+    {
+      "NAME": "Default",
+      "DESCRIPTION": "Balanced sapphire and amethyst gemstones set in deep obsidian crevices with crisp caustic glints.",
+      "VALUES": {
+        "speed": 0.4,
+        "cellScale": 0.5,
+        "hueShift": 0.45,
+        "intensity": 0.78
+      }
+    },
+    {
+      "NAME": "Obsidian Geode",
+      "DESCRIPTION": "Large sculptural violet-indigo crystal facets drifting slowly with moody dark seams.",
+      "VALUES": {
+        "speed": 0.22,
+        "cellScale": 0.3,
+        "hueShift": 0.68,
+        "intensity": 0.72
+      }
+    },
+    {
+      "NAME": "Fracture Storm",
+      "DESCRIPTION": "High-density kinetic crystal mosaic with blazing magenta-gold fracture veins on every hit.",
+      "VALUES": {
+        "speed": 0.88,
+        "cellScale": 0.78,
+        "hueShift": 0.15,
+        "intensity": 0.92
+      }
+    },
+    {
+      "NAME": "Emerald Prism",
+      "DESCRIPTION": "Vivid cyan and emerald refracted facets pulsing steadily for progressive house grooves.",
+      "VALUES": {
+        "speed": 0.52,
+        "cellScale": 0.62,
+        "hueShift": 0.32,
+        "intensity": 0.84
+      }
+    },
+    {
+      "NAME": "Reverse Crystal Drift",
+      "DESCRIPTION": "Counter-drifting ruby and amber crystal lattice with dramatic specular bevel highlights.",
+      "VALUES": {
+        "speed": -0.55,
+        "cellScale": 0.42,
+        "hueShift": 0.86,
+        "intensity": 0.8
+      }
+    }
+  ]
 }

@@ -2,8 +2,8 @@
   "SCHEMA_VERSION": 1,
   "TITLE": "Demo Text",
   "CREDIT": "chromaticity demo",
-  "DESCRIPTION": "Centered glyph plate with adjustable color and scale.",
-  "TAGS": ["text"],
+  "DESCRIPTION": "Cyber-holographic title stage with procedural SDF geometric emblem, 3D perspective grid, volumetric sweeping laser beams, audio-reactive equalizer frame, and iridescent scanline glow.",
+  "TAGS": ["text", "hologram", "hud", "audio"],
   "CATEGORIES": ["BUILT-IN", "TEXT"],
   "CONTROLS": [
     {
@@ -17,6 +17,48 @@
       "DEFAULT": 0.6,
       "MIN": 0.1,
       "MAX": 2.0
+    }
+  ],
+  "PRESETS": [
+    {
+      "NAME": "Default",
+      "DESCRIPTION": "Balanced cyber-holographic title stage with crisp cyan-violet iridescent crest, sweeping stage lasers, and live equalizer frame.",
+      "VALUES": {
+        "glyph_color": [0.95, 0.95, 0.95, 1.0],
+        "scale": 0.6
+      }
+    },
+    {
+      "NAME": "Cyber Cyan",
+      "DESCRIPTION": "Electric ice-cyan holographic HUD emblem with razor-sharp telemetry rings and deep cobalt laser cones.",
+      "VALUES": {
+        "glyph_color": [0.16, 0.88, 1.0, 1.0],
+        "scale": 0.72
+      }
+    },
+    {
+      "NAME": "Ultraviolet Stage",
+      "DESCRIPTION": "Magenta-violet arena title stage with wide volumetric laser sweep and punchy equalizer framing.",
+      "VALUES": {
+        "glyph_color": [0.84, 0.26, 0.98, 1.0],
+        "scale": 0.65
+      }
+    },
+    {
+      "NAME": "Solar Gold",
+      "DESCRIPTION": "Warm amber-gold holographic emblem with iridescent champagne sheen for headline intros.",
+      "VALUES": {
+        "glyph_color": [1.0, 0.76, 0.24, 1.0],
+        "scale": 0.85
+      }
+    },
+    {
+      "NAME": "Macro Emblem",
+      "DESCRIPTION": "Close-up hero scale showcasing the layered prismatic hexagon iris, RGB chromatic split, and live telemetry trace.",
+      "VALUES": {
+        "glyph_color": [0.22, 0.96, 0.72, 1.0],
+        "scale": 1.45
+      }
     }
   ],
   "PASSES": []

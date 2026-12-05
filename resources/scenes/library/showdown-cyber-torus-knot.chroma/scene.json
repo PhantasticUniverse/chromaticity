@@ -2,7 +2,7 @@
   "SCHEMA_VERSION": 1,
   "TITLE": "Cyber Torus Knot",
   "CREDIT": "Chromaticity Showdown",
-  "DESCRIPTION": "Evaluates a seamless 3-branch modular (3,5) torus knot SDF with FFT-modulated helical fluted ribs, analytical tetrahedral normals, and a 1-bounce raymarched reflection on an obsidian mirror floor. Visually special for its liquid-chrome thin-film iridescent Fresnel sheen, studio softbox reflections, and subsurface neon halo. Controls: speed (knot rotation & flow), intensity (HDR exposure), rib_twist (helical rib relief depth), invert (negative mode), hue_shift (thin-film spectrum shift), orbit XY (camera azimuth & elevation).",
+  "DESCRIPTION": "Evaluates a seamless 3-branch modular (3,5) torus knot SDF with chamfered metallic helical bevels, live 64-band chroma_Spectrum neon plasma pulses racing along parametric tube grooves, dark cyber-cathedral reflections, and a 1-bounce obsidian mirror floor.",
   "TAGS": ["3d", "raymarching", "torus-knot", "iridescent", "chrome"],
   "CATEGORIES": ["MY-SCENES", "GEOMETRIC", "AUDIO-REACTIVE"],
   "CONTROLS": [
@@ -45,5 +45,67 @@
       "DEFAULT": [0.5, 0.5]
     }
   ],
-  "PASSES": []
+  "PASSES": [],
+  "PRESETS": [
+    {
+      "NAME": "Default",
+      "DESCRIPTION": "Balanced liquid-chrome (3,5) torus knot with racing spectrum plasma grooves and mirror grid.",
+      "VALUES": {
+        "speed": 0.5,
+        "intensity": 0.75,
+        "rib_twist": 0.5,
+        "invert": false,
+        "hue_shift": 0.5,
+        "orbit": [0.5, 0.5]
+      }
+    },
+    {
+      "NAME": "Liquid Chrome",
+      "DESCRIPTION": "Ultra-sleek mirror-polished sculpture with subtle flute relief and stately architectural orbit.",
+      "VALUES": {
+        "speed": 0.32,
+        "intensity": 0.82,
+        "rib_twist": 0.16,
+        "invert": false,
+        "hue_shift": 0.18,
+        "orbit": [0.46, 0.56]
+      }
+    },
+    {
+      "NAME": "Cyberpunk Overdrive",
+      "DESCRIPTION": "High-speed magenta-cyan neon overdrive with deep fluted plasma channels and aggressive bloom.",
+      "VALUES": {
+        "speed": 0.88,
+        "intensity": 0.94,
+        "rib_twist": 0.92,
+        "invert": false,
+        "hue_shift": 0.76,
+        "orbit": [0.58, 0.42]
+      }
+    },
+    {
+      "NAME": "Obsidian Pulse",
+      "DESCRIPTION": "Low-key moody warehouse angle with dark obsidian shadows and crisp bass-synced rim flares.",
+      "VALUES": {
+        "speed": 0.38,
+        "intensity": 0.64,
+        "rib_twist": 0.65,
+        "invert": false,
+        "hue_shift": 0.34,
+        "orbit": [0.32, 0.28]
+      }
+    },
+    {
+      "NAME": "Prismatic Helix",
+      "DESCRIPTION": "Elevated hero vantage showcasing the full 3-branch knot symmetry and concentric floor shockwaves.",
+      "VALUES": {
+        "speed": 0.62,
+        "intensity": 0.86,
+        "rib_twist": 0.78,
+        "invert": false,
+        "hue_shift": 0.92,
+        "orbit": [0.52, 0.82]
+      }
+    }
+  ]
 }

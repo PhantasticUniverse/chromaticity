@@ -2,7 +2,7 @@
   "SCHEMA_VERSION": 1,
   "TITLE": "Cyber Filament Loom",
   "CREDIT": "Chromaticity Original Library",
-  "DESCRIPTION": "Interwoven neon plasma filaments and harmonic laser threads pulsing across a deep perspective synth grid with FFT band coupling.",
+  "DESCRIPTION": "Interwoven 3D electric silk filaments and harmonic laser threads with traveling FFT wave propagation across a deep indigo-black perspective synth loom.",
   "TAGS": ["filaments", "cyber", "neon", "synthwave", "audio-reactive"],
   "CATEGORIES": ["MY-SCENES", "CYBER", "ABSTRACT", "AUDIO-REACTIVE"],
   "CONTROLS": [
@@ -48,5 +48,56 @@
     }
   ],
   "PASSES": [],
-  "PRESETS": []
+  "PRESETS": [
+    {
+      "NAME": "Default",
+      "DESCRIPTION": "Balanced electric cyan and magenta silk filaments weaving over a deep studio synth loom.",
+      "VALUES": {
+        "speed": 0.45,
+        "weaveDensity": 0.6,
+        "hueShift": 0.35,
+        "intensity": 0.8
+      }
+    },
+    {
+      "NAME": "Hyperloom Overdrive",
+      "DESCRIPTION": "High-velocity dense harmonic braid with scorching neon cores for peak-hour drops.",
+      "VALUES": {
+        "speed": 0.92,
+        "weaveDensity": 0.88,
+        "hueShift": 0.12,
+        "intensity": 0.94
+      }
+    },
+    {
+      "NAME": "Ultraviolet Silk",
+      "DESCRIPTION": "Slow hypnotic indigo and violet ribbons with deep obsidian negative space for breakdowns.",
+      "VALUES": {
+        "speed": 0.25,
+        "weaveDensity": 0.45,
+        "hueShift": 0.72,
+        "intensity": 0.74
+      }
+    },
+    {
+      "NAME": "Solar Plasma Weave",
+      "DESCRIPTION": "Molten amber, crimson, and cyan high-tension strands surging across the perspective deck.",
+      "VALUES": {
+        "speed": 0.65,
+        "weaveDensity": 0.72,
+        "hueShift": 0.92,
+        "intensity": 0.88
+      }
+    },
+    {
+      "NAME": "Reverse Loom Drift",
+      "DESCRIPTION": "Counter-flowing wide harmonic waves pulling backward through electric emerald-teal space.",
+      "VALUES": {
+        "speed": -0.58,
+        "weaveDensity": 0.32,
+        "hueShift": 0.52,
+        "intensity": 0.78
+      }
+    }
+  ]
 }
