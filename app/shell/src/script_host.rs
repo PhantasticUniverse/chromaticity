@@ -54,7 +54,11 @@ pub struct ScriptTickOutput {
 enum WorkerRequest {
     Load {
         source: String,
+        control_bounds: HashMap<String, (f32, f32)>,
         reply: Sender<Result<ScriptTickOutput, String>>,
+    },
+    SetControlBounds {
+        bounds: HashMap<String, (f32, f32)>,
     },
     Tick {
         elapsed_secs: f32,
@@ -84,13 +88,104 @@ fn sanitize_js_f32(value: f32) -> f32 {
     if value.is_finite() { value } else { 0.0 }
 }
 
-/// Native scripting API (`inputs.*` / `uniforms.*` proxies plus
-/// `setUniform(name, val)` and `chroma_*` / `TIME` globals) injected before
+/// Normalize a `[min, max]` control bound pair, returning `None` if either
+/// endpoint is non-finite.
+#[inline]
+fn normalize_bounds(min: f32, max: f32) -> Option<(f32, f32)> {
+    if !min.is_finite() || !max.is_finite() {
+        return None;
+    }
+    Some((min.min(max), min.max(max)))
+}
+
+/// Serialize registered control `[min, max]` bounds into a safe JS call that
+/// populates the QuickJS host's `__controlBounds` table.
+fn format_control_bounds_js(bounds: &HashMap<String, (f32, f32)>) -> String {
+    if bounds.is_empty() {
+        return "globalThis.__chromaticitySetControlBounds({});".to_string();
+    }
+    let mut map = serde_json::Map::with_capacity(bounds.len());
+    for (name, &(min, max)) in bounds {
+        if let Some((lo, hi)) = normalize_bounds(min, max) {
+            let mut entry = serde_json::Map::with_capacity(2);
+            entry.insert("min".to_string(), serde_json::Value::from(f64::from(lo)));
+            entry.insert("max".to_string(), serde_json::Value::from(f64::from(hi)));
+            map.insert(name.clone(), serde_json::Value::Object(entry));
+        }
+    }
+    let json = serde_json::Value::Object(map).to_string();
+    format!("globalThis.__chromaticitySetControlBounds({json});")
+}
+
+/// Best-effort extraction of declared `[MIN, MAX]` control bounds from a
+/// `.chroma` scene directory's `scene.json`.
+fn read_scene_control_bounds(scene_dir: &Path) -> HashMap<String, (f32, f32)> {
+    let mut bounds = HashMap::new();
+    let Ok(raw) = std::fs::read_to_string(scene_dir.join("scene.json")) else {
+        return bounds;
+    };
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return bounds;
+    };
+    let Some(controls) = root.get("CONTROLS").and_then(serde_json::Value::as_array) else {
+        return bounds;
+    };
+    for ctrl in controls {
+        let Some(name) = ctrl.get("NAME").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let min = ctrl.get("MIN").and_then(serde_json::Value::as_f64);
+        let max = ctrl.get("MAX").and_then(serde_json::Value::as_f64);
+        if let (Some(lo), Some(hi)) = (min, max) {
+            if let Some(pair) = normalize_bounds(lo as f32, hi as f32) {
+                bounds.insert(name.to_string(), pair);
+            }
+        }
+    }
+    bounds
+}
+
+/// Native scripting API (`inputs.*` / `uniforms.*` proxies, `setUniform`,
+/// `setControl`, deterministic range-scaled `randomizeControl`, `BPMCounter`,
+/// `Timer`, `Vec2`, `Vec3`, and `chroma_*` / `TIME` globals) injected before
 /// evaluating a scene's `script.js`.
 const SCRIPT_API_PREAMBLE: &str = r#"
 (function __chromaticityInstallScriptApi() {
   const __inputsBacking = Object.create(null);
   const __uniformsBacking = Object.create(null);
+  const __controlBounds = Object.create(null);
+  let __lastDt = 1.0 / 60.0;
+  let __rngState = 0x6D2B79F5 >>> 0;
+
+  function __nextRandom01() {
+    __rngState = (__rngState + 0x6D2B79F5) >>> 0;
+    let t = Math.imul(__rngState ^ (__rngState >>> 15), 1 | __rngState);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296.0;
+  }
+
+  globalThis.__chromaticitySetControlBounds = function __chromaticitySetControlBounds(map) {
+    for (const k in __controlBounds) {
+      delete __controlBounds[k];
+    }
+    if (!map || typeof map !== 'object') {
+      return;
+    }
+    for (const name in map) {
+      const entry = map[name];
+      if (
+        entry &&
+        typeof entry.min === 'number' &&
+        typeof entry.max === 'number' &&
+        Number.isFinite(entry.min) &&
+        Number.isFinite(entry.max)
+      ) {
+        const lo = Math.min(entry.min, entry.max);
+        const hi = Math.max(entry.min, entry.max);
+        __controlBounds[name] = { min: lo, max: hi };
+      }
+    }
+  };
 
   function __safeEmit(name, val) {
     if (typeof name !== 'string' || name.length === 0) {
@@ -145,12 +240,39 @@ const SCRIPT_API_PREAMBLE: &str = r#"
   globalThis.onOnToOff = function onOnToOff(name, fn) { __pushHandler(__handlers.onOnToOff, name, fn); };
   globalThis.whileOn = function whileOn(name, fn) { __pushHandler(__handlers.whileOn, name, fn); };
   globalThis.whileOff = function whileOff(name, fn) { __pushHandler(__handlers.whileOff, name, fn); };
-  globalThis.randomizeControl = function randomizeControl(name) {
-    if (typeof name === 'string' && name.length > 0) {
-      const val = Math.random();
-      __inputsBacking[name] = val;
-      __safeEmit('__ctrl_random_' + name, val);
+  globalThis.setControl = function setControl(name, value) {
+    if (typeof name !== 'string' || name.length === 0) {
+      return undefined;
     }
+    let numeric;
+    if (typeof value === 'number') {
+      if (!Number.isFinite(value)) {
+        return undefined;
+      }
+      numeric = value;
+    } else if (typeof value === 'boolean') {
+      numeric = value ? 1.0 : 0.0;
+    } else {
+      return undefined;
+    }
+    const bounds = __controlBounds[name];
+    const applied = bounds
+      ? Math.min(bounds.max, Math.max(bounds.min, numeric))
+      : numeric;
+    __inputsBacking[name] = applied;
+    __safeEmit('__ctrl_set_' + name, applied);
+    return applied;
+  };
+  globalThis.randomizeControl = function randomizeControl(name) {
+    if (typeof name !== 'string' || name.length === 0) {
+      return undefined;
+    }
+    const u = __nextRandom01();
+    const bounds = __controlBounds[name];
+    const val = bounds ? bounds.min + u * (bounds.max - bounds.min) : u;
+    __inputsBacking[name] = val;
+    __safeEmit('__ctrl_random_' + name, val);
+    return val;
   };
   globalThis.defaultControl = function defaultControl(name) {
     if (typeof name === 'string' && name.length > 0) {
@@ -171,6 +293,9 @@ const SCRIPT_API_PREAMBLE: &str = r#"
     }
   };
   globalThis.__chromaticityTickControlHandlers = function __chromaticityTickControlHandlers(dt) {
+    if (typeof dt === 'number' && Number.isFinite(dt) && dt >= 0) {
+      __lastDt = dt;
+    }
     for (const name in __handlers.whileOn) {
       if ((__inputsBacking[name] || 0) > 0.5) {
         const a = __handlers.whileOn[name];
@@ -184,6 +309,166 @@ const SCRIPT_API_PREAMBLE: &str = r#"
       }
     }
   };
+
+  function BPMCounter(initialBpm) {
+    if (!(this instanceof BPMCounter)) {
+      return new BPMCounter(initialBpm);
+    }
+    this.time = 0.0;
+    this.didTick = false;
+    this.bpm = (typeof initialBpm === 'number' && Number.isFinite(initialBpm) && initialBpm >= 0)
+      ? initialBpm
+      : (typeof globalThis.chroma_BPM === 'number' && Number.isFinite(globalThis.chroma_BPM) ? globalThis.chroma_BPM : 120.0);
+  }
+  BPMCounter.prototype.updateTime = function updateTime(bpmOrRate, dt) {
+    let stepBeats = 0.0;
+    if (arguments.length >= 2) {
+      const bpmVal = (typeof bpmOrRate === 'number' && Number.isFinite(bpmOrRate) && bpmOrRate > 0)
+        ? bpmOrRate
+        : 0.0;
+      const dtVal = (typeof dt === 'number' && Number.isFinite(dt) && dt > 0)
+        ? dt
+        : 0.0;
+      this.bpm = bpmVal;
+      stepBeats = (bpmVal / 60.0) * dtVal;
+    } else {
+      const rate = (typeof bpmOrRate === 'number' && Number.isFinite(bpmOrRate))
+        ? bpmOrRate
+        : 1.0;
+      const currentBpm = (typeof globalThis.chroma_BPM === 'number' && Number.isFinite(globalThis.chroma_BPM) && globalThis.chroma_BPM > 0)
+        ? globalThis.chroma_BPM
+        : this.bpm;
+      this.bpm = currentBpm;
+      const dtVal = (typeof __lastDt === 'number' && Number.isFinite(__lastDt) && __lastDt > 0)
+        ? __lastDt
+        : 0.0;
+      stepBeats = (currentBpm / 60.0) * dtVal * rate;
+    }
+    const prevBeat = Math.floor(this.time);
+    this.time += stepBeats;
+    const nextBeat = Math.floor(this.time);
+    this.didTick = nextBeat > prevBeat;
+    return this.time;
+  };
+  BPMCounter.prototype.reset = function reset() {
+    this.time = 0.0;
+    this.didTick = false;
+  };
+  globalThis.BPMCounter = BPMCounter;
+
+  function Timer(initialTime) {
+    if (!(this instanceof Timer)) {
+      return new Timer(initialTime);
+    }
+    this.time = (typeof initialTime === 'number' && Number.isFinite(initialTime)) ? initialTime : 0.0;
+  }
+  Timer.prototype.updateTime = function updateTime(rate, dt) {
+    const r = (typeof rate === 'number' && Number.isFinite(rate)) ? rate : 1.0;
+    const stepDt = (typeof dt === 'number' && Number.isFinite(dt))
+      ? dt
+      : ((typeof __lastDt === 'number' && Number.isFinite(__lastDt)) ? __lastDt : 0.0);
+    this.time += r * stepDt;
+    return this.time;
+  };
+  Timer.prototype.reset = function reset() {
+    this.time = 0.0;
+  };
+  globalThis.Timer = Timer;
+
+  function Vec2(x, y) {
+    if (!(this instanceof Vec2)) {
+      return new Vec2(x, y);
+    }
+    this.x = (typeof x === 'number' && Number.isFinite(x)) ? x : 0.0;
+    this.y = (typeof y === 'number' && Number.isFinite(y)) ? y : 0.0;
+  }
+  Vec2.prototype.add = function add(v) {
+    const vx = (v && typeof v.x === 'number' && Number.isFinite(v.x)) ? v.x : 0.0;
+    const vy = (v && typeof v.y === 'number' && Number.isFinite(v.y)) ? v.y : 0.0;
+    return new Vec2(this.x + vx, this.y + vy);
+  };
+  Vec2.prototype.sub = function sub(v) {
+    const vx = (v && typeof v.x === 'number' && Number.isFinite(v.x)) ? v.x : 0.0;
+    const vy = (v && typeof v.y === 'number' && Number.isFinite(v.y)) ? v.y : 0.0;
+    return new Vec2(this.x - vx, this.y - vy);
+  };
+  Vec2.prototype.mul = function mul(s) {
+    const scalar = (typeof s === 'number' && Number.isFinite(s)) ? s : 0.0;
+    return new Vec2(this.x * scalar, this.y * scalar);
+  };
+  Vec2.prototype.len = function len() {
+    return Math.hypot(this.x, this.y);
+  };
+  Vec2.prototype.normalize = function normalize() {
+    const l = this.len();
+    if (l === 0.0 || !Number.isFinite(l)) {
+      return new Vec2(0.0, 0.0);
+    }
+    return new Vec2(this.x / l, this.y / l);
+  };
+  Vec2.prototype.lerp = function lerp(v, t) {
+    const vx = (v && typeof v.x === 'number' && Number.isFinite(v.x)) ? v.x : 0.0;
+    const vy = (v && typeof v.y === 'number' && Number.isFinite(v.y)) ? v.y : 0.0;
+    const alpha = (typeof t === 'number' && Number.isFinite(t)) ? t : 0.0;
+    return new Vec2(
+      this.x + (vx - this.x) * alpha,
+      this.y + (vy - this.y) * alpha
+    );
+  };
+  Vec2.prototype.clone = function clone() {
+    return new Vec2(this.x, this.y);
+  };
+  globalThis.Vec2 = Vec2;
+
+  function Vec3(x, y, z) {
+    if (!(this instanceof Vec3)) {
+      return new Vec3(x, y, z);
+    }
+    this.x = (typeof x === 'number' && Number.isFinite(x)) ? x : 0.0;
+    this.y = (typeof y === 'number' && Number.isFinite(y)) ? y : 0.0;
+    this.z = (typeof z === 'number' && Number.isFinite(z)) ? z : 0.0;
+  }
+  Vec3.prototype.add = function add(v) {
+    const vx = (v && typeof v.x === 'number' && Number.isFinite(v.x)) ? v.x : 0.0;
+    const vy = (v && typeof v.y === 'number' && Number.isFinite(v.y)) ? v.y : 0.0;
+    const vz = (v && typeof v.z === 'number' && Number.isFinite(v.z)) ? v.z : 0.0;
+    return new Vec3(this.x + vx, this.y + vy, this.z + vz);
+  };
+  Vec3.prototype.sub = function sub(v) {
+    const vx = (v && typeof v.x === 'number' && Number.isFinite(v.x)) ? v.x : 0.0;
+    const vy = (v && typeof v.y === 'number' && Number.isFinite(v.y)) ? v.y : 0.0;
+    const vz = (v && typeof v.z === 'number' && Number.isFinite(v.z)) ? v.z : 0.0;
+    return new Vec3(this.x - vx, this.y - vy, this.z - vz);
+  };
+  Vec3.prototype.mul = function mul(s) {
+    const scalar = (typeof s === 'number' && Number.isFinite(s)) ? s : 0.0;
+    return new Vec3(this.x * scalar, this.y * scalar, this.z * scalar);
+  };
+  Vec3.prototype.len = function len() {
+    return Math.hypot(this.x, this.y, this.z);
+  };
+  Vec3.prototype.normalize = function normalize() {
+    const l = this.len();
+    if (l === 0.0 || !Number.isFinite(l)) {
+      return new Vec3(0.0, 0.0, 0.0);
+    }
+    return new Vec3(this.x / l, this.y / l, this.z / l);
+  };
+  Vec3.prototype.lerp = function lerp(v, t) {
+    const vx = (v && typeof v.x === 'number' && Number.isFinite(v.x)) ? v.x : 0.0;
+    const vy = (v && typeof v.y === 'number' && Number.isFinite(v.y)) ? v.y : 0.0;
+    const vz = (v && typeof v.z === 'number' && Number.isFinite(v.z)) ? v.z : 0.0;
+    const alpha = (typeof t === 'number' && Number.isFinite(t)) ? t : 0.0;
+    return new Vec3(
+      this.x + (vx - this.x) * alpha,
+      this.y + (vy - this.y) * alpha,
+      this.z + (vz - this.z) * alpha
+    );
+  };
+  Vec3.prototype.clone = function clone() {
+    return new Vec3(this.x, this.y, this.z);
+  };
+  globalThis.Vec3 = Vec3;
 
   globalThis.__chromaticitySyncGlobals = function __chromaticitySyncGlobals(
     elapsedSecs,
@@ -377,6 +662,7 @@ pub struct ScriptHost {
     state: ScriptHostState,
     worker: WorkerChannel,
     last_emitted: HashMap<String, f32>,
+    control_bounds: HashMap<String, (f32, f32)>,
     envelopes: SynAudioEnvelopeBank,
     /// Clock value of the previous [`ScriptHost::tick_at`] call, so `dt`
     /// follows real time however many consumers request frames.
@@ -405,14 +691,61 @@ impl ScriptHost {
             state: ScriptHostState::Idle,
             worker: WorkerChannel::Stopped,
             last_emitted: HashMap::new(),
+            control_bounds: HashMap::new(),
             last_tick_elapsed: None,
             envelopes: SynAudioEnvelopeBank::new(),
         }
     }
 
+    /// Replace the declared `[min, max]` bounds table used to clamp
+    /// `setControl(name, value)` and scale `randomizeControl(name)`.
+    ///
+    /// Non-finite entries are ignored; inverted pairs `(max, min)` are
+    /// normalized to `(min, max)`. If a script is currently active, the
+    /// updated bounds are pushed to the QuickJS worker immediately.
+    pub fn set_control_bounds(&mut self, bounds: HashMap<String, (f32, f32)>) {
+        self.control_bounds = bounds
+            .into_iter()
+            .filter_map(|(name, (min, max))| normalize_bounds(min, max).map(|pair| (name, pair)))
+            .collect();
+        self.push_control_bounds_to_worker();
+    }
+
+    /// Register or update a single control's `[min, max]` bounds.
+    pub fn register_control_bounds(&mut self, name: impl Into<String>, min: f32, max: f32) {
+        if let Some(pair) = normalize_bounds(min, max) {
+            self.control_bounds.insert(name.into(), pair);
+            self.push_control_bounds_to_worker();
+        }
+    }
+
+    /// Read-only view of the registered control `[min, max]` bounds.
+    #[must_use]
+    pub fn control_bounds(&self) -> &HashMap<String, (f32, f32)> {
+        &self.control_bounds
+    }
+
+    fn push_control_bounds_to_worker(&mut self) {
+        if !matches!(self.state, ScriptHostState::Active { .. }) {
+            return;
+        }
+        let disconnected = match &self.worker {
+            WorkerChannel::Running { tx, .. } => tx
+                .send(WorkerRequest::SetControlBounds {
+                    bounds: self.control_bounds.clone(),
+                })
+                .is_err(),
+            WorkerChannel::Stopped => false,
+        };
+        if disconnected {
+            self.reset_dead_worker();
+        }
+    }
+
     /// Arm the script host from a `.chroma` scene directory.
     ///
-    /// If `<scene_dir>/script.js` exists, spawns the QuickJS worker thread
+    /// If `<scene_dir>/script.js` exists, extracts any declared control
+    /// `[MIN, MAX]` bounds from `scene.json`, spawns the QuickJS worker thread
     /// (if needed), evaluates the script, and calls `setup()` if defined.
     pub fn set_scene(&mut self, scene_id: String, scene_dir: &Path) {
         let script_path = scene_dir.join("script.js");
@@ -420,6 +753,7 @@ impl ScriptHost {
             self.clear_scene();
             return;
         }
+        self.control_bounds = read_scene_control_bounds(scene_dir);
         match std::fs::read_to_string(&script_path) {
             Ok(source) => self.set_inline_script(scene_id, source),
             Err(err) => {
@@ -457,6 +791,7 @@ impl ScriptHost {
                 WorkerChannel::Running { tx, .. } => tx
                     .send(WorkerRequest::Load {
                         source: source.clone(),
+                        control_bounds: self.control_bounds.clone(),
                         reply: reply_tx,
                     })
                     .is_ok(),
@@ -509,6 +844,7 @@ impl ScriptHost {
     /// Disarm the script host back to [`ScriptHostState::Idle`].
     pub fn clear_scene(&mut self) {
         self.last_emitted.clear();
+        self.control_bounds.clear();
         self.last_tick_elapsed = None;
         let disconnected = match &self.worker {
             WorkerChannel::Running { tx, .. } => tx.send(WorkerRequest::Clear).is_err(),
@@ -790,7 +1126,11 @@ fn run_script_worker(rx: Receiver<WorkerRequest>) {
 
     while let Ok(req) = rx.recv() {
         match req {
-            WorkerRequest::Load { source, reply } => {
+            WorkerRequest::Load {
+                source,
+                control_bounds,
+                reply,
+            } => {
                 let writes = Arc::new(Mutex::new(HashMap::new()));
                 let sender = Arc::new(CollectingSender {
                     writes: Arc::clone(&writes),
@@ -808,8 +1148,9 @@ fn run_script_worker(rx: Receiver<WorkerRequest>) {
                     }
                 };
 
+                let bounds_js = format_control_bounds_js(&control_bounds);
                 let init_source = format!(
-                    "{SCRIPT_API_PREAMBLE}\n{source}\n;if (typeof setup === 'function') {{ setup(); }}\n"
+                    "{SCRIPT_API_PREAMBLE}\n{bounds_js}\n{source}\n;if (typeof setup === 'function') {{ setup(); }}\n"
                 );
                 match runtime.execute(&init_source) {
                     Ok(_) => {
@@ -821,6 +1162,12 @@ fn run_script_worker(rx: Receiver<WorkerRequest>) {
                         active_runtime = None;
                         let _ = reply.send(Err(format!("script load failed: {err}")));
                     }
+                }
+            }
+            WorkerRequest::SetControlBounds { bounds } => {
+                if let Some((runtime, _)) = active_runtime.as_ref() {
+                    let bounds_js = format_control_bounds_js(&bounds);
+                    let _ = runtime.execute(&bounds_js);
                 }
             }
             WorkerRequest::Tick {
@@ -1165,5 +1512,293 @@ mod script_host_pins {
         );
         assert_eq!(host.state_name(), "active");
         assert!((host.last_emitted().get("auto").copied().unwrap_or(0.0) - 7.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn script_host_set_control_clamps_returns_and_emits() {
+        let mut host = ScriptHost::new();
+        let mut bounds = HashMap::new();
+        bounds.insert("gain".into(), (-2.0_f32, 5.0_f32));
+        // Inverted pair should be normalized to [10.0, 20.0].
+        bounds.insert("inverted".into(), (20.0_f32, 10.0_f32));
+        host.set_control_bounds(bounds);
+
+        host.set_inline_script(
+            "set-control-test".into(),
+            r#"
+            function update(dt) {
+                const hi = setControl('gain', 99.0);
+                setUniform('ret_hi', hi);
+                setUniform('inp_hi', inputs.gain);
+
+                const lo = setControl('gain', -50.0);
+                setUniform('ret_lo', lo);
+
+                const mid = setControl('gain', 1.5);
+                setUniform('ret_mid', mid);
+                setUniform('inp_mid', inputs.gain);
+
+                const inv = setControl('inverted', 5.0);
+                setUniform('ret_inv', inv);
+
+                const free = setControl('unbounded', 42.5);
+                setUniform('ret_free', free);
+
+                const bad = setControl('gain', NaN);
+                setUniform('bad_undef', bad === undefined ? 1.0 : 0.0);
+            }
+            "#
+            .into(),
+        );
+        assert_eq!(host.state_name(), "active");
+
+        let out = host.tick(0.1, 1.0 / 60.0, 1, &AudioUniformSnapshot::default());
+        assert!((out.get("ret_hi").copied().unwrap() - 5.0).abs() < 1e-4);
+        assert!((out.get("inp_hi").copied().unwrap() - 5.0).abs() < 1e-4);
+        assert!((out.get("ret_lo").copied().unwrap() - (-2.0)).abs() < 1e-4);
+        assert!((out.get("ret_mid").copied().unwrap() - 1.5).abs() < 1e-4);
+        assert!((out.get("inp_mid").copied().unwrap() - 1.5).abs() < 1e-4);
+        assert!((out.get("__ctrl_set_gain").copied().unwrap() - 1.5).abs() < 1e-4);
+        assert!((out.get("ret_inv").copied().unwrap() - 10.0).abs() < 1e-4);
+        assert!((out.get("__ctrl_set_inverted").copied().unwrap() - 10.0).abs() < 1e-4);
+        assert!((out.get("ret_free").copied().unwrap() - 42.5).abs() < 1e-4);
+        assert!((out.get("__ctrl_set_unbounded").copied().unwrap() - 42.5).abs() < 1e-4);
+        assert!((out.get("bad_undef").copied().unwrap() - 1.0).abs() < 1e-4);
+
+        // Live bounds registration updates an already-active script context.
+        host.register_control_bounds("unbounded", 0.0, 10.0);
+        let out2 = host.tick(0.2, 1.0 / 60.0, 2, &AudioUniformSnapshot::default());
+        assert!((out2.get("ret_free").copied().unwrap() - 10.0).abs() < 1e-4);
+        assert!((out2.get("__ctrl_set_unbounded").copied().unwrap() - 10.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn script_host_randomize_control_is_range_scaled_and_deterministic() {
+        let script = r#"
+            function update(dt) {
+                const a = randomizeControl('scaled');
+                const b = randomizeControl('scaled');
+                const u = randomizeControl('fallback');
+                setUniform('a', a);
+                setUniform('b', b);
+                setUniform('u', u);
+                setUniform('inp_scaled', inputs.scaled);
+            }
+        "#;
+
+        let run_once = || {
+            let mut host = ScriptHost::new();
+            host.register_control_bounds("scaled", -10.0, 20.0);
+            host.set_inline_script("rand-det".into(), script.into());
+            assert_eq!(host.state_name(), "active");
+            host.tick(0.1, 1.0 / 60.0, 1, &AudioUniformSnapshot::default())
+        };
+
+        let first = run_once();
+        let second = run_once();
+
+        // Bit-for-bit determinism across independent host runs.
+        assert_eq!(first.get("a"), second.get("a"));
+        assert_eq!(first.get("b"), second.get("b"));
+        assert_eq!(first.get("u"), second.get("u"));
+
+        let a = first.get("a").copied().unwrap();
+        let b = first.get("b").copied().unwrap();
+        let u = first.get("u").copied().unwrap();
+        assert!(
+            (-10.0..=20.0).contains(&a),
+            "scaled sample a={a} outside [-10, 20]"
+        );
+        assert!(
+            (-10.0..=20.0).contains(&b),
+            "scaled sample b={b} outside [-10, 20]"
+        );
+        assert!(
+            (a - b).abs() > 1e-5,
+            "consecutive PRNG draws should advance state"
+        );
+        assert!(
+            (0.0..=1.0).contains(&u),
+            "unbounded fallback sample u={u} outside [0, 1]"
+        );
+        assert!((first.get("inp_scaled").copied().unwrap() - b).abs() < 1e-4);
+        assert!((first.get("__ctrl_random_scaled").copied().unwrap() - b).abs() < 1e-4);
+        assert!((first.get("__ctrl_random_fallback").copied().unwrap() - u).abs() < 1e-4);
+    }
+
+    #[test]
+    fn script_host_bpm_counter_and_timer_helpers() {
+        let mut host = ScriptHost::new();
+        host.set_inline_script(
+            "time-helpers".into(),
+            r#"
+            const bpmExplicit = new BPMCounter(120);
+            const bpmImplicit = new BPMCounter();
+            const timer = new Timer();
+            let step = 0;
+
+            function update(dt) {
+                step += 1;
+                if (step === 1) {
+                    // Explicit updateTime(bpm, dt): 120 BPM * 0.25s = 0.5 beats (no tick yet).
+                    bpmExplicit.updateTime(120, 0.25);
+                    setUniform('exp_t1', bpmExplicit.time);
+                    setUniform('exp_tick1', bpmExplicit.didTick ? 1 : 0);
+                    setUniform('exp_bpm1', bpmExplicit.bpm);
+
+                    // Another 0.25s crosses beat 1.0 => didTick = true.
+                    bpmExplicit.updateTime(120, 0.25);
+                    setUniform('exp_t2', bpmExplicit.time);
+                    setUniform('exp_tick2', bpmExplicit.didTick ? 1 : 0);
+
+                    // Reset restores time = 0 and didTick = false.
+                    bpmExplicit.reset();
+                    setUniform('exp_reset_t', bpmExplicit.time);
+                    setUniform('exp_reset_tick', bpmExplicit.didTick ? 1 : 0);
+
+                    // Implicit updateTime(rate) uses current chroma_BPM (120) and tick dt (0.25).
+                    // rate = 2.0 => (120/60) * 0.25 * 2.0 = 1.0 beat => didTick = true.
+                    bpmImplicit.updateTime(2.0);
+                    setUniform('imp_t', bpmImplicit.time);
+                    setUniform('imp_tick', bpmImplicit.didTick ? 1 : 0);
+                    setUniform('imp_bpm', bpmImplicit.bpm);
+
+                    // Timer explicit (rate, dt) + implicit (rate using tick dt) + reset.
+                    timer.updateTime(2.0, 0.5);
+                    setUniform('timer_t1', timer.time);
+                    timer.updateTime(4.0);
+                    setUniform('timer_t2', timer.time);
+                    timer.reset();
+                    setUniform('timer_reset', timer.time);
+                }
+            }
+            "#
+            .into(),
+        );
+        assert_eq!(host.state_name(), "active");
+
+        let audio = AudioUniformSnapshot {
+            bpm: 120.0,
+            ..AudioUniformSnapshot::default()
+        };
+        let out = host.tick(0.25, 0.25, 1, &audio);
+        assert_eq!(host.state_name(), "active");
+        assert!((out.get("exp_t1").copied().unwrap() - 0.5).abs() < 1e-4);
+        assert!((out.get("exp_tick1").copied().unwrap() - 0.0).abs() < 1e-4);
+        assert!((out.get("exp_bpm1").copied().unwrap() - 120.0).abs() < 1e-4);
+        assert!((out.get("exp_t2").copied().unwrap() - 1.0).abs() < 1e-4);
+        assert!((out.get("exp_tick2").copied().unwrap() - 1.0).abs() < 1e-4);
+        assert!((out.get("exp_reset_t").copied().unwrap() - 0.0).abs() < 1e-4);
+        assert!((out.get("exp_reset_tick").copied().unwrap() - 0.0).abs() < 1e-4);
+        assert!((out.get("imp_t").copied().unwrap() - 1.0).abs() < 1e-4);
+        assert!((out.get("imp_tick").copied().unwrap() - 1.0).abs() < 1e-4);
+        assert!((out.get("imp_bpm").copied().unwrap() - 120.0).abs() < 1e-4);
+        assert!((out.get("timer_t1").copied().unwrap() - 1.0).abs() < 1e-4);
+        assert!((out.get("timer_t2").copied().unwrap() - 2.0).abs() < 1e-4);
+        assert!((out.get("timer_reset").copied().unwrap() - 0.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn script_host_vec2_and_vec3_helpers() {
+        let mut host = ScriptHost::new();
+        host.set_inline_script(
+            "vec-helpers".into(),
+            r#"
+            function setup() {
+                const z2 = new Vec2();
+                const a2 = new Vec2(3, 4);
+                const b2 = Vec2(1, -2);
+                const add2 = a2.add(b2);
+                const sub2 = a2.sub(b2);
+                const mul2 = a2.mul(2);
+                const n2 = a2.normalize();
+                const zn2 = z2.normalize();
+                const l2 = a2.lerp(b2, 0.5);
+                const c2 = a2.clone();
+                c2.x = 99;
+
+                setUniform('v2_add_x', add2.x);
+                setUniform('v2_add_y', add2.y);
+                setUniform('v2_sub_x', sub2.x);
+                setUniform('v2_sub_y', sub2.y);
+                setUniform('v2_mul_x', mul2.x);
+                setUniform('v2_mul_y', mul2.y);
+                setUniform('v2_len', a2.len());
+                setUniform('v2_nx', n2.x);
+                setUniform('v2_ny', n2.y);
+                setUniform('v2_zn_len', zn2.len());
+                setUniform('v2_lx', l2.x);
+                setUniform('v2_ly', l2.y);
+                setUniform('v2_orig_x', a2.x);
+
+                const z3 = new Vec3();
+                const a3 = new Vec3(2, 3, 6);
+                const b3 = Vec3(4, 1, -2);
+                const add3 = a3.add(b3);
+                const sub3 = a3.sub(b3);
+                const mul3 = a3.mul(0.5);
+                const n3 = a3.normalize();
+                const zn3 = z3.normalize();
+                const l3 = a3.lerp(b3, 0.25);
+                const c3 = a3.clone();
+                c3.z = -100;
+
+                setUniform('v3_add_x', add3.x);
+                setUniform('v3_add_y', add3.y);
+                setUniform('v3_add_z', add3.z);
+                setUniform('v3_sub_x', sub3.x);
+                setUniform('v3_sub_y', sub3.y);
+                setUniform('v3_sub_z', sub3.z);
+                setUniform('v3_mul_x', mul3.x);
+                setUniform('v3_mul_y', mul3.y);
+                setUniform('v3_mul_z', mul3.z);
+                setUniform('v3_len', a3.len());
+                setUniform('v3_nx', n3.x);
+                setUniform('v3_ny', n3.y);
+                setUniform('v3_nz', n3.z);
+                setUniform('v3_zn_len', zn3.len());
+                setUniform('v3_lx', l3.x);
+                setUniform('v3_ly', l3.y);
+                setUniform('v3_lz', l3.z);
+                setUniform('v3_orig_z', a3.z);
+            }
+            "#
+            .into(),
+        );
+        assert_eq!(host.state_name(), "active");
+        let out = host.last_emitted();
+
+        assert!((out.get("v2_add_x").copied().unwrap() - 4.0).abs() < 1e-4);
+        assert!((out.get("v2_add_y").copied().unwrap() - 2.0).abs() < 1e-4);
+        assert!((out.get("v2_sub_x").copied().unwrap() - 2.0).abs() < 1e-4);
+        assert!((out.get("v2_sub_y").copied().unwrap() - 6.0).abs() < 1e-4);
+        assert!((out.get("v2_mul_x").copied().unwrap() - 6.0).abs() < 1e-4);
+        assert!((out.get("v2_mul_y").copied().unwrap() - 8.0).abs() < 1e-4);
+        assert!((out.get("v2_len").copied().unwrap() - 5.0).abs() < 1e-4);
+        assert!((out.get("v2_nx").copied().unwrap() - 0.6).abs() < 1e-4);
+        assert!((out.get("v2_ny").copied().unwrap() - 0.8).abs() < 1e-4);
+        assert!((out.get("v2_zn_len").copied().unwrap() - 0.0).abs() < 1e-4);
+        assert!((out.get("v2_lx").copied().unwrap() - 2.0).abs() < 1e-4);
+        assert!((out.get("v2_ly").copied().unwrap() - 1.0).abs() < 1e-4);
+        assert!((out.get("v2_orig_x").copied().unwrap() - 3.0).abs() < 1e-4);
+
+        assert!((out.get("v3_add_x").copied().unwrap() - 6.0).abs() < 1e-4);
+        assert!((out.get("v3_add_y").copied().unwrap() - 4.0).abs() < 1e-4);
+        assert!((out.get("v3_add_z").copied().unwrap() - 4.0).abs() < 1e-4);
+        assert!((out.get("v3_sub_x").copied().unwrap() - (-2.0)).abs() < 1e-4);
+        assert!((out.get("v3_sub_y").copied().unwrap() - 2.0).abs() < 1e-4);
+        assert!((out.get("v3_sub_z").copied().unwrap() - 8.0).abs() < 1e-4);
+        assert!((out.get("v3_mul_x").copied().unwrap() - 1.0).abs() < 1e-4);
+        assert!((out.get("v3_mul_y").copied().unwrap() - 1.5).abs() < 1e-4);
+        assert!((out.get("v3_mul_z").copied().unwrap() - 3.0).abs() < 1e-4);
+        assert!((out.get("v3_len").copied().unwrap() - 7.0).abs() < 1e-4);
+        assert!((out.get("v3_nx").copied().unwrap() - (2.0 / 7.0)).abs() < 1e-4);
+        assert!((out.get("v3_ny").copied().unwrap() - (3.0 / 7.0)).abs() < 1e-4);
+        assert!((out.get("v3_nz").copied().unwrap() - (6.0 / 7.0)).abs() < 1e-4);
+        assert!((out.get("v3_zn_len").copied().unwrap() - 0.0).abs() < 1e-4);
+        assert!((out.get("v3_lx").copied().unwrap() - 2.5).abs() < 1e-4);
+        assert!((out.get("v3_ly").copied().unwrap() - 2.5).abs() < 1e-4);
+        assert!((out.get("v3_lz").copied().unwrap() - 4.0).abs() < 1e-4);
+        assert!((out.get("v3_orig_z").copied().unwrap() - 6.0).abs() < 1e-4);
     }
 }

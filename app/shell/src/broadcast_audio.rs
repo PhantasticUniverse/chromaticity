@@ -161,6 +161,7 @@ pub struct BroadcastAudio {
     mic_capture: Mutex<SecondaryMicCaptureState>,
     sinks: Mutex<Vec<(u64, PcmTap)>>,
     replay: Mutex<std::collections::VecDeque<ReplayBlock>>,
+    replay_window_secs: AtomicU64,
     drift: Mutex<DriftController>,
     steering: AtomicBool,
     ratio_ppm: std::sync::atomic::AtomicI64,
@@ -186,6 +187,7 @@ impl BroadcastAudio {
             mic_capture: Mutex::new(SecondaryMicCaptureState::Idle),
             sinks: Mutex::new(Vec::new()),
             replay: Mutex::new(std::collections::VecDeque::new()),
+            replay_window_secs: AtomicU64::new(REPLAY_AUDIO_WINDOW.as_secs()),
             drift: Mutex::new(DriftController::default()),
             steering: AtomicBool::new(true),
             ratio_ppm: std::sync::atomic::AtomicI64::new(0),
@@ -224,6 +226,28 @@ impl BroadcastAudio {
         match self.sinks.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
+        }
+    }
+
+    /// Configure the audio replay retention window in seconds (`5..=120` s,
+    /// stored with 1 s of slack) and immediately prune blocks older than the
+    /// new window.
+    pub fn set_replay_duration_secs(&self, duration_secs: u32) {
+        let window_secs = u64::from(duration_secs.clamp(5, 120)).saturating_add(1);
+        self.replay_window_secs
+            .store(window_secs, Ordering::Relaxed);
+        let window = Duration::from_secs(window_secs);
+        let mut replay = match self.replay.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(latest_end) = replay.back().map(|b| b.end) {
+            while replay
+                .front()
+                .is_some_and(|b| latest_end.saturating_duration_since(b.end) > window)
+            {
+                replay.pop_front();
+            }
         }
     }
 
@@ -505,9 +529,10 @@ impl BroadcastAudio {
                 end,
                 samples: output.into(),
             });
+            let window = Duration::from_secs(self.replay_window_secs.load(Ordering::Relaxed));
             while replay
                 .front()
-                .is_some_and(|b| end.saturating_duration_since(b.end) > REPLAY_AUDIO_WINDOW)
+                .is_some_and(|b| end.saturating_duration_since(b.end) > window)
             {
                 replay.pop_front();
             }

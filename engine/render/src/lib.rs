@@ -414,7 +414,7 @@ pub use offline_replay::{
 pub use program_compositor::{
     ChromaKey, ColorGrade, LumaKey, MAX_PROGRAM_LAYERS, MixAudioLink, MixAudioTarget, MixBlendMode,
     MixColorGrade, MixLayerSpec, MixMirror, ProgramBlend, ProgramCompositor, ProgramLayer,
-    ProgramLayerParams,
+    ProgramLayerParams, TransitionMode,
 };
 #[cfg(feature = "scene-adapter")]
 pub use scene_adapter::{AdapterError, SceneAdapterOptions};

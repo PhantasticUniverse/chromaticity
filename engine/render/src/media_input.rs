@@ -284,22 +284,22 @@ impl MediaInput {
     }
 
     /// Upload 64 normalized FFT spectrum bins (`[0.0, 1.0]`) into the shared
-    /// `64 × 1` `Rgba8Unorm` GPU texture bound at set 1, bindings 3..4.
+    /// `64 × 1` `Rgba8Unorm` GPU texture bound at set 1, bindings 3..4, with
+    /// silence (`0.0` → `128`) encoded in the G-channel waveform.
     pub fn upload_spectrum(&self, queue: &wgpu::Queue, bins: &[f32; SPECTRUM_TEX_WIDTH as usize]) {
-        let mut rgba = [0u8; SPECTRUM_TEX_WIDTH as usize * 4];
-        for (i, &val) in bins.iter().enumerate() {
-            let norm = if val.is_finite() {
-                val.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let byte = (norm * 255.0).round() as u8;
-            let base = i * 4;
-            rgba[base] = byte;
-            rgba[base + 1] = byte;
-            rgba[base + 2] = byte;
-            rgba[base + 3] = 255;
-        }
+        self.upload_spectrum_and_waveform(queue, bins, &[0.0; SPECTRUM_TEX_WIDTH as usize]);
+    }
+
+    /// Upload 64 normalized FFT spectrum bins (`[0.0, 1.0]` → R) and 64
+    /// time-domain waveform samples (`[-1.0, 1.0]` → G, `0.0` → `128`) into
+    /// the shared `64 × 1` `Rgba8Unorm` GPU texture bound at set 1, bindings 3..4.
+    pub fn upload_spectrum_and_waveform(
+        &self,
+        queue: &wgpu::Queue,
+        bins: &[f32; SPECTRUM_TEX_WIDTH as usize],
+        waveform: &[f32; SPECTRUM_TEX_WIDTH as usize],
+    ) {
+        let rgba = pack_spectrum_and_waveform_rgba8(bins, waveform);
         write_texture(
             queue,
             &self.spectrum_texture,
@@ -357,6 +357,38 @@ impl MediaInput {
     fn write_black(&self, queue: &wgpu::Queue) {
         write_texture(queue, &self.texture, (1, 1), &[0, 0, 0, 255]);
     }
+}
+
+/// Pack 64 normalized FFT spectrum bins (`[0.0, 1.0]`) and 64 time-domain
+/// waveform samples (`[-1.0, 1.0]`) into a `64 × 1` `Rgba8Unorm` texel row:
+/// - `R` = spectrum `[0.0, 1.0]` → `[0, 255]`
+/// - `G` = waveform `[-1.0, 1.0]` → `[0, 255]` (`0.0` encodes as `128`)
+/// - `B` = `0`
+/// - `A` = `255`
+#[must_use]
+pub fn pack_spectrum_and_waveform_rgba8(
+    bins: &[f32; SPECTRUM_TEX_WIDTH as usize],
+    waveform: &[f32; SPECTRUM_TEX_WIDTH as usize],
+) -> [u8; SPECTRUM_TEX_WIDTH as usize * 4] {
+    let mut rgba = [0u8; SPECTRUM_TEX_WIDTH as usize * 4];
+    for (i, (&spec, &wave)) in bins.iter().zip(waveform.iter()).enumerate() {
+        let norm_spec = if spec.is_finite() {
+            spec.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let norm_wave = if wave.is_finite() {
+            wave.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let base = i * 4;
+        rgba[base] = (norm_spec * 255.0).round() as u8;
+        rgba[base + 1] = ((norm_wave * 0.5 + 0.5) * 255.0).round() as u8;
+        rgba[base + 2] = 0;
+        rgba[base + 3] = 255;
+    }
+    rgba
 }
 
 fn create_media_texture(device: &wgpu::Device, size: (u32, u32)) -> wgpu::Texture {
@@ -624,5 +656,32 @@ void main() {{
             .render_frames(&renderer, &dummy(), 1)
             .expect("render");
         assert_eq!(out, QUAD.to_vec());
+    }
+
+    #[test]
+    fn pack_spectrum_and_waveform_rgba8_encodes_r_spectrum_and_g_waveform() {
+        let mut bins = [0.0_f32; 64];
+        let mut waveform = [0.0_f32; 64];
+        bins[0] = 0.0;
+        waveform[0] = 0.0; // silence -> G = 128
+        bins[1] = 1.0;
+        waveform[1] = 1.0; // +1.0 -> G = 255
+        bins[2] = 0.5;
+        waveform[2] = -1.0; // -1.0 -> G = 0
+        bins[3] = 2.0; // clamped to 1.0 -> R = 255
+        waveform[3] = -2.0; // clamped to -1.0 -> G = 0
+        bins[4] = f32::NAN; // sanitised to 0.0 -> R = 0
+        waveform[4] = f32::INFINITY; // sanitised to 0.0 -> G = 128
+
+        let rgba = super::pack_spectrum_and_waveform_rgba8(&bins, &waveform);
+        assert_eq!(&rgba[0..4], &[0, 128, 0, 255]);
+        assert_eq!(&rgba[4..8], &[255, 255, 0, 255]);
+        assert_eq!(&rgba[8..12], &[128, 0, 0, 255]);
+        assert_eq!(&rgba[12..16], &[255, 0, 0, 255]);
+        assert_eq!(&rgba[16..20], &[0, 128, 0, 255]);
+        // Remaining silent texels encode R=0, G=128, B=0, A=255.
+        for i in 5..64 {
+            assert_eq!(&rgba[i * 4..i * 4 + 4], &[0, 128, 0, 255]);
+        }
     }
 }

@@ -78,6 +78,10 @@ pub fn render_gpu_frame(
             Some(bins) => gpu.set_spectrum_64(bins),
             None => gpu.clear_spectrum_64(),
         }
+        match inputs.waveform_64 {
+            Some(samples) => gpu.set_waveform_64(&samples),
+            None => gpu.clear_waveform_64(),
+        }
         gpu.set_script_uniforms(inputs.script_uniforms);
         // Meta Controls run on the GPU before the single readback.
         let bytes = gpu.render_frame_with_meta_and_clock(
@@ -117,6 +121,7 @@ pub(crate) struct FrameInputs {
     pub frame: u64,
     pub audio: AudioUniformSnapshot,
     pub spectrum_64: Option<[f32; 64]>,
+    pub waveform_64: Option<[f32; 64]>,
     pub controls: crate::render::ShaderControls,
     pub script_uniforms: crate::render::ScriptUniformTable,
     pub meta: MetaColorConfig,
@@ -241,10 +246,11 @@ pub(crate) fn gather_frame_inputs(app_state: &AppState) -> FrameInputs {
             *slot = val;
         }
     }
-    if emitted
-        .keys()
-        .any(|k| k.starts_with("__ctrl_random_") || k.starts_with("__ctrl_default_"))
-    {
+    if emitted.keys().any(|k| {
+        k.starts_with("__ctrl_set_")
+            || k.starts_with("__ctrl_random_")
+            || k.starts_with("__ctrl_default_")
+    }) {
         let control_map: Vec<(usize, String, f32)> = app_state
             .loaded_scene
             .lock()
@@ -276,7 +282,9 @@ pub(crate) fn gather_frame_inputs(app_state: &AppState) -> FrameInputs {
         if !control_map.is_empty() {
             if let Ok(mut state_guard) = app_state.state.lock() {
                 for (idx, name, default_val) in control_map {
-                    let next = if let Some(&rnd) = emitted.get(&format!("__ctrl_random_{name}")) {
+                    let next = if let Some(&set_val) = emitted.get(&format!("__ctrl_set_{name}")) {
+                        Some(set_val)
+                    } else if let Some(&rnd) = emitted.get(&format!("__ctrl_random_{name}")) {
                         Some(rnd)
                     } else if emitted.contains_key(&format!("__ctrl_default_{name}")) {
                         Some(default_val)
@@ -301,11 +309,13 @@ pub(crate) fn gather_frame_inputs(app_state: &AppState) -> FrameInputs {
     }
 
     let spectrum_64 = app_state.latest_spectrum_64();
+    let waveform_64 = app_state.latest_waveform_64();
     FrameInputs {
         elapsed_secs,
         frame,
         audio,
         spectrum_64,
+        waveform_64,
         controls,
         script_uniforms,
         meta: meta_cfg,
@@ -723,9 +733,10 @@ mod tests {
     fn gather_frame_inputs_carries_script_uniforms_and_live_spectrum_64() {
         let app = AppState::new();
 
-        // Unbootstrapped shell has no live 64-band spectrum yet.
+        // Unbootstrapped shell has no live 64-band spectrum or waveform yet.
         let initial = gather_frame_inputs(&app);
         assert!(initial.spectrum_64.is_none());
+        assert!(initial.waveform_64.is_none());
         assert!(initial.script_uniforms.names.is_empty());
 
         // Install an inline script.js emitting both a ctrl override and a custom uniform.
@@ -750,8 +761,15 @@ mod tests {
         let handle = std::sync::Arc::new(Mutex::new(Some(live_bins)));
         app.install_audio_spectrum_64_handle(Some(handle));
 
+        let mut live_wave = [0.0_f32; 64];
+        live_wave[8] = 0.75;
+        live_wave[40] = -0.5;
+        let wave_handle = std::sync::Arc::new(Mutex::new(Some(live_wave)));
+        app.install_audio_waveform_64_handle(Some(wave_handle));
+
         let inputs = gather_frame_inputs(&app);
         assert_eq!(inputs.spectrum_64, Some(live_bins));
+        assert_eq!(inputs.waveform_64, Some(live_wave));
         assert_eq!(
             inputs.script_uniforms.names,
             vec!["custom_pulse".to_string()]
@@ -759,9 +777,11 @@ mod tests {
         assert!((inputs.script_uniforms.values[0] - 0.625).abs() < 1e-4);
         assert!((inputs.controls[0] - 0.75).abs() < 1e-4);
 
-        // Clearing the spectrum handle returns to None (8-band upsampling fallback).
+        // Clearing the spectrum and waveform handles returns to None.
         app.install_audio_spectrum_64_handle(None);
+        app.install_audio_waveform_64_handle(None);
         let cleared = gather_frame_inputs(&app);
         assert!(cleared.spectrum_64.is_none());
+        assert!(cleared.waveform_64.is_none());
     }
 }

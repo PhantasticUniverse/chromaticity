@@ -1901,6 +1901,38 @@ impl From<SettingsPayload> for chromaticity_runtime::settings::Settings {
     }
 }
 
+/// Studio Mode A/B transition shader mode crossed over the IPC boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum TransitionMode {
+    /// Linear alpha crossfade between outgoing A and incoming B.
+    #[default]
+    Dissolve,
+    /// Incoming B reveals left-to-right across `uv.x < progress`.
+    WipeLeft,
+    /// Incoming B reveals right-to-left across `uv.x > 1.0 - progress`.
+    WipeRight,
+    /// Incoming B reveals bottom-to-top across `uv.y > 1.0 - progress`.
+    WipeUp,
+    /// Incoming B reveals top-to-bottom across `uv.y < progress`.
+    WipeDown,
+    /// Incoming B slides in from the right, pushing outgoing A left.
+    SlideLeft,
+    /// Incoming B slides in from the left, pushing outgoing A right.
+    SlideRight,
+}
+
+/// Occupied preset slot metadata returned by `list_saved_preset_slots`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SavedPresetSlot {
+    /// Numeric preset slot ID.
+    pub slot: u32,
+    /// Optional user-assigned display name for this preset slot.
+    pub name: Option<String>,
+}
+
 #[cfg(test)]
 #[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod tests {

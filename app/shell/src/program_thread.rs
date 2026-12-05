@@ -42,7 +42,7 @@ use chromaticity_audio::{AudioUniformSnapshot, SynAudioEnvelopeBank};
 use chromaticity_render::wgpu;
 use chromaticity_render::{
     MAX_PROGRAM_LAYERS, MixLayerSpec, MultipassRenderer, ProgramCompositor, ProgramLayer,
-    ProgramLayerParams,
+    ProgramLayerParams, TransitionMode,
 };
 use tauri::{AppHandle, Manager};
 
@@ -525,13 +525,15 @@ impl ProgramJpegOutput {
 /// Process-wide monotonic generation allocator for Mix program thread sessions.
 static NEXT_PROGRAM_GENERATION: AtomicU64 = AtomicU64::new(1);
 
-/// Optional Studio Mode A/B dissolve state paired with the active program spec.
+/// Optional Studio Mode A/B transition state paired with the active program spec.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProgramDissolveSpec {
-    /// Outgoing Program A layer stack (bottom-to-top) during an active dissolve.
+    /// Outgoing Program A layer stack (bottom-to-top) during an active transition.
     pub outgoing_layers: Vec<ProgramLayerInput>,
-    /// Crossfade progress in `0.0..=1.0` (`0.0` = outgoing A, `1.0` = incoming B).
+    /// Transition progress in `0.0..=1.0` (`0.0` = outgoing A, `1.0` = incoming B).
     pub progress: f32,
+    /// Active transition shader mode (default: [`TransitionMode::Dissolve`]).
+    pub mode: TransitionMode,
 }
 
 impl ProgramDissolveSpec {
@@ -648,6 +650,30 @@ pub fn set_spec_with_dissolve(
     dissolve_outgoing_layers: Vec<ProgramLayerInput>,
     dissolve_progress: f32,
 ) -> Result<(), String> {
+    set_spec_with_transition(
+        app,
+        layers,
+        dissolve_outgoing_layers,
+        dissolve_progress,
+        TransitionMode::Dissolve,
+    )
+}
+
+/// Update the active Mix program layer stack (bottom-to-top) together with an
+/// optional Studio Mode A/B outgoing stack, transition progress (`0.0..=1.0`),
+/// and [`TransitionMode`].
+///
+/// # Errors
+///
+/// Returns an error if the shared GPU renderer cannot be initialized when
+/// starting the program thread.
+pub fn set_spec_with_transition(
+    app: &AppHandle,
+    layers: Vec<ProgramLayerInput>,
+    dissolve_outgoing_layers: Vec<ProgramLayerInput>,
+    dissolve_progress: f32,
+    transition_mode: TransitionMode,
+) -> Result<(), String> {
     let state = app.state::<AppState>();
     let clamped: Vec<ProgramLayerInput> = layers.into_iter().take(MAX_PROGRAM_LAYERS).collect();
     let clamped_outgoing: Vec<ProgramLayerInput> = dissolve_outgoing_layers
@@ -684,6 +710,7 @@ pub fn set_spec_with_dissolve(
         *dissolve = ProgramDissolveSpec {
             outgoing_layers: clamped_outgoing,
             progress,
+            mode: transition_mode,
         };
     }
     state.program_mailboxes.retain_ids(&active_ids);
@@ -1022,6 +1049,7 @@ struct ProgramWorker {
     webcam_layers: HashMap<String, WebcamLayerState>,
     bridge_textures: HashMap<String, CachedBridgeTexture>,
     envelopes: SynAudioEnvelopeBank,
+    waveform_64: Option<[f32; 64]>,
     last_elapsed_secs: f32,
     frame_counter: u64,
 }
@@ -1075,6 +1103,7 @@ impl ProgramWorker {
             webcam_layers: HashMap::new(),
             bridge_textures: HashMap::new(),
             envelopes: SynAudioEnvelopeBank::new(),
+            waveform_64: None,
             last_elapsed_secs: 0.0,
             frame_counter: 0,
         }
@@ -1162,6 +1191,7 @@ impl ProgramWorker {
                             self.frame_counter,
                             audio,
                             spectrum_64,
+                            self.waveform_64,
                             controls,
                             script_uniforms,
                             bpm_override,
@@ -1520,14 +1550,15 @@ impl ProgramWorker {
                 &self.bridge_textures,
             );
             self.compositor
-                .composite_dissolve(
+                .composite_transition(
                     &self.renderer,
                     PROGRAM_SIZE,
                     &outgoing_comp,
                     &incoming_comp,
                     active_dissolve.progress,
+                    active_dissolve.mode,
                 )
-                .map_err(|err| format!("program compositor dissolve failed: {err}"))?
+                .map_err(|err| format!("program compositor transition failed: {err}"))?
         } else {
             let comp_layers = bind_resolved_layers(
                 &resolved_incoming,
@@ -1771,6 +1802,7 @@ fn run_loop(
             Err(p) => p.into_inner().graphics.native_output_hold_mix,
         };
         let inputs = gather_frame_inputs(&state);
+        worker.waveform_64 = inputs.waveform_64;
         let tick_start = Instant::now();
         let rendered = worker.render_tick(
             &layers,
@@ -2311,6 +2343,7 @@ mod tests {
         let dissolve = ProgramDissolveSpec {
             outgoing_layers: outgoing,
             progress: 0.5,
+            mode: super::TransitionMode::Dissolve,
         };
         let audio = AudioUniformSnapshot::default();
         let bpm = BpmOverrideState::default();

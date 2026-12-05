@@ -23,6 +23,7 @@
 //! testable without a Tauri runtime.
 
 use chromaticity_runtime::{Command, CommandBus, ControlId, ControlValue, PresetId};
+use chromaticity_ui_bridge::SavedPresetSlot;
 use std::collections::BTreeMap;
 use std::path::Path;
 use tauri::{Manager, State};
@@ -35,12 +36,26 @@ const MAX_PERSISTED_CONTROL_ID: u32 = 64;
 /// so startup preset hydration never clobbers unset controls to `0.0`.
 const NEUTRAL_STARTUP_CONTROL_DEFAULT: f32 = 0.5;
 
+/// Maximum UTF-8 character length of a user-assigned preset name.
+const MAX_PRESET_NAME_CHARS: usize = 64;
+
+fn normalize_preset_name(name: Option<String>) -> Option<String> {
+    let raw = name?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(MAX_PRESET_NAME_CHARS).collect())
+}
+
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 struct PresetSnapshotDisk {
     #[serde(default)]
     scalars: BTreeMap<u32, f32>,
     #[serde(default)]
     xy: BTreeMap<u32, [f32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
 }
 
 type PresetBankDisk = BTreeMap<u32, PresetSnapshotDisk>;
@@ -104,8 +119,18 @@ fn write_preset_store(data_dir: &Path, store: &PresetStoreV2) {
     }
 }
 
+#[cfg(test)]
 fn persist_preset_snapshot(app: &AppState, data_dir: &Path, id: u32) {
-    let snapshot: PresetSnapshotDisk = {
+    persist_preset_snapshot_with_name(app, data_dir, id, None);
+}
+
+fn persist_preset_snapshot_with_name(
+    app: &AppState,
+    data_dir: &Path,
+    id: u32,
+    name_override: Option<Option<String>>,
+) {
+    let (scalars, xy) = {
         let state = match app.state.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -120,26 +145,55 @@ fn persist_preset_snapshot(app: &AppState, data_dir: &Path, id: u32) {
                 xy.insert(cid, pair);
             }
         }
-        PresetSnapshotDisk { scalars, xy }
+        (scalars, xy)
     };
 
     let path = data_dir.join(PRESETS_FILENAME);
     let mut store = load_preset_store(&path);
-    if let Some(scene_key) = active_scene_key(app) {
-        store
-            .scenes
-            .entry(scene_key)
-            .or_default()
-            .insert(id, snapshot);
+    let bank = if let Some(scene_key) = active_scene_key(app) {
+        store.scenes.entry(scene_key).or_default()
     } else {
-        store.global.insert(id, snapshot);
-    }
+        &mut store.global
+    };
+    let resolved_name = match name_override {
+        Some(explicit) => normalize_preset_name(explicit),
+        None => bank.get(&id).and_then(|existing| existing.name.clone()),
+    };
+    bank.insert(
+        id,
+        PresetSnapshotDisk {
+            scalars,
+            xy,
+            name: resolved_name.clone(),
+        },
+    );
     write_preset_store(data_dir, &store);
+
+    let mut names = match app.preset_names.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if let Some(label) = resolved_name {
+        names.insert(id, label);
+    } else {
+        names.remove(&id);
+    }
 }
 
 fn hydrate_bank_into_state(app: &AppState, bank: PresetBankDisk) {
     if bank.is_empty() {
         return;
+    }
+    {
+        let mut names = match app.preset_names.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        for (&preset_id, snap) in &bank {
+            if let Some(label) = normalize_preset_name(snap.name.clone()) {
+                names.insert(preset_id, label);
+            }
+        }
     }
     let mut state = match app.state.lock() {
         Ok(g) => g,
@@ -263,6 +317,13 @@ pub fn hydrate_presets_from_disk(app: &AppState, data_dir: &Path) {
         };
         state.clear_all_presets();
     }
+    {
+        let mut names = match app.preset_names.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        names.clear();
+    }
     let store = load_preset_store(&data_dir.join(PRESETS_FILENAME));
     if let Some(scene_key) = active_scene_key(app) {
         if let Some(scene_bank) = store.scenes.get(&scene_key) {
@@ -283,6 +344,13 @@ pub fn hydrate_scene_presets_from_disk(app: &AppState, data_dir: &Path, scene_id
             Err(p) => p.into_inner(),
         };
         state.clear_all_presets();
+    }
+    {
+        let mut names = match app.preset_names.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        names.clear();
     }
     let store = load_preset_store(&data_dir.join(PRESETS_FILENAME));
     if let Some(scene_bank) = store.scenes.get(scene_id) {
@@ -335,6 +403,87 @@ pub(crate) fn list_saved_presets_impl(app: &AppState) -> Result<Vec<u32>, String
     Ok(state.saved_preset_ids().into_iter().map(|p| p.0).collect())
 }
 
+pub(crate) fn list_saved_preset_slots_impl(app: &AppState) -> Result<Vec<SavedPresetSlot>, String> {
+    let ids = list_saved_presets_impl(app)?;
+    let names = match app.preset_names.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    Ok(ids
+        .into_iter()
+        .map(|slot| SavedPresetSlot {
+            slot,
+            name: names.get(&slot).cloned(),
+        })
+        .collect())
+}
+
+pub(crate) fn rename_preset_impl(
+    app: &AppState,
+    data_dir: Option<&Path>,
+    scene_id: Option<String>,
+    slot: u32,
+    name: Option<String>,
+) -> Result<Option<String>, String> {
+    let normalized = normalize_preset_name(name);
+    let target_scene = scene_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let active_scene = active_scene_key(app);
+    let targets_active_bank = match (&target_scene, &active_scene) {
+        (Some(req), Some(act)) => req == act,
+        (None, _) => true,
+        (Some(_), None) => false,
+    };
+
+    let mut found = false;
+    if let Some(dir) = data_dir {
+        let path = dir.join(PRESETS_FILENAME);
+        let mut store = load_preset_store(&path);
+        let entry = match target_scene.as_deref().or(active_scene.as_deref()) {
+            Some(scene_key) => store
+                .scenes
+                .get_mut(scene_key)
+                .and_then(|bank| bank.get_mut(&slot)),
+            None => store.global.get_mut(&slot),
+        };
+        if let Some(snap) = entry {
+            snap.name = normalized.clone();
+            write_preset_store(dir, &store);
+            found = true;
+        }
+    }
+
+    if targets_active_bank {
+        let exists_in_memory = {
+            let state = app
+                .state
+                .lock()
+                .map_err(|err| format!("state mutex poisoned: {err}"))?;
+            state.saved_preset_ids().iter().any(|p| p.0 == slot)
+        };
+        if exists_in_memory {
+            found = true;
+        }
+        if found {
+            let mut names = match app.preset_names.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if let Some(ref label) = normalized {
+                names.insert(slot, label.clone());
+            } else {
+                names.remove(&slot);
+            }
+        }
+    }
+
+    if !found {
+        return Err(format!("preset slot {slot} is not saved"));
+    }
+    Ok(normalized)
+}
+
 pub(crate) fn clear_preset_impl(
     app: &AppState,
     data_dir: Option<&Path>,
@@ -347,6 +496,13 @@ pub(crate) fn clear_preset_impl(
             .map_err(|err| format!("state mutex poisoned: {err}"))?;
         state.clear_preset(PresetId(id))
     };
+    {
+        let mut names = match app.preset_names.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        names.remove(&id);
+    }
     let removed_on_disk = data_dir
         .map(|dir| clear_preset_snapshot(app, dir, id))
         .unwrap_or(false);
@@ -362,17 +518,51 @@ pub fn recall_preset(app_state: State<'_, AppState>, id: u32) -> Result<(), Stri
 
 /// Save the current `ControlStore` snapshot into the preset bank keyed by `id`
 /// and persist the full control snapshot atomically to `<app_data_dir>/presets.json`.
+///
+/// When `name` is `Some(...)`, updates (or clears if blank) the slot's display
+/// name; when `name` is `None`, preserves any existing slot name.
 #[tauri::command]
 pub fn save_preset(
     app: tauri::AppHandle,
     app_state: State<'_, AppState>,
     id: u32,
+    name: Option<String>,
 ) -> Result<(), String> {
     save_preset_impl(app_state.inner(), id)?;
+    let name_override = name.map(Some);
+    if let Some(ref explicit) = name_override {
+        let normalized = normalize_preset_name(explicit.clone());
+        let mut names = match app_state.preset_names.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(label) = normalized {
+            names.insert(id, label);
+        } else {
+            names.remove(&id);
+        }
+    }
     if let Ok(dir) = app.path().app_data_dir() {
-        persist_preset_snapshot(app_state.inner(), &dir, id);
+        persist_preset_snapshot_with_name(app_state.inner(), &dir, id, name_override);
     }
     Ok(())
+}
+
+/// Rename an existing saved preset slot (or clear its name when `name` is `None`
+/// or blank) and persist the updated metadata to `<app_data_dir>/presets.json`.
+///
+/// When `scene_id` is omitted or empty, targets the active scene's bank (or the
+/// global bank when no scene is loaded).
+#[tauri::command]
+pub fn rename_preset(
+    app: tauri::AppHandle,
+    app_state: State<'_, AppState>,
+    scene_id: Option<String>,
+    slot: u32,
+    name: Option<String>,
+) -> Result<Option<String>, String> {
+    let dir = app.path().app_data_dir().ok();
+    rename_preset_impl(app_state.inner(), dir.as_deref(), scene_id, slot, name)
 }
 
 fn clear_preset_snapshot(app: &AppState, data_dir: &Path, id: u32) -> bool {
@@ -411,6 +601,15 @@ pub fn clear_preset(
 #[tauri::command]
 pub fn list_saved_presets(app_state: State<'_, AppState>) -> Result<Vec<u32>, String> {
     list_saved_presets_impl(app_state.inner())
+}
+
+/// Return the sorted list of occupied preset slots with their optional user-assigned
+/// display names for the active scene.
+#[tauri::command]
+pub fn list_saved_preset_slots(
+    app_state: State<'_, AppState>,
+) -> Result<Vec<SavedPresetSlot>, String> {
+    list_saved_preset_slots_impl(app_state.inner())
 }
 
 /// Return the active preset id, or `None` when no preset has been
@@ -929,6 +1128,129 @@ mod tests {
             load_scene_impl(&app, scene_a_path.to_string_lossy().into_owned(), None).unwrap();
         hydrate_scene_presets_from_disk(&app, &tmp_dir, &payload_a.id);
         assert_eq!(list_saved_presets_impl(&app).unwrap(), vec![2, 7]);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn preset_names_save_rename_clear_and_reload_round_trip() {
+        use super::{
+            SavedPresetSlot, hydrate_scene_presets_from_disk, list_saved_preset_slots_impl,
+            load_preset_store, persist_preset_snapshot_with_name, rename_preset_impl,
+        };
+        use crate::commands::scene::load_scene_impl;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "chromaticity-preset-names-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        let scene_a_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../resources/scenes/library/demo-kaleido.chroma");
+        let app = AppState::new();
+        let payload_a =
+            load_scene_impl(&app, scene_a_path.to_string_lossy().into_owned(), None).unwrap();
+
+        // Save slot 1 with an explicit trimmed name, and slot 2 unnamed.
+        save_preset_impl(&app, 1).unwrap();
+        persist_preset_snapshot_with_name(&app, &tmp_dir, 1, Some(Some("  Warm Drop  ".into())));
+        save_preset_impl(&app, 2).unwrap();
+        persist_preset_snapshot_with_name(&app, &tmp_dir, 2, None);
+
+        assert_eq!(
+            list_saved_preset_slots_impl(&app).unwrap(),
+            vec![
+                SavedPresetSlot {
+                    slot: 1,
+                    name: Some("Warm Drop".into()),
+                },
+                SavedPresetSlot {
+                    slot: 2,
+                    name: None,
+                },
+            ]
+        );
+
+        // Re-saving slot 1 with `name_override = None` preserves its existing name.
+        save_preset_impl(&app, 1).unwrap();
+        persist_preset_snapshot_with_name(&app, &tmp_dir, 1, None);
+        assert_eq!(
+            list_saved_preset_slots_impl(&app).unwrap()[0]
+                .name
+                .as_deref(),
+            Some("Warm Drop")
+        );
+
+        // Rename slot 2 and clear slot 1's name with blank whitespace.
+        assert_eq!(
+            rename_preset_impl(
+                &app,
+                Some(&tmp_dir),
+                Some(payload_a.id.clone()),
+                2,
+                Some("Strobe Peak".into()),
+            )
+            .unwrap(),
+            Some("Strobe Peak".into())
+        );
+        assert_eq!(
+            rename_preset_impl(&app, Some(&tmp_dir), None, 1, Some("   ".into())).unwrap(),
+            None
+        );
+
+        // Renaming an unsaved slot must return an error.
+        assert!(
+            rename_preset_impl(&app, Some(&tmp_dir), None, 9, Some("Ghost".into())).is_err(),
+            "renaming an unsaved slot must fail"
+        );
+
+        // Reload into a brand-new AppState (load scene -> hydrate) and verify names persisted.
+        let reloaded = AppState::new();
+        let _ =
+            load_scene_impl(&reloaded, scene_a_path.to_string_lossy().into_owned(), None).unwrap();
+        hydrate_scene_presets_from_disk(&reloaded, &tmp_dir, &payload_a.id);
+        assert_eq!(
+            list_saved_preset_slots_impl(&reloaded).unwrap(),
+            vec![
+                SavedPresetSlot {
+                    slot: 1,
+                    name: None,
+                },
+                SavedPresetSlot {
+                    slot: 2,
+                    name: Some("Strobe Peak".into()),
+                },
+            ]
+        );
+
+        // Clearing slot 2 removes both the slot and its name from memory and disk.
+        assert!(clear_preset_impl(&reloaded, Some(&tmp_dir), 2).unwrap());
+        assert_eq!(
+            list_saved_preset_slots_impl(&reloaded).unwrap(),
+            vec![SavedPresetSlot {
+                slot: 1,
+                name: None,
+            }]
+        );
+        let store = load_preset_store(&tmp_dir.join("presets.json"));
+        assert!(!store.scenes[&payload_a.id].contains_key(&2));
+
+        // Legacy v2 JSON without `name` fields deserializes cleanly.
+        std::fs::write(
+            tmp_dir.join("presets.json"),
+            r#"{"version":2,"global":{},"scenes":{"demo-kaleido":{"3":{"scalars":{"0":0.5},"xy":{}}}}}"#,
+        )
+        .unwrap();
+        let legacy = AppState::new();
+        hydrate_scene_presets_from_disk(&legacy, &tmp_dir, "demo-kaleido");
+        assert_eq!(
+            list_saved_preset_slots_impl(&legacy).unwrap(),
+            vec![SavedPresetSlot {
+                slot: 3,
+                name: None,
+            }]
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

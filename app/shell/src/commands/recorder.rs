@@ -27,12 +27,42 @@ use tauri::{Manager, State};
 /// Subdirectory under `app.path().app_data_dir()` where default replay files are saved.
 const RECORDINGS_SUBDIR: &str = "recordings";
 
-/// Wall-clock span the live rolling replay ring retains.
-pub const REPLAY_WINDOW: Duration = Duration::from_secs(15);
+/// Default rolling replay ring duration in seconds (15 s).
+pub const DEFAULT_REPLAY_WINDOW_SECS: u32 = 15;
 
-/// Hard cap on retained replay frames (15 s at 30 fps), bounding memory
-/// regardless of push cadence.
-const MAX_REPLAY_JPEG_FRAMES: usize = 450;
+/// Minimum runtime-configurable rolling replay ring duration in seconds.
+pub const MIN_REPLAY_WINDOW_SECS: u32 = 5;
+
+/// Maximum runtime-configurable rolling replay ring duration in seconds.
+pub const MAX_REPLAY_WINDOW_SECS: u32 = 120;
+
+/// Default wall-clock span the live rolling replay ring retains.
+pub const REPLAY_WINDOW: Duration = Duration::from_secs(DEFAULT_REPLAY_WINDOW_SECS as u64);
+
+/// Hard cap on retained replay frames at the default 15 s window (15 s at 30 fps),
+/// bounding memory regardless of push cadence.
+#[cfg(test)]
+const MAX_REPLAY_JPEG_FRAMES: usize =
+    (DEFAULT_REPLAY_WINDOW_SECS as usize) * (REPLAY_OUTPUT_FPS as usize);
+
+/// Clamp a caller-supplied replay duration to [`MIN_REPLAY_WINDOW_SECS`]..=[`MAX_REPLAY_WINDOW_SECS`].
+#[must_use]
+pub const fn clamp_replay_duration_secs(duration_secs: u32) -> u32 {
+    if duration_secs < MIN_REPLAY_WINDOW_SECS {
+        MIN_REPLAY_WINDOW_SECS
+    } else if duration_secs > MAX_REPLAY_WINDOW_SECS {
+        MAX_REPLAY_WINDOW_SECS
+    } else {
+        duration_secs
+    }
+}
+
+/// Hard frame cap for a given clamped replay duration at [`REPLAY_OUTPUT_FPS`].
+#[must_use]
+const fn max_replay_jpeg_frames_for_secs(duration_secs: u32) -> usize {
+    let clamped = clamp_replay_duration_secs(duration_secs);
+    (clamped as usize).saturating_mul(REPLAY_OUTPUT_FPS as usize)
+}
 
 /// Constant frame rate replays are written at; frames are resampled to it
 /// from their push timestamps so playback runs in real time whatever the
@@ -48,6 +78,53 @@ pub struct ReplayFrame {
     pub jpeg: Vec<u8>,
 }
 
+/// Append a frame and drop everything older than `window_secs` (clamped to
+/// `5..=120` s) before it and anything beyond `window_secs * REPLAY_OUTPUT_FPS`.
+pub fn push_replay_frame_with_window(
+    ring: &mut std::collections::VecDeque<ReplayFrame>,
+    at: Instant,
+    jpeg: Vec<u8>,
+    window_secs: u32,
+) {
+    let clamped_secs = clamp_replay_duration_secs(window_secs);
+    let window = Duration::from_secs(u64::from(clamped_secs));
+    let max_frames = max_replay_jpeg_frames_for_secs(clamped_secs);
+    ring.push_back(ReplayFrame { at, jpeg });
+    while ring.len() > max_frames {
+        ring.pop_front();
+    }
+    while let Some(front) = ring.front() {
+        if at.saturating_duration_since(front.at) > window {
+            ring.pop_front();
+        } else {
+            break;
+        }
+    }
+}
+
+/// Prune an existing JPEG replay ring in place to honour `window_secs`
+/// (`5..=120` s) and its corresponding frame cap.
+pub fn prune_replay_jpeg_ring(
+    ring: &mut std::collections::VecDeque<ReplayFrame>,
+    window_secs: u32,
+) {
+    let clamped_secs = clamp_replay_duration_secs(window_secs);
+    let window = Duration::from_secs(u64::from(clamped_secs));
+    let max_frames = max_replay_jpeg_frames_for_secs(clamped_secs);
+    while ring.len() > max_frames {
+        ring.pop_front();
+    }
+    if let Some(latest_at) = ring.back().map(|f| f.at) {
+        while let Some(front) = ring.front() {
+            if latest_at.saturating_duration_since(front.at) > window {
+                ring.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 /// Append a frame and drop everything older than [`REPLAY_WINDOW`] before it
 /// (and anything beyond [`MAX_REPLAY_JPEG_FRAMES`]).
 pub fn push_replay_frame(
@@ -55,17 +132,7 @@ pub fn push_replay_frame(
     at: Instant,
     jpeg: Vec<u8>,
 ) {
-    ring.push_back(ReplayFrame { at, jpeg });
-    while ring.len() > MAX_REPLAY_JPEG_FRAMES {
-        ring.pop_front();
-    }
-    while let Some(front) = ring.front() {
-        if at.saturating_duration_since(front.at) > REPLAY_WINDOW {
-            ring.pop_front();
-        } else {
-            break;
-        }
-    }
+    push_replay_frame_with_window(ring, at, jpeg, DEFAULT_REPLAY_WINDOW_SECS);
 }
 
 /// Resample frames pushed at `offsets` (time since the first frame,
@@ -374,6 +441,8 @@ pub struct RecorderStatusDto {
     pub replay_retained_bytes: usize,
     /// Retained replay buffer duration in whole seconds.
     pub replay_retained_secs: u64,
+    /// Active runtime-configured rolling replay buffer duration in seconds (`5..=120`).
+    pub replay_duration_secs: u32,
     /// Configured rolling replay buffer duration ceiling in seconds.
     pub replay_max_duration_secs: u32,
 }
@@ -457,6 +526,7 @@ fn build_status_dto(
     session: &RecorderSession,
     replay: &ReplayBuffer,
     live: &LiveRecorderTelemetry,
+    replay_duration_secs: u32,
 ) -> RecorderStatusDto {
     let (state, width, height) = match session {
         RecorderSession::Idle { last_config } => {
@@ -511,6 +581,7 @@ fn build_status_dto(
         replay_packet_count,
         replay_retained_bytes,
         replay_retained_secs,
+        replay_duration_secs,
         replay_max_duration_secs: replay.max_duration_secs(),
     }
 }
@@ -694,7 +765,13 @@ pub fn start_recording_to_dir_with_options_impl(
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    Ok(build_status_dto(&session_guard, &replay_guard, &live))
+    let duration_secs = app.replay_duration_secs.load(Ordering::Relaxed);
+    Ok(build_status_dto(
+        &session_guard,
+        &replay_guard,
+        &live,
+        duration_secs,
+    ))
 }
 
 /// Inner implementation for [`start_recording`], optionally backing the session
@@ -810,7 +887,13 @@ pub fn stop_recording_impl(app: &AppState) -> Result<RecorderStatusDto, String> 
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    Ok(build_status_dto(&session_guard, &replay_guard, &live))
+    let duration_secs = app.replay_duration_secs.load(Ordering::Relaxed);
+    Ok(build_status_dto(
+        &session_guard,
+        &replay_guard,
+        &live,
+        duration_secs,
+    ))
 }
 
 /// Inner implementation for [`get_recorder_status`].
@@ -830,7 +913,13 @@ pub fn get_recorder_status_impl(app: &AppState) -> Result<RecorderStatusDto, Str
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    Ok(build_status_dto(&session_guard, &replay_guard, &live))
+    let duration_secs = app.replay_duration_secs.load(Ordering::Relaxed);
+    Ok(build_status_dto(
+        &session_guard,
+        &replay_guard,
+        &live,
+        duration_secs,
+    ))
 }
 
 /// Inner implementation for [`save_replay_buffer`].
@@ -1109,7 +1198,13 @@ pub fn push_recorder_packet_impl(
         };
         collect_live_telemetry(&session_guard, Some(&ring_guard))
     };
-    Ok(build_status_dto(&session_guard, &replay_guard, &live))
+    let duration_secs = app.replay_duration_secs.load(Ordering::Relaxed);
+    Ok(build_status_dto(
+        &session_guard,
+        &replay_guard,
+        &live,
+        duration_secs,
+    ))
 }
 
 /// Push an encoded video frame into the live fMP4 recorder and rolling replay buffer.
@@ -1194,11 +1289,12 @@ pub fn push_recorder_jpeg_frame_impl(app: &AppState, jpeg_bytes: &[u8]) -> Resul
     }
     // Always retain the latest frames in the rolling replay ring buffer.
     {
+        let window_secs = app.replay_duration_secs.load(Ordering::Relaxed);
         let mut ring = match app.replay_jpeg_ring.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        push_replay_frame(&mut ring, Instant::now(), jpeg_bytes.to_vec());
+        push_replay_frame_with_window(&mut ring, Instant::now(), jpeg_bytes.to_vec(), window_secs);
     }
 
     let mut session_guard = match app.recorder_session.lock() {
@@ -1256,6 +1352,43 @@ pub fn push_recorder_jpeg_frame(
             Err("push_recorder_jpeg_frame requires raw binary Uint8Array/ArrayBuffer body".into())
         }
     }
+}
+
+/// Inner implementation for [`set_replay_buffer_duration`].
+///
+/// Updates the runtime rolling replay duration (`5..=120` s; typical presets
+/// `15`, `30`, `60` s) across the JPEG replay ring, the fMP4 `ReplayBuffer`,
+/// and the broadcast-audio replay window, pruning any excess history in place.
+pub fn set_replay_buffer_duration_impl(app: &AppState, duration_secs: u32) -> Result<u32, String> {
+    let clamped = clamp_replay_duration_secs(duration_secs);
+    app.replay_duration_secs.store(clamped, Ordering::Relaxed);
+    {
+        let mut replay = match app.replay_buffer.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        replay.set_max_duration_secs(clamped);
+    }
+    {
+        let mut ring = match app.replay_jpeg_ring.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        prune_replay_jpeg_ring(&mut ring, clamped);
+    }
+    app.broadcast_audio.set_replay_duration_secs(clamped);
+    Ok(clamped)
+}
+
+/// Set the rolling replay buffer duration in seconds (clamped to `5..=120` s;
+/// typical operator presets are `15`, `30`, or `60` s) and return the effective
+/// clamped duration.
+#[tauri::command]
+pub fn set_replay_buffer_duration(
+    app_state: State<'_, AppState>,
+    duration_secs: u32,
+) -> Result<u32, String> {
+    set_replay_buffer_duration_impl(app_state.inner(), duration_secs)
 }
 
 /// Flush the rolling replay buffer into a standalone playable Fragmented MP4 file.
@@ -1730,5 +1863,80 @@ mod tests {
         assert!(high_vt.windows(2).any(|w| w == ["-q:v", "35"]));
         let high_x264 = recording_output_args_for_encoder(path, &high_crf_only, "libx264");
         assert!(high_x264.windows(2).any(|w| w == ["-crf", "35"]));
+    }
+
+    #[test]
+    fn configurable_replay_duration_prunes_jpeg_and_fmp4_rings_and_clamps_bounds() {
+        let app = AppState::new();
+        let initial = get_recorder_status_impl(&app).expect("initial status");
+        assert_eq!(initial.replay_duration_secs, 15);
+        assert_eq!(initial.replay_max_duration_secs, 15);
+
+        // Clamping: below 5 -> 5, above 120 -> 120, presets 30 / 60 pass through.
+        assert_eq!(set_replay_buffer_duration_impl(&app, 1).unwrap(), 5);
+        assert_eq!(set_replay_buffer_duration_impl(&app, 999).unwrap(), 120);
+        assert_eq!(set_replay_buffer_duration_impl(&app, 60).unwrap(), 60);
+
+        // Push 50 seconds of JPEG frames at 2 fps (101 frames spanning 0..=50 s) under 60 s cap.
+        let t0 = std::time::Instant::now();
+        {
+            let mut ring = app.replay_jpeg_ring.lock().unwrap();
+            let window_secs = app.replay_duration_secs.load(Ordering::Relaxed);
+            for i in 0..=100u64 {
+                push_replay_frame_with_window(
+                    &mut ring,
+                    t0 + Duration::from_millis(i * 500),
+                    vec![0xFF, 0xD8, 0xFF, 0xD9],
+                    window_secs,
+                );
+            }
+            let span = ring.back().unwrap().at - ring.front().unwrap().at;
+            assert_eq!(span, Duration::from_secs(50));
+            assert_eq!(ring.len(), 101);
+        }
+
+        // Shrinking to 30 s immediately prunes the JPEG ring to 30 s.
+        assert_eq!(set_replay_buffer_duration_impl(&app, 30).unwrap(), 30);
+        {
+            let ring = app.replay_jpeg_ring.lock().unwrap();
+            let span = ring.back().unwrap().at - ring.front().unwrap().at;
+            assert_eq!(span, Duration::from_secs(30));
+            assert_eq!(ring.len(), 61);
+        }
+
+        // Shrinking to 15 s prunes further to 15 s and updates status snapshot.
+        assert_eq!(set_replay_buffer_duration_impl(&app, 15).unwrap(), 15);
+        {
+            let ring = app.replay_jpeg_ring.lock().unwrap();
+            let span = ring.back().unwrap().at - ring.front().unwrap().at;
+            assert_eq!(span, Duration::from_secs(15));
+            assert_eq!(ring.len(), 31);
+        }
+        let status = get_recorder_status_impl(&app).expect("updated status");
+        assert_eq!(status.replay_duration_secs, 15);
+        assert_eq!(status.replay_max_duration_secs, 15);
+
+        // Verify fMP4 ReplayBuffer also evicts GOPs when duration shrinks.
+        assert_eq!(set_replay_buffer_duration_impl(&app, 30).unwrap(), 30);
+        {
+            let mut replay = app.replay_buffer.lock().unwrap();
+            // 20 one-second keyframes (90_000 ticks each = 20 s total).
+            for sec in 0..20u64 {
+                replay.push_packet(EncodedPacket {
+                    pts_90khz: sec * 90_000,
+                    dts_90khz: sec * 90_000,
+                    duration_90khz: 90_000,
+                    is_keyframe: true,
+                    data: vec![0x00, 0x00, 0x00, 0x04, 0x65, 0x88, 0x84, 0x21],
+                });
+            }
+            assert_eq!(replay.gop_count(), 20);
+        }
+        assert_eq!(set_replay_buffer_duration_impl(&app, 10).unwrap(), 10);
+        {
+            let replay = app.replay_buffer.lock().unwrap();
+            assert_eq!(replay.gop_count(), 10);
+            assert_eq!(replay.max_duration_secs(), 10);
+        }
     }
 }

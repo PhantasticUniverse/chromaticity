@@ -246,8 +246,8 @@ pub use mixer::{
 pub use pcm_tap::{BROADCAST_RATE_HZ, PcmTap, PcmTapStats};
 pub use runtime::{AudioInputGainHandle, AudioThresholdHandle, apply_noise_gate};
 pub use spectrum::{
-    BpmEstimate, FusedBpmEstimator, SPECTRUM_BANDS_48, SPECTRUM_BANDS_64, compute_log_spectrum_64,
-    downsample_64_to_48,
+    BpmEstimate, FusedBpmEstimator, SPECTRUM_BANDS_48, SPECTRUM_BANDS_64, WAVEFORM_SAMPLES_64,
+    compute_log_spectrum_64, compute_waveform_64, downsample_64_to_48,
 };
 pub use uniforms::{
     AudioAxisAvailability, AudioUniformSnapshot, SynAudioEnvelopeBank, SynAudioEnvelopes,
@@ -275,6 +275,8 @@ pub struct ExtendedAudioFrame {
     pub four_band_energy: [f32; 4],
     /// 64-band log-spaced FFT spectrum over `20 Hz ..= 20 kHz`, dB-compressed into `[0.0, 1.0]`.
     pub spectrum_64: [f32; SPECTRUM_BANDS_64],
+    /// 64 evenly subsampled mono time-domain waveform samples clamped to `[-1.0, 1.0]`.
+    pub waveform_64: [f32; WAVEFORM_SAMPLES_64],
     /// Area-weighted 48-bar downsampled spectrum for visualiser widgets.
     pub spectrum_48: [f32; SPECTRUM_BANDS_48],
     /// Half-wave rectified spectral-flux onset strength in `[0.0, 1.0]`.
@@ -293,6 +295,7 @@ impl Default for ExtendedAudioFrame {
             agc: AgcOutput::default(),
             four_band_energy: [0.0; 4],
             spectrum_64: [0.0; SPECTRUM_BANDS_64],
+            waveform_64: [0.0; WAVEFORM_SAMPLES_64],
             spectrum_48: [0.0; SPECTRUM_BANDS_48],
             onset_strength: 0.0,
             bpm_estimate: BpmEstimate::default(),
@@ -428,6 +431,7 @@ impl AudioMeterEngine {
         let agc = self.agc.observe(uniform_snapshot.rms);
 
         let spectrum_64 = compute_log_spectrum_64(analysis_frame.samples(), sample_rate_hz as f32);
+        let waveform_64 = compute_waveform_64(analysis_frame.samples());
         let spectrum_48 = downsample_64_to_48(&spectrum_64);
         let four_band_energy = aggregate_four_bands(&spectrum_64);
 
@@ -477,6 +481,7 @@ impl AudioMeterEngine {
             agc,
             four_band_energy,
             spectrum_64,
+            waveform_64,
             spectrum_48,
             onset_strength,
             bpm_estimate,
@@ -850,5 +855,38 @@ mod meter_engine_pins {
         engine.reset();
         assert_eq!(engine.latest().bpm_estimate.confidence, 0.0);
         assert_eq!(engine.latest().spectrum_64, [0.0; SPECTRUM_BANDS_64]);
+        assert_eq!(engine.latest().waveform_64, [0.0; WAVEFORM_SAMPLES_64]);
+    }
+
+    #[test]
+    fn audio_meter_engine_populates_waveform_64_on_sine_and_dc_and_zeros_on_silence() {
+        let mut engine = AudioMeterEngine::new();
+        let sr = frame::DEFAULT_SAMPLE_RATE_HZ;
+
+        // Silence produces all-zero waveform_64.
+        let silent = engine.process_pcm(sr, 1, &[0.0; 1024]);
+        assert_eq!(silent.waveform_64, [0.0; WAVEFORM_SAMPLES_64]);
+
+        // Constant DC waveform populates every bin with the DC level.
+        let dc = engine.process_pcm(sr, 1, &[0.625; 1024]);
+        for (i, &v) in dc.waveform_64.iter().enumerate() {
+            assert!(
+                (v - 0.625).abs() < 1e-5,
+                "DC waveform[{i}] expected 0.625, got {v}"
+            );
+        }
+
+        // Known sine wave is captured accurately in [-1.0, 1.0].
+        let sine: Vec<f32> = (0..1024)
+            .map(|n| 0.8 * (TAU * 2.0 * n as f32 / 1024.0).sin())
+            .collect();
+        let out = engine.process_pcm(sr, 1, &sine);
+        for (i, &v) in out.waveform_64.iter().enumerate() {
+            let expected = 0.8 * (TAU * 2.0 * (i * 16) as f32 / 1024.0).sin();
+            assert!(
+                (v - expected).abs() < 1e-5,
+                "sine waveform[{i}] expected {expected}, got {v}"
+            );
+        }
     }
 }

@@ -52,6 +52,58 @@ const MAX_TAPS: u32 = 16;
 /// Uniform block stride (wgpu's minimum dynamic-offset alignment).
 const UNIFORM_STRIDE: u64 = 256;
 
+/// Studio Mode A/B transition shader mode for [`ProgramCompositor::composite_transition`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TransitionMode {
+    /// Linear alpha crossfade between outgoing A and incoming B.
+    #[default]
+    Dissolve,
+    /// Incoming B reveals left-to-right across `uv.x < progress` with a 2% soft edge.
+    WipeLeft,
+    /// Incoming B reveals right-to-left across `uv.x > 1.0 - progress` with a 2% soft edge.
+    WipeRight,
+    /// Incoming B reveals bottom-to-top across `uv.y > 1.0 - progress` with a 2% soft edge.
+    WipeUp,
+    /// Incoming B reveals top-to-bottom across `uv.y < progress` with a 2% soft edge.
+    WipeDown,
+    /// Incoming B slides in from the right, pushing outgoing A left.
+    SlideLeft,
+    /// Incoming B slides in from the left, pushing outgoing A right.
+    SlideRight,
+}
+
+impl TransitionMode {
+    /// Numeric WGSL shader discriminant for [`DISSOLVE_WGSL`].
+    #[must_use]
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::Dissolve => 0,
+            Self::WipeLeft => 1,
+            Self::WipeRight => 2,
+            Self::WipeUp => 3,
+            Self::WipeDown => 4,
+            Self::SlideLeft => 5,
+            Self::SlideRight => 6,
+        }
+    }
+
+    /// Parse a case-insensitive kebab-case, snake_case, or compact transition mode name.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        let normalized = name.trim().to_ascii_lowercase();
+        Some(match normalized.as_str() {
+            "dissolve" | "crossfade" | "fade" => Self::Dissolve,
+            "wipe-left" | "wipe_left" | "wipeleft" => Self::WipeLeft,
+            "wipe-right" | "wipe_right" | "wiperight" => Self::WipeRight,
+            "wipe-up" | "wipe_up" | "wipeup" => Self::WipeUp,
+            "wipe-down" | "wipe_down" | "wipedown" => Self::WipeDown,
+            "slide-left" | "slide_left" | "slideleft" => Self::SlideLeft,
+            "slide-right" | "slide_right" | "slideright" => Self::SlideRight,
+            _ => return None,
+        })
+    }
+}
+
 /// How a layer combines with what is below it (Canvas2D composite
 /// operations; Mix's chroma key draws `Normal`, its luma key `Lighten`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -957,12 +1009,7 @@ impl ProgramCompositor {
     /// True GPU A/B crossfade dissolve between `outgoing_layers` (scene A) and
     /// `incoming_layers` (scene B) at blend factor `mix_t` (`0.0` = A, `1.0` = B).
     ///
-    /// When `mix_t <= 0.0`, composites `outgoing_layers` directly.
-    /// When `mix_t >= 1.0`, composites `incoming_layers` directly.
-    /// When `0.0 < mix_t < 1.0`, renders `outgoing_layers` into cached offscreen
-    /// texture A and `incoming_layers` into cached offscreen texture B, then
-    /// runs a fullscreen WGSL crossfade pass outputting `mix(texA, texB, mix_t)`
-    /// into the returned `Rgba8Unorm` target texture.
+    /// Delegates to [`Self::composite_transition`] with [`TransitionMode::Dissolve`].
     ///
     /// # Errors
     ///
@@ -977,10 +1024,44 @@ impl ProgramCompositor {
         incoming_layers: &[ProgramLayer<'_>],
         mix_t: f32,
     ) -> Result<&wgpu::Texture, RenderError> {
-        if !mix_t.is_finite() || mix_t <= 0.0 {
+        self.composite_transition(
+            renderer,
+            size,
+            outgoing_layers,
+            incoming_layers,
+            mix_t,
+            TransitionMode::Dissolve,
+        )
+    }
+
+    /// True GPU A/B transition between `outgoing_layers` (scene A) and
+    /// `incoming_layers` (scene B) at `progress` (`0.0` = A, `1.0` = B) using
+    /// `mode` (dissolve, directional wipe, or horizontal slide).
+    ///
+    /// When `progress <= 0.0` (or non-finite), composites `outgoing_layers` directly.
+    /// When `progress >= 1.0`, composites `incoming_layers` directly.
+    /// When `0.0 < progress < 1.0`, renders `outgoing_layers` into cached offscreen
+    /// texture A and `incoming_layers` into cached offscreen texture B, then
+    /// runs a fullscreen WGSL transition pass into the returned `Rgba8Unorm` target.
+    ///
+    /// # Errors
+    ///
+    /// [`RenderError::TargetSizeInvalid`] for a zero size;
+    /// [`RenderError::Compositor`] if either stack exceeds
+    /// [`MAX_PROGRAM_LAYERS`] or uses an sRGB-format texture.
+    pub fn composite_transition(
+        &mut self,
+        renderer: &MultipassRenderer,
+        size: (u32, u32),
+        outgoing_layers: &[ProgramLayer<'_>],
+        incoming_layers: &[ProgramLayer<'_>],
+        progress: f32,
+        mode: TransitionMode,
+    ) -> Result<&wgpu::Texture, RenderError> {
+        if !progress.is_finite() || progress <= 0.0 {
             return self.composite(renderer, size, outgoing_layers);
         }
-        if mix_t >= 1.0 {
+        if progress >= 1.0 {
             return self.composite(renderer, size, incoming_layers);
         }
         Self::validate_layers(size, outgoing_layers)?;
@@ -999,12 +1080,13 @@ impl ProgramCompositor {
         let Some(targets) = self.targets.as_ref() else {
             return Err(RenderError::TargetSizeInvalid(size));
         };
-        let uniform_data = [mix_t, 0.0_f32, 0.0, 0.0];
-        queue.write_buffer(
-            &self.dissolve_uniform,
-            0,
-            bytemuck::cast_slice(&uniform_data),
-        );
+        let uniform_data = DissolveUniform {
+            mix_t: progress,
+            mode: mode.code(),
+            _pad1: 0,
+            _pad2: 0,
+        };
+        queue.write_buffer(&self.dissolve_uniform, 0, bytemuck::bytes_of(&uniform_data));
 
         let view_a = dissolve_targets[0].create_view(&wgpu::TextureViewDescriptor::default());
         let view_b = dissolve_targets[1].create_view(&wgpu::TextureViewDescriptor::default());
@@ -1055,8 +1137,18 @@ impl ProgramCompositor {
     }
 }
 
-/// Bytes of the A/B dissolve uniform block (`vec4<f32>`).
-const DISSOLVE_UNIFORM_BYTES: usize = 16;
+/// Uniform payload for [`DISSOLVE_WGSL`] (16 bytes, std140-aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct DissolveUniform {
+    mix_t: f32,
+    mode: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+/// Bytes of the A/B transition uniform block (`16` bytes).
+const DISSOLVE_UNIFORM_BYTES: usize = std::mem::size_of::<DissolveUniform>();
 
 /// Bytes of one layer's uniform block (12 `vec4<f32>`).
 const UNIFORM_BYTES: usize = 12 * 16;
@@ -1464,9 +1556,9 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 const DISSOLVE_WGSL: &str = r"
 struct DissolveParams {
     mix_t: f32,
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
+    mode: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 @group(0) @binding(0) var<uniform> d: DissolveParams;
@@ -1480,12 +1572,80 @@ fn vs_dissolve(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(x, y, 0.0, 1.0);
 }
 
+fn load_clamped(tex: texture_2d<f32>, pix: vec2<i32>, max_coord: vec2<i32>) -> vec4<f32> {
+    return textureLoad(tex, clamp(pix, vec2<i32>(0), max_coord), 0);
+}
+
 @fragment
 fn fs_dissolve(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let pix = vec2<i32>(frag.xy);
-    let ca = textureLoad(tex_a, pix, 0);
-    let cb = textureLoad(tex_b, pix, 0);
-    return vec4<f32>(mix(ca.rgb, cb.rgb, d.mix_t), 1.0);
+    let size_i = vec2<i32>(textureDimensions(tex_a));
+    let max_coord = max(size_i - vec2<i32>(1), vec2<i32>(0));
+    let dims = max(vec2<f32>(size_i), vec2<f32>(1.0));
+    let pix = clamp(vec2<i32>(frag.xy), vec2<i32>(0), max_coord);
+    let uv = frag.xy / dims;
+    let t = clamp(d.mix_t, 0.0, 1.0);
+    let edge = 0.02;
+
+    switch d.mode {
+        // 1: WipeLeft — B reveals left-to-right across uv.x < t (2% soft edge).
+        case 1u: {
+            let ca = textureLoad(tex_a, pix, 0);
+            let cb = textureLoad(tex_b, pix, 0);
+            let f = 1.0 - smoothstep(t - edge, t + edge, uv.x);
+            return vec4<f32>(mix(ca.rgb, cb.rgb, f), 1.0);
+        }
+        // 2: WipeRight — B reveals right-to-left across uv.x > 1.0 - t.
+        case 2u: {
+            let ca = textureLoad(tex_a, pix, 0);
+            let cb = textureLoad(tex_b, pix, 0);
+            let f = smoothstep((1.0 - t) - edge, (1.0 - t) + edge, uv.x);
+            return vec4<f32>(mix(ca.rgb, cb.rgb, f), 1.0);
+        }
+        // 3: WipeUp — B reveals bottom-to-top across uv.y > 1.0 - t.
+        case 3u: {
+            let ca = textureLoad(tex_a, pix, 0);
+            let cb = textureLoad(tex_b, pix, 0);
+            let f = smoothstep((1.0 - t) - edge, (1.0 - t) + edge, uv.y);
+            return vec4<f32>(mix(ca.rgb, cb.rgb, f), 1.0);
+        }
+        // 4: WipeDown — B reveals top-to-bottom across uv.y < t.
+        case 4u: {
+            let ca = textureLoad(tex_a, pix, 0);
+            let cb = textureLoad(tex_b, pix, 0);
+            let f = 1.0 - smoothstep(t - edge, t + edge, uv.y);
+            return vec4<f32>(mix(ca.rgb, cb.rgb, f), 1.0);
+        }
+        // 5: SlideLeft — B slides in from right pushing A left.
+        case 5u: {
+            let split = 1.0 - t;
+            if (uv.x < split) {
+                let sx = i32(floor((uv.x + t) * dims.x));
+                let ca = load_clamped(tex_a, vec2<i32>(sx, pix.y), max_coord);
+                return vec4<f32>(ca.rgb, 1.0);
+            }
+            let sx = i32(floor((uv.x - split) * dims.x));
+            let cb = load_clamped(tex_b, vec2<i32>(sx, pix.y), max_coord);
+            return vec4<f32>(cb.rgb, 1.0);
+        }
+        // 6: SlideRight — B slides in from left pushing A right.
+        case 6u: {
+            let split = t;
+            if (uv.x < split) {
+                let sx = i32(floor((uv.x + (1.0 - t)) * dims.x));
+                let cb = load_clamped(tex_b, vec2<i32>(sx, pix.y), max_coord);
+                return vec4<f32>(cb.rgb, 1.0);
+            }
+            let sx = i32(floor((uv.x - t) * dims.x));
+            let ca = load_clamped(tex_a, vec2<i32>(sx, pix.y), max_coord);
+            return vec4<f32>(ca.rgb, 1.0);
+        }
+        // 0 (default): Dissolve — linear RGB crossfade.
+        default: {
+            let ca = textureLoad(tex_a, pix, 0);
+            let cb = textureLoad(tex_b, pix, 0);
+            return vec4<f32>(mix(ca.rgb, cb.rgb, t), 1.0);
+        }
+    }
 }
 ";
 
@@ -1639,5 +1799,175 @@ mod tests {
             .expect("t=1 dissolve");
         let one_rgba = read_texture_rgba8(&renderer, out_one).expect("readback t=1");
         assert_eq!(&one_rgba[center..center + 4], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn transition_mode_from_name_parses_all_variants() {
+        use super::TransitionMode;
+        assert_eq!(
+            TransitionMode::from_name("dissolve"),
+            Some(TransitionMode::Dissolve)
+        );
+        assert_eq!(
+            TransitionMode::from_name("wipe-left"),
+            Some(TransitionMode::WipeLeft)
+        );
+        assert_eq!(
+            TransitionMode::from_name("WIPE_RIGHT"),
+            Some(TransitionMode::WipeRight)
+        );
+        assert_eq!(
+            TransitionMode::from_name("wipe-up"),
+            Some(TransitionMode::WipeUp)
+        );
+        assert_eq!(
+            TransitionMode::from_name("wipe-down"),
+            Some(TransitionMode::WipeDown)
+        );
+        assert_eq!(
+            TransitionMode::from_name("slide-left"),
+            Some(TransitionMode::SlideLeft)
+        );
+        assert_eq!(
+            TransitionMode::from_name("slide_right"),
+            Some(TransitionMode::SlideRight)
+        );
+        assert_eq!(TransitionMode::from_name("unknown-mode"), None);
+    }
+
+    #[test]
+    fn composite_transition_wipe_and_slide_differ_from_dissolve_and_match_halves() {
+        use super::TransitionMode;
+        let Ok(renderer) = MultipassRenderer::new() else {
+            return; // headless host without GPU
+        };
+        let size = (32, 32);
+        let mut compositor = ProgramCompositor::new(&renderer);
+        let red = solid_texture(&renderer, size, [255, 0, 0, 255]);
+        let blue = solid_texture(&renderer, size, [0, 0, 255, 255]);
+        let layer_a = [ProgramLayer {
+            source: &red,
+            params: ProgramLayerParams::default(),
+        }];
+        let layer_b = [ProgramLayer {
+            source: &blue,
+            params: ProgramLayerParams::default(),
+        }];
+        let px_at = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let idx = (y * size.0 + x) as usize * 4;
+            [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
+        };
+
+        // Dissolve baseline at t = 0.5: both left and right halves are purple.
+        let dissolve_out = compositor
+            .composite_transition(
+                &renderer,
+                size,
+                &layer_a,
+                &layer_b,
+                0.5,
+                TransitionMode::Dissolve,
+            )
+            .expect("dissolve");
+        let dissolve_rgba = read_texture_rgba8(&renderer, dissolve_out).expect("readback dissolve");
+
+        // WipeLeft at t = 0.5: left quarter is B (blue), right quarter is A (red).
+        let wipe_left_out = compositor
+            .composite_transition(
+                &renderer,
+                size,
+                &layer_a,
+                &layer_b,
+                0.5,
+                TransitionMode::WipeLeft,
+            )
+            .expect("wipe-left");
+        let wipe_left_rgba =
+            read_texture_rgba8(&renderer, wipe_left_out).expect("readback wipe-left");
+        assert_ne!(wipe_left_rgba, dissolve_rgba);
+        assert_eq!(px_at(&wipe_left_rgba, 4, 16), [0, 0, 255, 255]);
+        assert_eq!(px_at(&wipe_left_rgba, 27, 16), [255, 0, 0, 255]);
+
+        // WipeRight at t = 0.5: left quarter is A (red), right quarter is B (blue).
+        let wipe_right_out = compositor
+            .composite_transition(
+                &renderer,
+                size,
+                &layer_a,
+                &layer_b,
+                0.5,
+                TransitionMode::WipeRight,
+            )
+            .expect("wipe-right");
+        let wipe_right_rgba =
+            read_texture_rgba8(&renderer, wipe_right_out).expect("readback wipe-right");
+        assert_eq!(px_at(&wipe_right_rgba, 4, 16), [255, 0, 0, 255]);
+        assert_eq!(px_at(&wipe_right_rgba, 27, 16), [0, 0, 255, 255]);
+
+        // WipeUp at t = 0.5: bottom quarter is B (blue), top quarter is A (red).
+        let wipe_up_out = compositor
+            .composite_transition(
+                &renderer,
+                size,
+                &layer_a,
+                &layer_b,
+                0.5,
+                TransitionMode::WipeUp,
+            )
+            .expect("wipe-up");
+        let wipe_up_rgba = read_texture_rgba8(&renderer, wipe_up_out).expect("readback wipe-up");
+        assert_eq!(px_at(&wipe_up_rgba, 16, 4), [255, 0, 0, 255]);
+        assert_eq!(px_at(&wipe_up_rgba, 16, 27), [0, 0, 255, 255]);
+
+        // WipeDown at t = 0.5: top quarter is B (blue), bottom quarter is A (red).
+        let wipe_down_out = compositor
+            .composite_transition(
+                &renderer,
+                size,
+                &layer_a,
+                &layer_b,
+                0.5,
+                TransitionMode::WipeDown,
+            )
+            .expect("wipe-down");
+        let wipe_down_rgba =
+            read_texture_rgba8(&renderer, wipe_down_out).expect("readback wipe-down");
+        assert_eq!(px_at(&wipe_down_rgba, 16, 4), [0, 0, 255, 255]);
+        assert_eq!(px_at(&wipe_down_rgba, 16, 27), [255, 0, 0, 255]);
+
+        // SlideLeft at t = 0.5: B slides in from right pushing A left ->
+        // left quarter is A (red), right quarter is B (blue).
+        let slide_left_out = compositor
+            .composite_transition(
+                &renderer,
+                size,
+                &layer_a,
+                &layer_b,
+                0.5,
+                TransitionMode::SlideLeft,
+            )
+            .expect("slide-left");
+        let slide_left_rgba =
+            read_texture_rgba8(&renderer, slide_left_out).expect("readback slide-left");
+        assert_ne!(slide_left_rgba, dissolve_rgba);
+        assert_eq!(px_at(&slide_left_rgba, 4, 16), [255, 0, 0, 255]);
+        assert_eq!(px_at(&slide_left_rgba, 27, 16), [0, 0, 255, 255]);
+
+        // SlideRight at t = 0.5: B slides in from left pushing A right ->
+        // left quarter is B (blue), right quarter is A (red).
+        let slide_right_out = compositor
+            .composite_transition(
+                &renderer,
+                size,
+                &layer_a,
+                &layer_b,
+                0.5,
+                TransitionMode::SlideRight,
+            )
+            .expect("slide-right");
+        let slide_right_rgba =
+            read_texture_rgba8(&renderer, slide_right_out).expect("readback slide-right");
+        assert_eq!(px_at(&slide_right_rgba, 4, 16), [0, 0, 255, 255]);
+        assert_eq!(px_at(&slide_right_rgba, 27, 16), [255, 0, 0, 255]);
     }
 }

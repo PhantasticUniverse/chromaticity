@@ -459,6 +459,16 @@ impl ReplayBuffer {
         self.max_duration_secs
     }
 
+    /// Updates the rolling replay duration ceiling (clamped to `5..=300` s),
+    /// immediately evicting any oldest whole GOPs that exceed the new ceiling,
+    /// and returns the effective clamped duration in seconds.
+    pub fn set_max_duration_secs(&mut self, max_duration_secs: u32) -> u32 {
+        self.max_duration_secs =
+            max_duration_secs.clamp(MIN_REPLAY_DURATION_SECS, MAX_REPLAY_DURATION_SECS);
+        self.evict_excess();
+        self.max_duration_secs
+    }
+
     /// Returns the configured memory cap in bytes.
     #[must_use]
     pub const fn max_bytes(&self) -> usize {

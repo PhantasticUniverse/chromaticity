@@ -24,9 +24,9 @@ use chromaticity_ui_bridge::{
     LiveSourcesSettingsPayload, LoadedScenePayload, MidiDeviceKindPayload, MidiDevicePayload,
     MidiLearnEventPayload, MidiLearnKindPayload, OscDirectionPayload, OscHealthSnapshot,
     OscHealthState, OscRouteFamilyPayload, OscRoutePayload, OscSettingsPayload, PresetId,
-    ResumeStatusPayload, SceneCard, SceneSource, SettingsPayload, SnapSlotId,
+    ResumeStatusPayload, SavedPresetSlot, SceneCard, SceneSource, SettingsPayload, SnapSlotId,
     StorageSettingsPayload, SyphonOutputStatusPayload, SyphonServerPayload, TempoSettingsPayload,
-    ThemePayload,
+    ThemePayload, TransitionMode,
 };
 use std::path::PathBuf;
 use ts_rs::TS;
@@ -98,4 +98,6 @@ fn export_bindings_to_frontend_tree() {
     OscDirectionPayload::export_all_to(&out_dir).expect("export OscDirectionPayload bindings");
     OscRouteFamilyPayload::export_all_to(&out_dir).expect("export OscRouteFamilyPayload bindings");
     OscRoutePayload::export_all_to(&out_dir).expect("export OscRoutePayload bindings");
+    TransitionMode::export_all_to(&out_dir).expect("export TransitionMode bindings");
+    SavedPresetSlot::export_all_to(&out_dir).expect("export SavedPresetSlot bindings");
 }

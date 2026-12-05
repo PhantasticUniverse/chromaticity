@@ -470,6 +470,10 @@ fn run(
                     Some(bins) => gpu.set_spectrum_64(bins),
                     None => gpu.clear_spectrum_64(),
                 }
+                match inputs.waveform_64 {
+                    Some(samples) => gpu.set_waveform_64(&samples),
+                    None => gpu.clear_waveform_64(),
+                }
                 gpu.set_script_uniforms(inputs.script_uniforms.clone());
                 gpu.sync_media(media_seq, media_frame.as_deref())
                     .and_then(|()| {

@@ -585,6 +585,18 @@ impl MultipassRenderer {
         self.media.upload_spectrum(&self.queue, bins);
     }
 
+    /// Upload 64 normalized FFT spectrum bins (`[0.0, 1.0]` → R) and 64
+    /// time-domain waveform samples (`[-1.0, 1.0]` → G, `0.0` → `128`) into
+    /// the shared `64 × 1` `chroma_Spectrum` GPU texture (bind group 1, bindings 3..4).
+    pub fn upload_spectrum_and_waveform(
+        &self,
+        bins: &[f32; crate::media_input::SPECTRUM_TEX_WIDTH as usize],
+        waveform: &[f32; crate::media_input::SPECTRUM_TEX_WIDTH as usize],
+    ) {
+        self.media
+            .upload_spectrum_and_waveform(&self.queue, bins, waveform);
+    }
+
     /// Upload 16 custom `script.js` scalar uniform floats into the shared
     /// `chroma_ScriptUniform0..3` std140 UBO (bind group 1, binding 5).
     pub fn upload_script_uniforms(&self, values: &[f32; crate::media_input::SCRIPT_UNIFORM_SLOTS]) {

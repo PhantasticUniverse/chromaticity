@@ -1657,17 +1657,21 @@ fn dto_to_program_layer_input(
 }
 
 /// Serializable Mix program specification supporting optional Studio Mode
-/// GPU A/B crossfade dissolve (backward-compatible with legacy JSON).
+/// GPU A/B transition (dissolve, wipe, slide; backward-compatible with legacy JSON).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct MixProgramSpec {
     /// Active (or incoming Preview) layer stack in top-to-bottom order.
     pub layers: Vec<MixProgramLayerDto>,
-    /// Optional outgoing Program layer stack (top-to-bottom) during Studio Mode dissolve.
+    /// Optional outgoing Program layer stack (top-to-bottom) during Studio Mode transition.
     #[serde(default)]
     pub dissolve_outgoing_layers: Vec<MixProgramLayerDto>,
-    /// Crossfade progress in `0.0..=1.0` (`0.0` = outgoing A, `1.0` = incoming B).
+    /// Transition progress in `0.0..=1.0` (`0.0` = outgoing A, `1.0` = incoming B).
     #[serde(default)]
     pub dissolve_progress: f32,
+    /// Optional Studio Mode transition mode (`"dissolve"`, `"wipe-left"`,
+    /// `"wipe-right"`, `"wipe-up"`, `"wipe-down"`, `"slide-left"`, `"slide-right"`).
+    #[serde(default)]
+    pub transition_mode: Option<String>,
 }
 
 /// Synchronize the active Mix program layer stack (top-to-bottom order as stored
@@ -1690,6 +1694,7 @@ pub fn set_mix_program_spec(
     layers: Vec<MixProgramLayerDto>,
     dissolve_outgoing_layers: Option<Vec<MixProgramLayerDto>>,
     dissolve_progress: Option<f32>,
+    transition_mode: Option<String>,
 ) -> Result<Vec<String>, String> {
     use tauri::Manager;
 
@@ -1708,6 +1713,10 @@ pub fn set_mix_program_spec(
         .map(dto_to_program_layer_input)
         .collect();
     let progress = dissolve_progress.map_or(0.0, |v| clamp_finite(v, 0.0, 1.0, 0.0));
+    let parsed_mode = transition_mode
+        .as_deref()
+        .and_then(chromaticity_render::TransitionMode::from_name)
+        .unwrap_or_default();
 
     let ffmpeg_available = crate::commands::stream::resolve_ffmpeg_binary().is_some();
     let mut native_layer_ids = Vec::new();
@@ -1744,7 +1753,13 @@ pub fn set_mix_program_spec(
         }
     }
 
-    crate::program_thread::set_spec_with_dissolve(&app, inputs, outgoing_inputs, progress)?;
+    crate::program_thread::set_spec_with_transition(
+        &app,
+        inputs,
+        outgoing_inputs,
+        progress,
+        parsed_mode,
+    )?;
     Ok(native_layer_ids)
 }
 

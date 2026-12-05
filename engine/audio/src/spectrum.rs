@@ -29,6 +29,9 @@ use std::f32::consts::TAU;
 /// Number of log-spaced bands produced by [`compute_log_spectrum_64`].
 pub const SPECTRUM_BANDS_64: usize = 64;
 
+/// Number of time-domain waveform samples produced by [`compute_waveform_64`].
+pub const WAVEFORM_SAMPLES_64: usize = SPECTRUM_BANDS_64;
+
 /// Number of bars produced by [`downsample_64_to_48`] for the
 /// `AudioReactivity` widget.
 pub const SPECTRUM_BANDS_48: usize = 48;
@@ -194,6 +197,39 @@ pub fn compute_log_spectrum_64(samples: &[f32], sample_rate: f32) -> [f32; SPECT
     }
 
     bands
+}
+
+/// Evenly subsample a mono time-domain analysis window into 64 samples
+/// clamped to `[-1.0, 1.0]` for the `chroma_Spectrum` G-channel waveform.
+///
+/// - Uses the latest [`SPECTRUM_FFT_SIZE`] samples when `samples` is longer.
+/// - Returns `[0.0; 64]` when `samples` is empty.
+/// - Sanitises non-finite samples to `0.0`.
+#[must_use]
+pub fn compute_waveform_64(samples: &[f32]) -> [f32; WAVEFORM_SAMPLES_64] {
+    let mut out = [0.0_f32; WAVEFORM_SAMPLES_64];
+    if samples.is_empty() {
+        return out;
+    }
+
+    let active = if samples.len() > SPECTRUM_FFT_SIZE {
+        &samples[samples.len() - SPECTRUM_FFT_SIZE..]
+    } else {
+        samples
+    };
+    let n = active.len();
+
+    for (i, slot) in out.iter_mut().enumerate() {
+        let idx = (i * n) / WAVEFORM_SAMPLES_64;
+        let s = active[idx.min(n - 1)];
+        *slot = if s.is_finite() {
+            s.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    out
 }
 
 /// Downsample a 64-band spectrum into 48 bars for the `AudioReactivity`
@@ -757,6 +793,33 @@ mod spectrum_pins {
         assert_eq!(compute_log_spectrum_64(&[0.0; 128], 48_000.0), [0.0; 64]);
         assert_eq!(compute_log_spectrum_64(&[0.5; 1024], 0.0), [0.0; 64]);
         assert_eq!(compute_log_spectrum_64(&[0.5; 1024], f32::NAN), [0.0; 64]);
+    }
+
+    #[test]
+    fn waveform_64_captures_dc_sine_clamps_and_stays_zero_on_silence() {
+        assert_eq!(compute_waveform_64(&[]), [0.0; 64]);
+        assert_eq!(compute_waveform_64(&[0.0; 1024]), [0.0; 64]);
+
+        // DC level preserved and clamped to [-1.0, 1.0].
+        assert_eq!(compute_waveform_64(&[0.5; 1024]), [0.5; 64]);
+        assert_eq!(compute_waveform_64(&[2.5; 1024]), [1.0; 64]);
+        assert_eq!(compute_waveform_64(&[-3.0; 1024]), [-1.0; 64]);
+
+        // Non-finite samples sanitise to 0.0.
+        assert_eq!(compute_waveform_64(&[f32::NAN; 128]), [0.0; 64]);
+
+        // Two-cycle sine across 1024 samples subsamples cleanly onto 64 points.
+        let sine: Vec<f32> = (0..1024)
+            .map(|n| (TAU * 2.0 * n as f32 / 1024.0).sin())
+            .collect();
+        let wave = compute_waveform_64(&sine);
+        for (i, &v) in wave.iter().enumerate() {
+            let expected = (TAU * 2.0 * (i * 16) as f32 / 1024.0).sin();
+            assert!(
+                (v - expected).abs() < 1e-5,
+                "waveform[{i}] expected {expected}, got {v}"
+            );
+        }
     }
 
     #[test]

@@ -958,6 +958,10 @@ pub struct GpuPreviewEngine {
     /// `64 × 1` `chroma_Spectrum` GPU texture (falls back to smooth 8→64
     /// expansion of `AudioUniformSnapshot::fft_bands`).
     spectrum_64_override: Option<[f32; 64]>,
+    /// Optional explicit 64-sample time-domain waveform (`[-1.0, 1.0]`)
+    /// uploaded to the G channel of the `64 × 1` `chroma_Spectrum` GPU
+    /// texture (defaults to silence `[0.0; 64]` → `128`).
+    waveform_64_override: Option<[f32; 64]>,
     /// Current scene's custom `script.js` `setUniform` bindings and values.
     script_uniforms: ScriptUniformTable,
     envelopes: SynAudioEnvelopeBank,
@@ -997,6 +1001,7 @@ impl GpuPreviewEngine {
             renderer: None,
             media_seq_applied: 0,
             spectrum_64_override: None,
+            waveform_64_override: None,
             script_uniforms: ScriptUniformTable::default(),
             envelopes: SynAudioEnvelopeBank::new(),
             last_elapsed_secs: 0.0,
@@ -1076,6 +1081,19 @@ impl GpuPreviewEngine {
     /// the 64-texel texture from `AudioUniformSnapshot::fft_bands`.
     pub fn clear_spectrum_64(&mut self) {
         self.spectrum_64_override = None;
+    }
+
+    /// Install an explicit 64-sample time-domain waveform (`[-1.0, 1.0]`) to
+    /// be packed into the G channel of the `64 × 1` `chroma_Spectrum` GPU
+    /// texture (`0.0` encodes as `128`).
+    pub fn set_waveform_64(&mut self, samples: &[f32; 64]) {
+        self.waveform_64_override = Some(*samples);
+    }
+
+    /// Clear any explicit 64-sample waveform override and return to silence
+    /// (`[0.0; 64]` → G channel `128`).
+    pub fn clear_waveform_64(&mut self) {
+        self.waveform_64_override = None;
     }
 
     /// Update the active scene's custom `script.js` `setUniform` bindings and
@@ -1506,6 +1524,7 @@ impl GpuPreviewEngine {
             crossfade,
             renderer,
             spectrum_64_override,
+            waveform_64_override,
             script_uniforms,
             resource_dir,
             meta_pass,
@@ -1519,7 +1538,8 @@ impl GpuPreviewEngine {
 
         let spectrum_bins =
             spectrum_64_override.unwrap_or_else(|| expand_fft8_to_spectrum64(&audio.fft_bands));
-        renderer.upload_spectrum(&spectrum_bins);
+        let waveform_samples = waveform_64_override.unwrap_or([0.0; 64]);
+        renderer.upload_spectrum_and_waveform(&spectrum_bins, &waveform_samples);
         renderer.upload_script_uniforms(&script_uniforms.values);
 
         let Some(active_fade) = fade.as_mut() else {
@@ -1690,6 +1710,7 @@ pub(crate) fn render_slot_visit<R>(
     frame: u64,
     audio: &AudioUniformSnapshot,
     spectrum_64: Option<[f32; 64]>,
+    waveform_64: Option<[f32; 64]>,
     controls: ShaderControls,
     script_uniforms: &ScriptUniformTable,
     bpm_override: &BpmOverrideState,
@@ -1699,7 +1720,8 @@ pub(crate) fn render_slot_visit<R>(
 ) -> Result<R, String> {
     let mut no_meta = None;
     let spectrum_bins = spectrum_64.unwrap_or_else(|| expand_fft8_to_spectrum64(&audio.fft_bands));
-    renderer.upload_spectrum(&spectrum_bins);
+    let waveform_samples = waveform_64.unwrap_or([0.0; 64]);
+    renderer.upload_spectrum_and_waveform(&spectrum_bins, &waveform_samples);
     renderer.upload_script_uniforms(&script_uniforms.values);
     render_slot(
         slot,
@@ -4040,6 +4062,7 @@ void main() {
             1,
             &audio,
             Some(live_bins),
+            None,
             [0.5; MAX_SHADER_CONTROLS],
             &script_uniforms,
             &bpm,
@@ -4059,6 +4082,86 @@ void main() {
             (123..=132).contains(&rgba[1]),
             "live spectrum_64 bin 52=0.5 must render ~128 green channel, got {}",
             rgba[1]
+        );
+    }
+
+    #[test]
+    fn chroma_spectrum_g_channel_packs_live_waveform_64_and_resets_to_mid_on_clear() {
+        let shader = r#"
+#version 450
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 fragColor;
+
+layout(set = 0, binding = 0) uniform Uniforms {
+    vec4 chroma_Time;
+    vec4 chroma_Resolution;
+    vec4 chroma_BPM;
+    vec4 chroma_AudioRMS;
+    vec4 chroma_AudioPeak;
+    float chroma_AudioFFT[8];
+    vec4 chroma_Ctrl0;
+    vec4 chroma_Ctrl1;
+    vec4 chroma_Ctrl2;
+    vec4 chroma_Ctrl3;
+};
+
+void main() {
+    float g0 = texture(chroma_Spectrum, vec2((0.0 + 0.5) / 64.0, 0.5)).g;
+    float g1 = texture(chroma_Spectrum, vec2((1.0 + 0.5) / 64.0, 0.5)).g;
+    float g2 = texture(chroma_Spectrum, vec2((2.0 + 0.5) / 64.0, 0.5)).g;
+    fragColor = vec4(g0, g1, g2, 1.0) + 0.0 * chroma_Time;
+}
+"#;
+        let mut engine = GpuPreviewEngine::new();
+        engine.set_inline_shader("waveform-g-channel-test".into(), shader.to_string());
+
+        let mut wave = [0.0_f32; 64];
+        wave[0] = 0.0; // silence -> ~128
+        wave[1] = 1.0; // +1.0 -> ~255
+        wave[2] = -1.0; // -1.0 -> ~0
+        engine.set_waveform_64(&wave);
+
+        let bytes = engine
+            .render_frame(
+                16,
+                16,
+                0.5,
+                1,
+                &AudioUniformSnapshot::default(),
+                [0.5; MAX_SHADER_CONTROLS],
+            )
+            .expect("waveform G-channel shader must render on Metal");
+        assert!(
+            (124..=132).contains(&bytes[0]),
+            "waveform 0.0 must sample ~128, got {}",
+            bytes[0]
+        );
+        assert!(
+            bytes[1] >= 250,
+            "waveform +1.0 must sample ~255, got {}",
+            bytes[1]
+        );
+        assert!(
+            bytes[2] <= 5,
+            "waveform -1.0 must sample ~0, got {}",
+            bytes[2]
+        );
+
+        engine.clear_waveform_64();
+        let cleared = engine
+            .render_frame(
+                16,
+                16,
+                0.6,
+                2,
+                &AudioUniformSnapshot::default(),
+                [0.5; MAX_SHADER_CONTROLS],
+            )
+            .expect("cleared waveform shader must render on Metal");
+        assert!(
+            (124..=132).contains(&cleared[1]),
+            "cleared waveform must return to silence (~128), got {}",
+            cleared[1]
         );
     }
 }

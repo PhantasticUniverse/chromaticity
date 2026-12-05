@@ -584,13 +584,21 @@ pub struct AppState {
     /// Indirect slot holding the active audio producer's live 64-band FFT
     /// spectrum handle (`None` when unbootstrapped or stopped).
     pub audio_spectrum_64_slot: Mutex<Option<AudioSpectrum64Handle>>,
+    /// Indirect slot holding the active audio producer's live 64-sample
+    /// time-domain waveform handle (`None` when unbootstrapped or stopped).
+    pub audio_waveform_64_slot: Mutex<Option<AudioWaveform64Handle>>,
     /// Phase 7a explicit single-mutex local recorder session (`Idle` / `Recording`).
     pub recorder_session: Mutex<crate::commands::recorder::RecorderSession>,
     /// Phase 7a keyframe-aligned rolling replay buffer ("save last 15–120 s").
     pub replay_buffer: Mutex<chromaticity_runtime::recorder::ReplayBuffer>,
-    /// Rolling JPEG ring buffer (up to 15 s @ 30 fps) backing live Save Replay when
-    /// composited JPEG frames are pushed from the live stage or Mix compositor.
+    /// Rolling JPEG ring buffer (runtime-configurable `5..=120` s @ 30 fps,
+    /// default 15 s) backing live Save Replay when composited JPEG frames are
+    /// pushed from the live stage or Mix compositor.
     pub replay_jpeg_ring: Mutex<std::collections::VecDeque<crate::commands::recorder::ReplayFrame>>,
+    /// Configured rolling replay buffer duration in seconds (`5..=120`, default `15`).
+    pub replay_duration_secs: std::sync::atomic::AtomicU32,
+    /// Optional user-assigned display names for saved preset slots in the active scene.
+    pub preset_names: Mutex<std::collections::BTreeMap<u32, String>>,
     /// Latest scene-media frame (`chroma_Media`) pushed from the webview.
     pub scene_media: Mutex<crate::commands::media::SceneMediaSlot>,
     /// Explicit lifecycle state machine for the localhost YouTube media proxy (R-M9).
@@ -640,6 +648,10 @@ pub struct AppState {
 
 /// Shared handle to the live audio producer's 64-band log-spaced FFT spectrum.
 pub type AudioSpectrum64Handle = Arc<Mutex<Option<[f32; 64]>>>;
+
+/// Shared handle to the live 64-sample time-domain waveform written by
+/// [`chromaticity_audio::runtime::AudioRuntime`].
+pub type AudioWaveform64Handle = Arc<Mutex<Option<[f32; 64]>>>;
 
 /// Scheduler-side [`AudioPull`] adapter backed by a swappable snapshot slot so
 /// [`AppState::hot_swap_audio_input`] can replace the live audio producer thread
@@ -752,9 +764,17 @@ impl AppState {
                 AudioUniformSnapshot::default(),
             )))),
             audio_spectrum_64_slot: Mutex::new(None),
+            audio_waveform_64_slot: Mutex::new(None),
             recorder_session: Mutex::new(crate::commands::recorder::RecorderSession::default()),
-            replay_buffer: Mutex::new(chromaticity_runtime::recorder::ReplayBuffer::default()),
+            replay_buffer: Mutex::new(chromaticity_runtime::recorder::ReplayBuffer::new(
+                crate::commands::recorder::DEFAULT_REPLAY_WINDOW_SECS,
+                chromaticity_runtime::recorder::DEFAULT_REPLAY_MAX_BYTES,
+            )),
             replay_jpeg_ring: Mutex::new(std::collections::VecDeque::new()),
+            replay_duration_secs: std::sync::atomic::AtomicU32::new(
+                crate::commands::recorder::DEFAULT_REPLAY_WINDOW_SECS,
+            ),
+            preset_names: Mutex::new(std::collections::BTreeMap::new()),
             scene_media: Mutex::new(crate::commands::media::SceneMediaSlot::default()),
             youtube_proxy: Mutex::new(crate::commands::mix::YouTubeProxyState::Stopped),
             twitch_stream: Mutex::new(crate::commands::stream::TwitchStreamProcess::new()),
@@ -845,6 +865,29 @@ impl AppState {
         }
     }
 
+    /// Point the live 64-sample waveform slot at `handle` (`None` clears it).
+    pub fn install_audio_waveform_64_handle(&self, handle: Option<AudioWaveform64Handle>) {
+        match self.audio_waveform_64_slot.lock() {
+            Ok(mut guard) => *guard = handle,
+            Err(poisoned) => *poisoned.into_inner() = handle,
+        }
+    }
+
+    /// Read the latest live 64-sample time-domain waveform from the active
+    /// audio runtime, or `None` when unavailable (unbootstrapped, stopped, or
+    /// before the first live audio frame arrives).
+    #[must_use]
+    pub fn latest_waveform_64(&self) -> Option<[f32; 64]> {
+        let handle = match self.audio_waveform_64_slot.lock() {
+            Ok(guard) => guard.as_ref().map(Arc::clone),
+            Err(poisoned) => poisoned.into_inner().as_ref().map(Arc::clone),
+        }?;
+        match handle.lock() {
+            Ok(guard) => *guard,
+            Err(poisoned) => *poisoned.into_inner(),
+        }
+    }
+
     /// Hot-swap the live audio input device without restarting the scheduler
     /// thread or interrupting GPU stage output. Returns `Ok(true)` if a running
     /// audio runtime was replaced, or `Ok(false)` when the shell runtime is not
@@ -873,8 +916,10 @@ impl AppState {
             let new_runtime = AudioRuntime::with_preferred_device(preferred_input, audio_config);
             let new_snapshot_handle = new_runtime.snapshot_handle();
             let new_spectrum_64_handle = new_runtime.spectrum_64_handle();
+            let new_waveform_64_handle = new_runtime.waveform_64_handle();
             self.install_audio_snapshot_handle(new_snapshot_handle);
             self.install_audio_spectrum_64_handle(Some(new_spectrum_64_handle));
+            self.install_audio_waveform_64_handle(Some(new_waveform_64_handle));
             *audio = Some(new_runtime.spawn());
             Ok(true)
         } else {
@@ -959,6 +1004,7 @@ impl AppState {
             guard.shutdown();
         }
         self.install_audio_spectrum_64_handle(Some(audio.spectrum_64_handle()));
+        self.install_audio_waveform_64_handle(Some(audio.waveform_64_handle()));
         *guard = ShellRuntime::Running {
             scheduler_thread,
             broadcast_audio_thread,
@@ -970,6 +1016,7 @@ impl AppState {
     /// tearing down `scheduler_thread` before `audio`.
     pub fn shutdown_runtime(&self) {
         self.install_audio_spectrum_64_handle(None);
+        self.install_audio_waveform_64_handle(None);
         let mut guard = match self.runtime.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
