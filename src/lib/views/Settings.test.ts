@@ -712,7 +712,8 @@ describe('Settings view', () => {
     expect(within(diag).queryByText(/4 peers · 128\.00 BPM/)).toBeNull();
     expect(within(diag).getAllByText('—').length).toBeGreaterThanOrEqual(2);
     expect(within(diag).getByText('Offline')).toBeInTheDocument();
-    expect(within(diag).getByText('Idle · 0 peers')).toBeInTheDocument();
+    expect(within(diag).getByText('Planned')).toBeInTheDocument();
+    expect(within(diag).queryByText('Idle · 0 peers')).toBeNull();
     // Diagnostics action buttons are live-wired (Support Bundle + View Logs).
     const supportBundle = within(diag).getByRole('button', { name: /Generate Support Bundle/ });
     const viewLogs = within(diag).getByRole('button', { name: 'View Logs' });
@@ -1051,5 +1052,37 @@ describe('Settings view', () => {
     const callsBeforeUnmount = clearTimeoutSpy.mock.calls.length;
     unmount();
     expect(clearTimeoutSpy.mock.calls.length).toBeGreaterThan(callsBeforeUnmount);
+  });
+
+  it('wires Recording Quality controls under Graphics / Output to stageOutputStatusStore', async () => {
+    const { RECORDING_QUALITY_STORAGE_KEY, stageOutputStatusStore } =
+      await import('../stores/stageOutputStatus.svelte');
+    stageOutputStatusStore.reset();
+
+    const { container } = render(Settings);
+    const graphics = getSection(container, 'Graphics / Output');
+    const crfSelect = within(graphics).getByLabelText('Quality Preset') as HTMLSelectElement;
+    const fpsSelect = within(graphics).getByLabelText('Recording FPS') as HTMLSelectElement;
+    const audioSelect = within(graphics).getByLabelText('Audio Bitrate') as HTMLSelectElement;
+
+    expect(crfSelect.value).toBe('22');
+    expect(fpsSelect.value).toBe('60');
+    expect(audioSelect.value).toBe('192');
+
+    await fireEvent.change(crfSelect, { target: { value: '18' } });
+    await fireEvent.change(fpsSelect, { target: { value: '30' } });
+    await fireEvent.change(audioSelect, { target: { value: '256' } });
+
+    expect(stageOutputStatusStore.recordingQuality).toEqual({
+      crf: 18,
+      fps: 30,
+      audioBitrateKbps: 256,
+    });
+    expect(JSON.parse(localStorage.getItem(RECORDING_QUALITY_STORAGE_KEY) ?? '{}')).toEqual({
+      crf: 18,
+      fps: 30,
+      audioBitrateKbps: 256,
+    });
+    stageOutputStatusStore.reset();
   });
 });

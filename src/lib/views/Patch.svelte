@@ -714,7 +714,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
                 type="button"
                 class="patch__btn patch__btn--ghost patch__btn--sm"
                 disabled
-                title="Planned — interactive node-graph routing is not wired yet; use the live 3-route modulation engine above"
+                title="Planned — interactive node-graph routing is not wired yet; use the live 3-route modulation engine below"
               >
                 <Icon name="plus" size={10} /> route (planned)
               </button>
@@ -1261,6 +1261,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     backdrop-filter: blur(6px);
     border-top: 1px solid var(--color-line-2);
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: var(--space-sm);
     min-width: 0;
@@ -1286,11 +1287,11 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }
   .patch__mod-routes {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: var(--space-xs);
-    overflow-x: auto;
     min-width: 0;
-    flex: 1;
+    flex: 1 1 auto;
   }
   .patch__mod-chip {
     display: inline-flex;

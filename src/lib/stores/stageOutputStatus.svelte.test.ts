@@ -13,7 +13,11 @@ vi.mock('@tauri-apps/api/core', () => ({
   isTauri: isTauriMock,
 }));
 
-import { GO_LIVE_ARM_WINDOW_MS, stageOutputStatusStore } from './stageOutputStatus.svelte';
+import {
+  GO_LIVE_ARM_WINDOW_MS,
+  RECORDING_QUALITY_STORAGE_KEY,
+  stageOutputStatusStore,
+} from './stageOutputStatus.svelte';
 import { inspectAllStateMachines } from '../state/diagnostics';
 
 describe('stageOutputStatusStore', () => {
@@ -34,6 +38,7 @@ describe('stageOutputStatusStore', () => {
       recorder: { kind: 'idle' },
       nativeOutput: 'unknown',
       recording: false,
+      recordingQuality: {},
       replay: 'idle',
       adaptivePending: false,
     });
@@ -45,6 +50,7 @@ describe('stageOutputStatusStore', () => {
       goLiveArmed: false,
       recorder: 'idle',
       recording: false,
+      recordingQuality: {},
       replay: 'idle',
       adaptivePending: false,
     });
@@ -195,5 +201,34 @@ describe('stageOutputStatusStore', () => {
     releaseB();
     await vi.advanceTimersByTimeAsync(2100);
     expect(pollCount).toBe(3);
+  });
+
+  it('persists recordingQuality in localStorage and forwards it into start_recording IPC', async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'start_recording') {
+        return Promise.resolve({ state: 'recording', is_recording: true });
+      }
+      return Promise.resolve({ state: 'idle', is_recording: false });
+    });
+
+    stageOutputStatusStore.setRecordingQuality({ crf: 18, fps: 60, audioBitrateKbps: 256 });
+    expect(stageOutputStatusStore.recordingQuality).toEqual({
+      crf: 18,
+      fps: 60,
+      audioBitrateKbps: 256,
+    });
+    expect(JSON.parse(localStorage.getItem(RECORDING_QUALITY_STORAGE_KEY) ?? '{}')).toEqual({
+      crf: 18,
+      fps: 60,
+      audioBitrateKbps: 256,
+    });
+
+    await stageOutputStatusStore.toggleRecording();
+    expect(invokeMock).toHaveBeenCalledWith('start_recording', {
+      crf: 18,
+      fps: 60,
+      audioBitrateKbps: 256,
+    });
+    expect(stageOutputStatusStore.isRecording).toBe(true);
   });
 });

@@ -298,4 +298,14 @@ describe('Patch view', () => {
       expect(title).not.toMatch(/Phase-\d|W\d+|EV-|ADR-/);
     }
   });
+
+  it('points the + route (planned) tooltip to the live modulation bar below', () => {
+    const { container } = render(Patch);
+    const routeBtn = container.querySelector(
+      '.patch__inspector-source--empty button',
+    ) as HTMLButtonElement | null;
+    expect(routeBtn).not.toBeNull();
+    expect(routeBtn?.getAttribute('title')).toContain('below');
+    expect(routeBtn?.getAttribute('title')).not.toContain('above');
+  });
 });

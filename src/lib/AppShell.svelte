@@ -407,7 +407,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     {
       id: 'toggle-stage-dock',
       label: 'View: Toggle Stage Monitor Dock',
-      meta: 'STAGE',
+      meta: 'MONITOR',
       onSelect: () => stageDockStore.toggle(),
     },
   ];

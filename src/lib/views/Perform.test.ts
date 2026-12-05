@@ -490,28 +490,39 @@ describe('Perform view', () => {
     }
   });
 
-  it('rail-mode buttons toggle aria-pressed (scenes / presets / edit / add)', async () => {
+  it('rail-mode buttons toggle scenes/presets and route Edit/Add to Author/Import', async () => {
+    routeStore.set('perform');
     const { getByLabelText } = render(Perform);
     const rail = within(getByLabelText('Scenes')).getByRole('toolbar', {
       name: 'Scene panel mode',
     });
     const scenesBtn = within(rail).getByTitle('Scenes');
     const presetsBtn = within(rail).getByTitle('Presets');
-    const editBtn = within(rail).getByTitle('Edit');
-    const addBtn = within(rail).getByTitle('Add');
-    // Default: scenes pressed, others not.
+    const editBtn = within(rail).getByTitle('Edit active scene in Author');
+    const addBtn = within(rail).getByTitle('Import / add scene');
+    // Default: scenes pressed, presets not.
     expect(scenesBtn).toHaveAttribute('aria-pressed', 'true');
     expect(presetsBtn).toHaveAttribute('aria-pressed', 'false');
-    expect(editBtn).toHaveAttribute('aria-pressed', 'false');
-    expect(addBtn).toHaveAttribute('aria-pressed', 'false');
     // Switch to presets.
     await fireEvent.click(presetsBtn);
     expect(presetsBtn).toHaveAttribute('aria-pressed', 'true');
     expect(scenesBtn).toHaveAttribute('aria-pressed', 'false');
-    // Switch to add.
+    // Clicking Edit navigates to Author.
+    await fireEvent.click(editBtn);
+    expect(routeStore.current).toBe('author');
+    // Clicking Add navigates to Import.
     await fireEvent.click(addBtn);
-    expect(addBtn).toHaveAttribute('aria-pressed', 'true');
-    expect(presetsBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(routeStore.current).toBe('import');
+  });
+
+  it('computes dynamic total set duration from the active scene count', () => {
+    const { container } = render(Perform);
+    const timecode = container.querySelector('.scene-panel__timecode');
+    const totalSeconds = BUNDLED_LIBRARY_CATALOG.length * 120;
+    const hours = String(Math.floor(totalSeconds / 3600)).padStart(2, '0');
+    const minutes = String(Math.floor((totalSeconds % 3600) / 60)).padStart(2, '0');
+    const seconds = String(totalSeconds % 60).padStart(2, '0');
+    expect(timecode?.textContent?.trim()).toBe(`${hours}h ${minutes}m ${seconds}s`);
   });
 
   it('Perform / Edit mode toggle flips the primary button styling', async () => {
@@ -602,9 +613,9 @@ describe('Perform view', () => {
     const scenesPanel = getByLabelText('Scenes');
     expect(within(scenesPanel).getByRole('button', { name: /Previous/ })).toBeInTheDocument();
     expect(within(scenesPanel).getByRole('button', { name: /Next/ })).toBeInTheDocument();
-    // Shuffle button + interactive AUTO button.
+    // Shuffle button + interactive CYCLE button.
     expect(within(scenesPanel).getByTitle('Shuffle')).toBeInTheDocument();
-    expect(within(scenesPanel).getByRole('button', { name: 'AUTO' })).toBeInTheDocument();
+    expect(within(scenesPanel).getByRole('button', { name: 'CYCLE' })).toBeInTheDocument();
   });
 
   // Wave 2.1 Lane A.4 — preset + playlist IPC wiring assertions.
@@ -962,22 +973,22 @@ describe('Perform view', () => {
     expect(invokeMock).toHaveBeenCalledWith('set_control', { id: 1071, value: 0 });
   });
 
-  it('toggles AUTO transport button, cycles phrase intervals (8B / 16B / 32B), and pauses on manual scene click or Edit mode', async () => {
+  it('toggles CYCLE transport button, cycles phrase intervals (8B / 16B / 32B), and pauses on manual scene click or Edit mode', async () => {
     const { getByTestId, queryByTestId, getByLabelText } = render(Perform);
     await flushMicrotasks();
 
     const autoBtn = getByTestId('scene-panel-auto');
     expect(autoBtn).toHaveAttribute('aria-pressed', 'false');
-    expect(autoBtn.textContent?.trim()).toBe('AUTO');
+    expect(autoBtn.textContent?.trim()).toBe('CYCLE');
     expect(autoBtn.getAttribute('title')).toBe('Auto-advance scenes every 16 bars on the beat');
     expect(queryByTestId('scene-panel-auto-interval')).toBeNull();
 
-    // Activate AUTO -> shows AUTO · 16B and phrase interval cycle button.
+    // Activate CYCLE -> shows CYCLE · 16B and phrase interval cycle button.
     await fireEvent.click(autoBtn);
     await tick();
     expect(djAutopilotStore.isActive).toBe(true);
     expect(autoBtn).toHaveAttribute('aria-pressed', 'true');
-    expect(autoBtn.textContent?.trim()).toBe('AUTO · 16B');
+    expect(autoBtn.textContent?.trim()).toBe('CYCLE · 16B');
     expect(autoBtn.getAttribute('title')).toBe(
       'Auto-advance active (every 16 bars, 1.2s crossfade) — click to pause',
     );
@@ -988,11 +999,11 @@ describe('Perform view', () => {
     await fireEvent.click(intervalBtn);
     await tick();
     expect(djAutopilotStore.phraseIntervalBars).toBe(32);
-    expect(autoBtn.textContent?.trim()).toBe('AUTO · 32B');
+    expect(autoBtn.textContent?.trim()).toBe('CYCLE · 32B');
     await fireEvent.click(intervalBtn);
     await tick();
     expect(djAutopilotStore.phraseIntervalBars).toBe(8);
-    expect(autoBtn.textContent?.trim()).toBe('AUTO · 8B');
+    expect(autoBtn.textContent?.trim()).toBe('CYCLE · 8B');
 
     // Manual scene row click automatically pauses AUTO.
     const scenesPanel = getByLabelText('Scenes');

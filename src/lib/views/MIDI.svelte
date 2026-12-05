@@ -84,6 +84,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     MIDI_TAB_HINTS,
     MPE_BANNER_COPY,
     RELATIVE_ENCODER_MODES,
+    type BpmSyncSource,
+    type BpmSyncSourceId,
     type MidiDevice,
     type MidiBindingMode,
     type MidiBindingRow,
@@ -98,6 +100,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   import { midiBindingsStore, type MidiControlBinding } from '../stores/midiBindings.svelte';
   import { midiLearnStore } from '../stores/midiLearn.svelte';
   import { midiStore } from '../stores/midiStore.svelte';
+  import { settingsStore } from '../stores/settings.svelte';
   import { CuePad, type CuePadCell } from '../widgets';
 
   // Tab state, learn-mode state, snap-mode state, devices allowlist state.
@@ -174,6 +177,59 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   const midiClockBpmLabel = $derived(
     midiClockLocked ? `${clockSyncStore.bpm.toFixed(1)} BPM` : 'Waiting for 0xF8',
   );
+
+  // Map between settingsStore `tempo.bpm_source_priority` keys (`manual`)
+  // and `BPM_SYNC_SOURCES` fixture ids (`tap`), while rendering Ableton Link
+  // honestly as `Planned`.
+  function settingsKeyToBpmId(key: string): BpmSyncSourceId | null {
+    if (key === 'manual' || key === 'tap') return 'tap';
+    if (key === 'audio' || key === 'midiclock' || key === 'link') return key;
+    return null;
+  }
+
+  function bpmIdToSettingsKey(id: BpmSyncSourceId): string {
+    return id === 'tap' ? 'manual' : id;
+  }
+
+  const orderedBpmSources = $derived.by((): readonly BpmSyncSource[] => {
+    const entries: readonly BpmSyncSource[] = BPM_SYNC_SOURCES.map((src) =>
+      src.id === 'link' ? { ...src, detail: 'Planned' } : src,
+    );
+    const result: BpmSyncSource[] = [];
+    for (const rawKey of settingsStore.snapshot.tempo.bpm_source_priority) {
+      const id = settingsKeyToBpmId(rawKey);
+      if (id && !result.some((existing) => existing.id === id)) {
+        const entry = entries.find((item) => item.id === id);
+        if (entry) {
+          result.push(entry);
+        }
+      }
+    }
+    for (const entry of entries) {
+      if (!result.some((existing) => existing.id === entry.id)) {
+        result.push(entry);
+      }
+    }
+    return result;
+  });
+
+  function moveBpmSource(index: number, delta: -1 | 1): void {
+    const target = index + delta;
+    const current = orderedBpmSources;
+    if (index < 0 || target < 0 || index >= current.length || target >= current.length) return;
+    const nextKeys = current.map((src) => bpmIdToSettingsKey(src.id));
+    const moved = nextKeys[index];
+    const swapped = nextKeys[target];
+    if (!moved || !swapped) return;
+    nextKeys[index] = swapped;
+    nextKeys[target] = moved;
+    settingsStore.update({
+      tempo: {
+        ...settingsStore.snapshot.tempo,
+        bpm_source_priority: nextKeys,
+      },
+    });
+  }
 
   $effect(() => {
     // Refresh on mount. The store swallows the no-Tauri-context
@@ -1222,7 +1278,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       <header class="midi__panel-head">
         <h2 class="midi__panel-title">BPM Sync Source</h2>
         <span class="midi__panel-active mono">
-          ● active: {BPM_SYNC_SOURCES.find((s) => s.state === 'active')?.name ?? '—'}
+          ● active: {orderedBpmSources.find((s) => s.state === 'active')?.name ?? '—'}
         </span>
       </header>
       <div class="midi__panel-body">
@@ -1243,10 +1299,10 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           </span>
         </div>
         <p class="midi__panel-prose mono">
-          Priority chain — first active source wins. Drag to reorder.
+          Priority chain — first active source wins. Use ↑/↓ to reorder.
         </p>
         <ul class="midi__bpm-list">
-          {#each BPM_SYNC_SOURCES as src, i (src.id)}
+          {#each orderedBpmSources as src, i (src.id)}
             <li
               class="midi__bpm-row"
               class:midi__bpm-row--active={src.state === 'active'}
@@ -1264,7 +1320,8 @@ SPDX-FileCopyrightText: 2026 Chromaticity
                   class="midi__btn midi__btn--icon midi__btn--icon-up"
                   aria-label="Move {src.name} up"
                   disabled={i === 0}
-                  title="Reorder — wired post-MVP"
+                  title="Move {src.name} up in BPM priority"
+                  onclick={() => moveBpmSource(i, -1)}
                 >
                   <Icon name="caret" size={11} />
                 </button>
@@ -1272,8 +1329,9 @@ SPDX-FileCopyrightText: 2026 Chromaticity
                   type="button"
                   class="midi__btn midi__btn--icon midi__btn--icon-down"
                   aria-label="Move {src.name} down"
-                  disabled={i === BPM_SYNC_SOURCES.length - 1}
-                  title="Reorder — wired post-MVP"
+                  disabled={i === orderedBpmSources.length - 1}
+                  title="Move {src.name} down in BPM priority"
+                  onclick={() => moveBpmSource(i, 1)}
                 >
                   <Icon name="caret" size={11} />
                 </button>

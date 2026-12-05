@@ -298,4 +298,23 @@ describe('Playlist view (W35 inspector edit-mode)', () => {
       'First Drop',
     );
   });
+
+  it('exposes numeric preset slots Slot 1 through Slot 12 in the Control Preset selector', async () => {
+    const { container, getByLabelText, getByRole } = render(Playlist);
+    const presetSelect = getByLabelText('Cue control preset') as HTMLSelectElement;
+    const optionValues = Array.from(presetSelect.options).map((o) => o.value);
+
+    for (let slot = 1; slot <= 12; slot += 1) {
+      expect(optionValues).toContain(`Slot ${slot}`);
+    }
+
+    await fireEvent.change(presetSelect, { target: { value: 'Slot 4' } });
+    expect(presetSelect.value).toBe('Slot 4');
+
+    await fireEvent.click(getByRole('button', { name: 'Save' }));
+    const rows = container.querySelectorAll('.playlist-view__cue-table tbody tr');
+    expect(rows[2]?.querySelector('.playlist-view__cue-preset')?.textContent?.trim()).toBe(
+      'Slot 4',
+    );
+  });
 });

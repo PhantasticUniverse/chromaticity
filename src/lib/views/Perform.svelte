@@ -217,7 +217,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   );
   let activeTab = $state<MediaTab>('all');
   let perfMode = $state<'perform' | 'edit'>('perform');
-  let railMode = $state<'scenes' | 'presets' | 'edit' | 'add'>('scenes');
+  let railMode = $state<'scenes' | 'presets'>('scenes');
 
   // Wave 2.4 Lane PERF.E — Media-tab pills filter the real media grid by
   // source category:
@@ -341,6 +341,13 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   const lastClearedPresetId = $derived(presetStore.lastClearedId);
   const playlistPosition = $derived(playlistStore.position);
   const setlistCount = $derived(bundledScenes.length);
+  const totalSetDurationLabel = $derived.by((): string => {
+    const totalSeconds = bundledScenes.length * 120;
+    const hours = Math.floor(totalSeconds / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = totalSeconds % 60;
+    return `${String(hours).padStart(2, '0')}h ${String(minutes).padStart(2, '0')}m ${String(seconds).padStart(2, '0')}s`;
+  });
 
   /**
    * Twelve preset slots — bundle parity is the same 4×3 rail
@@ -1812,20 +1819,18 @@ SPDX-FileCopyrightText: 2026 Chromaticity
         <button
           type="button"
           class="rail-btn"
-          class:rail-btn--active={railMode === 'edit'}
-          aria-pressed={railMode === 'edit' ? 'true' : 'false'}
-          title="Edit"
-          onclick={() => (railMode = 'edit')}
+          title="Edit active scene in Author"
+          aria-label="Edit active scene in Author"
+          onclick={() => routeStore.set('author')}
         >
           <Icon name="edit" size={13} />
         </button>
         <button
           type="button"
           class="rail-btn"
-          class:rail-btn--active={railMode === 'add'}
-          aria-pressed={railMode === 'add' ? 'true' : 'false'}
-          title="Add"
-          onclick={() => (railMode = 'add')}
+          title="Import / add scene"
+          aria-label="Import / add scene"
+          onclick={() => routeStore.set('import')}
         >
           <Icon name="plus" size={13} />
         </button>
@@ -1873,7 +1878,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
          "FIXTURE" inventory in the Wave 2.4 plan. -->
     <div class="scene-panel__setlist">
       <span class="scene-panel__label">Demo Scenes</span>
-      <span class="mono scene-panel__timecode">00h 24m 00s</span>
+      <span class="mono scene-panel__timecode">{totalSetDurationLabel}</span>
     </div>
 
     <!-- Wave 2.1 Lane A.4 — Previous / Next / Shuffle buttons
@@ -1904,7 +1909,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
           : `Auto-advance scenes every ${autoPhraseBars} bars on the beat`}
         onclick={() => djAutopilotStore.toggle()}
       >
-        {autoAdvanceActive ? `AUTO · ${autoPhraseBars}B` : 'AUTO'}
+        {autoAdvanceActive ? `CYCLE · ${autoPhraseBars}B` : 'CYCLE'}
       </button>
       {#if autoAdvanceActive}
         <button

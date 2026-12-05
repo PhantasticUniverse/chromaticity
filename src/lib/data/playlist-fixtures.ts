@@ -85,6 +85,18 @@ export const CONTROL_PRESET_OPTIONS: readonly string[] = [
   'Hard Techno',
   'Ambient',
   'Warm Dusk',
+  'Slot 1',
+  'Slot 2',
+  'Slot 3',
+  'Slot 4',
+  'Slot 5',
+  'Slot 6',
+  'Slot 7',
+  'Slot 8',
+  'Slot 9',
+  'Slot 10',
+  'Slot 11',
+  'Slot 12',
 ];
 
 export const CUE_TRIGGER_OPTIONS: ReadonlyArray<{

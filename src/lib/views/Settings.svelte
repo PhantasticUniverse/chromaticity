@@ -289,7 +289,7 @@ SPDX-FileCopyrightText: 2026 Chromaticity
     },
     {
       key: 'Ableton Link',
-      value: settingsStore.snapshot.tempo.ableton_link_enabled ? 'Idle · 0 peers' : 'Off',
+      value: 'Planned',
     },
   ]);
 
@@ -395,6 +395,28 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       void setAudioChannelPair(option.left, option.right);
     }
   }
+
+  const RECORDING_CRF_OPTIONS = [
+    { value: '18', label: 'High (CRF 18)' },
+    { value: '22', label: 'Balanced (CRF 22)' },
+    { value: '26', label: 'Compact (CRF 26)' },
+  ] as const;
+
+  const RECORDING_FPS_OPTIONS = [
+    { value: '30', label: '30 fps' },
+    { value: '60', label: '60 fps' },
+  ] as const;
+
+  const RECORDING_AUDIO_BITRATE_OPTIONS = [
+    { value: '128', label: '128 kbps' },
+    { value: '192', label: '192 kbps' },
+    { value: '256', label: '256 kbps' },
+  ] as const;
+
+  const recordingQuality = $derived(stageOutputStatusStore.recordingQuality);
+  const recordingCrfValue = $derived(String(recordingQuality.crf ?? 22));
+  const recordingFpsValue = $derived(String(recordingQuality.fps ?? 60));
+  const recordingAudioBitrateValue = $derived(String(recordingQuality.audioBitrateKbps ?? 192));
 
   /* ----- Graphics / Output — persisted via settingsStore -----
    * Same pattern as Audio: read through `graphicsSnapshot` (the
@@ -1243,6 +1265,69 @@ SPDX-FileCopyrightText: 2026 Chromaticity
       <p class="settings__hint">
         Custom resolution and HDR output require a supported display and license tier.
       </p>
+
+      <div class="settings__subsection" id="settings-recording-quality">
+        <h3 class="settings__subsection-title">Recording Quality</h3>
+        <div class="settings__form">
+          <div class="settings__field">
+            <label for="recording-crf" class="settings__label">Quality Preset</label>
+            <select
+              id="recording-crf"
+              class="settings__select"
+              value={recordingCrfValue}
+              onchange={(e) => {
+                const parsed = Number.parseInt(e.currentTarget.value, 10);
+                if (Number.isFinite(parsed)) {
+                  stageOutputStatusStore.setRecordingQuality({ crf: parsed });
+                }
+              }}
+            >
+              {#each RECORDING_CRF_OPTIONS as opt (opt.value)}
+                <option value={opt.value}>{opt.label}</option>
+              {/each}
+            </select>
+          </div>
+          <div class="settings__field">
+            <label for="recording-fps" class="settings__label">Recording FPS</label>
+            <select
+              id="recording-fps"
+              class="settings__select"
+              value={recordingFpsValue}
+              onchange={(e) => {
+                const parsed = Number.parseInt(e.currentTarget.value, 10);
+                if (Number.isFinite(parsed)) {
+                  stageOutputStatusStore.setRecordingQuality({ fps: parsed });
+                }
+              }}
+            >
+              {#each RECORDING_FPS_OPTIONS as opt (opt.value)}
+                <option value={opt.value}>{opt.label}</option>
+              {/each}
+            </select>
+          </div>
+          <div class="settings__field">
+            <label for="recording-audio-bitrate" class="settings__label">Audio Bitrate</label>
+            <select
+              id="recording-audio-bitrate"
+              class="settings__select"
+              value={recordingAudioBitrateValue}
+              onchange={(e) => {
+                const parsed = Number.parseInt(e.currentTarget.value, 10);
+                if (Number.isFinite(parsed)) {
+                  stageOutputStatusStore.setRecordingQuality({ audioBitrateKbps: parsed });
+                }
+              }}
+            >
+              {#each RECORDING_AUDIO_BITRATE_OPTIONS as opt (opt.value)}
+                <option value={opt.value}>{opt.label}</option>
+              {/each}
+            </select>
+          </div>
+        </div>
+        <p class="settings__hint">
+          Applied to the next local fMP4 recording started from TopBar or Mix.
+        </p>
+      </div>
 
       <div class="settings__output-routing">
         <span class="settings__label">Active output routing</span>
@@ -2350,6 +2435,25 @@ SPDX-FileCopyrightText: 2026 Chromaticity
   }
 
   /* ----- Output routing tile (W27 PR2) ----- */
+
+  .settings__subsection {
+    margin-top: var(--space-md);
+    padding-top: var(--space-md);
+    border-top: 1px solid var(--color-line-1);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-sm);
+  }
+
+  .settings__subsection-title {
+    margin: 0;
+    font-family: var(--font-family-mono);
+    font-size: var(--font-size-caps-sm);
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--color-text-2);
+  }
 
   .settings__output-routing {
     display: flex;

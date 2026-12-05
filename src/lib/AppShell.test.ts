@@ -226,6 +226,31 @@ describe('AppShell orchestration', () => {
     expect(title?.textContent?.trim()).toBe('MONITOR · Glitch');
   });
 
+  it('excludes the docked MONITOR drawer on settings to avoid duplicate preview canvases', () => {
+    expect(stageDockStore.isEligibleRoute('settings')).toBe(false);
+    routeStore.set('settings');
+    stageDockStore.setOpen(true);
+    const { container } = render(AppShell);
+
+    expect(container.querySelector('.stage-dock__title')).toBeNull();
+  });
+
+  it('labels the toggle-stage-dock CommandPalette action meta as MONITOR', async () => {
+    const { container } = render(AppShell);
+    await fireEvent.keyDown(window, { key: 'k', metaKey: true });
+
+    const rows = Array.from(container.querySelectorAll('.command-palette__row'));
+    const dockRow = rows.find((row) =>
+      row
+        .querySelector('.command-palette__row-label')
+        ?.textContent?.includes('View: Toggle Stage Monitor Dock'),
+    );
+    expect(dockRow).toBeDefined();
+    expect(dockRow?.querySelector('.command-palette__row-meta')?.textContent?.trim()).toBe(
+      'MONITOR',
+    );
+  });
+
   it('drives playlistStore.advanceActiveCue with djAutopilotStore.crossfadeMs on phrase ticks', async () => {
     vi.useFakeTimers();
     const advanceSpy = vi.spyOn(playlistStore, 'advanceActiveCue').mockResolvedValue(undefined);

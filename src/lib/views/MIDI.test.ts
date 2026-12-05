@@ -50,6 +50,7 @@ import { clockSyncStore } from '../stores/clockSync.svelte';
 import { midiBindingsStore } from '../stores/midiBindings.svelte';
 import { midiLearnStore } from '../stores/midiLearn.svelte';
 import { midiStore } from '../stores/midiStore.svelte';
+import { DEFAULT_SETTINGS, settingsStore } from '../stores/settings.svelte';
 
 // Mirror the W18 fixture device-name set onto the live IPC wire shape so
 // the Devices-tab row-count + toggle tests retain their pre-Lane-D.1
@@ -1105,5 +1106,50 @@ describe('MIDI view', () => {
     expect(lockedRender.getByTestId('midi-clock-source')).toHaveTextContent('MIDI Clock');
     expect(lockedRender.getByTestId('midi-clock-bpm')).toHaveTextContent('128.0 BPM');
     clockSyncStore.reset();
+  });
+
+  it('displays Planned for Ableton Link and reorders BPM Sync priority via up/down buttons', async () => {
+    settingsStore.update({
+      tempo: {
+        ...DEFAULT_SETTINGS.tempo,
+        bpm_source_priority: ['audio', 'midiclock', 'link', 'manual'],
+      },
+    });
+    const updateSpy = vi.spyOn(settingsStore, 'update');
+
+    const { container, getByRole } = render(MIDI);
+    const rowsBefore = Array.from(container.querySelectorAll('.midi__bpm-row'));
+    const linkRow = rowsBefore.find((row) => row.textContent?.includes('Ableton Link'));
+    expect(linkRow?.querySelector('.midi__bpm-detail')?.textContent?.trim()).toBe('Planned');
+    expect(linkRow?.textContent).not.toContain('0 peers');
+
+    // Initial order: Audio estimate, MIDI Clock, Ableton Link, Tap tempo.
+    expect(rowsBefore[0]?.textContent).toContain('Audio estimate');
+    expect(rowsBefore[1]?.textContent).toContain('MIDI Clock');
+
+    // Click Move MIDI Clock up -> MIDI Clock moves to rank 1, Audio estimate to rank 2.
+    await fireEvent.click(getByRole('button', { name: 'Move MIDI Clock up' }));
+
+    expect(updateSpy).toHaveBeenCalledWith({
+      tempo: expect.objectContaining({
+        bpm_source_priority: ['midiclock', 'audio', 'link', 'manual'],
+      }),
+    });
+    const rowsAfterUp = Array.from(container.querySelectorAll('.midi__bpm-row'));
+    expect(rowsAfterUp[0]?.textContent).toContain('MIDI Clock');
+    expect(rowsAfterUp[1]?.textContent).toContain('Audio estimate');
+
+    // Click Move MIDI Clock down -> restores Audio estimate to rank 1.
+    await fireEvent.click(getByRole('button', { name: 'Move MIDI Clock down' }));
+    const rowsAfterDown = Array.from(container.querySelectorAll('.midi__bpm-row'));
+    expect(rowsAfterDown[0]?.textContent).toContain('Audio estimate');
+    expect(rowsAfterDown[1]?.textContent).toContain('MIDI Clock');
+
+    settingsStore.update({
+      tempo: {
+        ...DEFAULT_SETTINGS.tempo,
+        bpm_source_priority: [...DEFAULT_SETTINGS.tempo.bpm_source_priority],
+      },
+    });
   });
 });

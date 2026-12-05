@@ -150,6 +150,23 @@ development. Highlights since initial scaffolding:
   `Import.svelte` `ImportJobState` and sequenced license inspection,
   `SceneCanvas.svelte` generation-guarded GPU fetches, and `syphonStore`
   `SyphonOutputState`.
+- Round 8 follow-up closures:
+  - Live `spectrum_64` forwarding from `engine/audio` (`AudioRuntime`) into
+    `GpuPreviewEngine::set_spectrum_64` across preview, `native_output.rs`, and
+    `program_thread.rs`, plus `set_script_uniforms` forwarded into
+    `native_output.rs` and `program_thread.rs`.
+  - Working `StreamLifecycle::Reconnecting` `ffmpeg` respawn loop in
+    `commands/stream.rs`, macOS `h264_videotoolbox` `-q:v` quality mapping in
+    `commands/recorder.rs`, and `set_broadcast_mic_device` secondary `cpal` mic
+    capture IPC (**111** registered IPC commands) in `broadcast_audio.rs` /
+    `commands/subsystems.rs`.
+  - Playlist `Slot 1`–`Slot 12` preset options, Settings Recording Quality UI
+    (CRF/FPS/audio bitrate wired to `stageOutputStatusStore`) and `Planned`
+    Ableton Link Diagnostics, MIDI working BPM priority `↑`/`↓` reorder and
+    `Planned` Link detail, Perform `CYCLE` scene transport rename + dynamic set
+    duration + live `Edit`/`Add` routing, Patch Live Mod bar `flex-wrap`, and
+    `settings` excluded from duplicate `MONITOR` dock + `MONITOR` Command Palette
+    meta tag.
 - TopBar & Output Information Architecture pass: locked zero-collision taxonomy
   across **Monitor** (in-app dock, hidden on Perform/Mix), **Output** (1-click
   open `OUTPUT` -> `OUTPUT · ON` -> 2-click safety `CLOSE OUTPUT?`, synced with

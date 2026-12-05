@@ -28,11 +28,61 @@ import {
   toggleOutputFullscreen,
   type OutputWindowStatus,
 } from '../ipc/output';
-import { getRecorderStatus, startRecording, stopRecording } from '../ipc/recorder';
+import {
+  getRecorderStatus,
+  startRecording,
+  stopRecording,
+  type RecordingQualityOptions,
+} from '../ipc/recorder';
 import { registerStateMachine } from '../state/diagnostics';
 
 export const GO_LIVE_ARM_WINDOW_MS = 3000;
 export const STAGE_OUTPUT_POLL_INTERVAL_MS = 1000;
+export const RECORDING_QUALITY_STORAGE_KEY = 'chromaticity.recordingQuality.v1';
+
+function sanitizeRecordingQuality(raw: unknown): RecordingQualityOptions {
+  if (!raw || typeof raw !== 'object') return {};
+  const obj = raw as Record<string, unknown>;
+  const next: {
+    crf?: number;
+    videoBitrateKbps?: number;
+    audioBitrateKbps?: number;
+    width?: number;
+    height?: number;
+    fps?: number;
+  } = {};
+  if (typeof obj.crf === 'number' && Number.isFinite(obj.crf)) next.crf = obj.crf;
+  if (typeof obj.videoBitrateKbps === 'number' && Number.isFinite(obj.videoBitrateKbps)) {
+    next.videoBitrateKbps = obj.videoBitrateKbps;
+  }
+  if (typeof obj.audioBitrateKbps === 'number' && Number.isFinite(obj.audioBitrateKbps)) {
+    next.audioBitrateKbps = obj.audioBitrateKbps;
+  }
+  if (typeof obj.width === 'number' && Number.isFinite(obj.width)) next.width = obj.width;
+  if (typeof obj.height === 'number' && Number.isFinite(obj.height)) next.height = obj.height;
+  if (typeof obj.fps === 'number' && Number.isFinite(obj.fps)) next.fps = obj.fps;
+  return next;
+}
+
+function loadPersistedRecordingQuality(): RecordingQualityOptions {
+  if (typeof localStorage === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(RECORDING_QUALITY_STORAGE_KEY);
+    if (!raw) return {};
+    return sanitizeRecordingQuality(JSON.parse(raw));
+  } catch {
+    return {};
+  }
+}
+
+function persistRecordingQuality(quality: RecordingQualityOptions): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(RECORDING_QUALITY_STORAGE_KEY, JSON.stringify(quality));
+  } catch {
+    // Ignore storage quota / private-mode restrictions.
+  }
+}
 
 export type NativeOutputState = 'unknown' | 'live' | 'closed';
 export type ReplaySaveState = 'idle' | 'saving' | 'saved' | 'preview';
@@ -59,6 +109,7 @@ export interface StageOutputSnapshot {
   readonly recorder: RecorderMachine;
   readonly nativeOutput: NativeOutputState;
   readonly recording: boolean;
+  readonly recordingQuality: RecordingQualityOptions;
   readonly replay: ReplaySaveState;
   readonly adaptivePending: boolean;
 }
@@ -69,6 +120,7 @@ class StageOutputStatusStore {
   });
   private recorderState = $state<RecorderMachine>({ kind: 'idle' });
   private nativeOutputState = $state<NativeOutputState>('unknown');
+  private recordingQualityState = $state<RecordingQualityOptions>(loadPersistedRecordingQuality());
   private replayState = $state<ReplaySaveState>('idle');
   private adaptivePendingState = $state<boolean>(false);
 
@@ -86,6 +138,7 @@ class StageOutputStatusStore {
       goLiveArmed: this.isGoLiveArmed,
       recorder: this.recorderState.kind,
       recording: this.isRecording,
+      recordingQuality: this.recordingQualityState,
       replay: this.replayState,
       adaptivePending: this.adaptivePendingState,
     }));
@@ -134,6 +187,10 @@ class StageOutputStatusStore {
     return this.recorderState.kind === 'starting' || this.recorderState.kind === 'stopping';
   }
 
+  get recordingQuality(): RecordingQualityOptions {
+    return this.recordingQualityState;
+  }
+
   get replay(): ReplaySaveState {
     return this.replayState;
   }
@@ -148,6 +205,7 @@ class StageOutputStatusStore {
       recorder: this.recorderState,
       nativeOutput: this.nativeOutputState,
       recording: this.isRecording,
+      recordingQuality: this.recordingQualityState,
       replay: this.replayState,
       adaptivePending: this.adaptivePendingState,
     };
@@ -349,7 +407,9 @@ class StageOutputStatusStore {
         : { kind: 'starting', reqSeq };
     });
     try {
-      const status = wasRecording ? await stopRecording() : await startRecording();
+      const status = wasRecording
+        ? await stopRecording()
+        : await startRecording(this.recordingQualityState);
       if (reqSeq !== this.#recorderReqSeq) return;
       untrack(() => {
         this.recorderState = status?.is_recording
@@ -374,6 +434,17 @@ class StageOutputStatusStore {
     const reqSeq = ++this.#recorderReqSeq;
     untrack(() => {
       this.recorderState = active ? { kind: 'recording', reqSeq } : { kind: 'idle' };
+    });
+  }
+
+  setRecordingQuality(patch: RecordingQualityOptions): void {
+    untrack(() => {
+      const merged = sanitizeRecordingQuality({
+        ...this.recordingQualityState,
+        ...patch,
+      });
+      this.recordingQualityState = merged;
+      persistRecordingQuality(merged);
     });
   }
 
@@ -402,9 +473,17 @@ class StageOutputStatusStore {
       this.stageOutputState = { kind: 'closed' };
       this.recorderState = { kind: 'idle' };
       this.nativeOutputState = 'unknown';
+      this.recordingQualityState = {};
       this.replayState = 'idle';
       this.adaptivePendingState = false;
     });
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.removeItem(RECORDING_QUALITY_STORAGE_KEY);
+      } catch {
+        // Ignore storage errors.
+      }
+    }
   }
 
   #armGoLive(): void {
